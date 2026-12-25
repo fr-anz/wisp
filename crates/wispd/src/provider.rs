@@ -89,6 +89,10 @@ impl Proposal {
         let mut step: Self =
             serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("Invalid provider proposal"))?;
         ensure!(step.actions.len() <= 6, "Too many provider actions");
+        // Keep display replies on one line and bound the original bytes before normalization.
+        if matches!(step.kind, Kind::Answer | Kind::Clarify) && step.text.len() <= 4096 {
+            step.text = step.text.replace("\r\n", " ").replace('\n', " ");
+        }
         if !step.text.is_empty() || step.actions.is_empty() {
             ensure!(safe(&step.text, 4096), "Unsafe or oversized provider text");
         }
@@ -444,6 +448,20 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_display_replies_normalize_line_breaks() -> Result<()> {
+        for kind in ["answer", "clarify"] {
+            let parse = |text: &str| Proposal::parse(&json!({"kind":kind,"text":text}).to_string());
+            assert_eq!(parse("one\ntwo\r\nthree")?.text, "one two three");
+            for bad in ["\r\n ", "a\rb", "a\tb", "a\0b", "a\x1bb", "a\u{202e}b"] {
+                assert!(parse(bad).is_err());
+            }
+            assert!(parse(&format!("{}\r\n", "a".repeat(4095))).is_err());
+        }
+        assert!(Proposal::parse(r#"{"kind":"action","text":"type a\nb"}"#).is_err());
+        Ok(())
+    }
+
     #[test]
     fn batches_validate_every_step_and_preserve_legacy_text() -> Result<()> {
         let old = Proposal::parse(r#"{"kind":"action","text":"key Return"}"#)?;

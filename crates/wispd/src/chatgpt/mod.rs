@@ -460,16 +460,16 @@ mod tests {
         let delta =
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"open calculator\"}\n\n";
         assert!(completed(delta.as_bytes()).is_err());
-        let ok = event(r#"{"kind":"answer","text":"4"}"#);
+        let ok = event(r#"{"kind":"answer","text":"a\nb"}"#);
         assert_eq!(
             completed(format!("{delta}{ok}").as_bytes()).unwrap().text,
-            "4"
+            "a b"
         );
         assert!(completed(format!("{ok}{ok}").as_bytes()).is_err());
         for raw in [
             r#"{"kind":"shell","text":"x"}"#,
             r#"{"kind":"answer","text":"x","extra":1}"#,
-            r#"{"kind":"answer","text":"a\nb"}"#,
+            r#"{"kind":"answer","text":"a\u0000b"}"#,
         ] {
             assert!(completed(event(raw).as_bytes()).is_err());
         }
