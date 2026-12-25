@@ -2,7 +2,14 @@
 
 A voice companion for Linux desktops. Say “next tab” for a quick action, or ask for a task and steer it as it works.
 
-**M0 · Technical validation.** [Read the findings and run the probes](docs/m0.md). The Rust workspace is still empty. The companion and daemon are planned for later milestones.
+**M1 · Typed local control.** [Run the daemon and CLI](docs/m1.md) on Niri. Use previews, per-app approvals and a local stop command. Voice and the companion are planned for M2.
+
+```sh
+cargo build --locked --workspace
+./target/debug/wispd
+```
+
+In a second terminal, run `./target/debug/wisp ask --preview "open downloads"`.
 
 ## Planned experience
 
@@ -12,6 +19,8 @@ Everyday commands should work offline after a small speech model is installed. M
 
 ## Start here
 
+- [M1 usage and tests](docs/m1.md) cover the commands available today.
+- [M0 findings](docs/m0.md) document the compatibility probes and open checks.
 - [Product requirements](PRD.md) define the v0.1 scope and acceptance criteria.
 - [Build plan](build.md) covers technical validation, implementation order and verification.
 

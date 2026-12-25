@@ -1,12 +1,11 @@
 # Building Wisp
 
-**Implementation plan for [Wisp v0.1](PRD.md).** The repository currently contains an empty Rust workspace. The [M0 report](docs/m0.md) includes runnable probes and the remaining checks. There is no packaged application yet. The check below works today with Cargo supporting Rust edition 2024.
+**M1 is implemented.** See [typed control](docs/m1.md) for setup, supported commands and current limitations. The [M0 report](docs/m0.md) tracks compatibility checks. The UI, live voice and provider sections below describe future work.
 
 ```sh
-cargo metadata --offline --no-deps --format-version 1
+cargo build --locked --workspace
+cargo test --locked --workspace
 ```
-
-Expect an empty workspace member list until M1. The CLI and crate layout below describe the intended implementation.
 
 ## Components and boundaries
 
@@ -42,7 +41,7 @@ Use a disposable desktop session, a test browser profile and non-sensitive fixtu
 3. Route native actions before app-specific shortcuts and AT-SPI controls. Bind requests to a target window and check the target again immediately before dispatch.
 4. Enforce preview, one-time grants, persistent grants and revocation in the daemon. Check permissions again after waiting for approval. Label unverifiable results explicitly.
 
-Planned CLI contract
+CLI contract through M2
 
 | Command | Behavior |
 |---|---|
@@ -85,7 +84,7 @@ Planned CLI contract
 
 ## Verification routine
 
-Once workspace members exist, run the Rust checks from the repository root.
+Run the Rust checks from the repository root.
 
 ```sh
 cargo fmt --all -- --check

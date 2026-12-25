@@ -61,6 +61,10 @@ check_overlay() {
 }
 sleep 2
 check_overlay
+if [[ ${WISP_M1:-0} == 1 ]]; then
+    bash ./m1.sh
+    exit
+fi
 wtype -k Page_Down
 sleep .6
 focused | jq -e '.title | startswith("Wisp scrolled")' >/dev/null

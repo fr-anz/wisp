@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = []
+members = ["crates/protocol", "crates/wisp", "crates/wispd"]
 
 [workspace.package]
 edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process", "sync", "signal"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+wisp-protocol = { path = "crates/protocol" }
