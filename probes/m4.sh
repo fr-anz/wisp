@@ -11,12 +11,8 @@ cat > "$runtime/pw-play" <<'EOF'
 #!/bin/sh
 cat > "$XDG_RUNTIME_DIR/played"
 if test -f "$XDG_RUNTIME_DIR/disconnected"; then exit 1; fi
-exec sleep 10
-EOF
-cat > "$runtime/pw-record" <<'EOF'
-#!/bin/sh
-touch "$XDG_RUNTIME_DIR/captured"
-exec sleep 10
+while test ! -e "$XDG_RUNTIME_DIR/release"; do sleep .02; done
+touch "$XDG_RUNTIME_DIR/finished"
 EOF
 chmod +x "$runtime"/pw-*
 mkdir "$runtime/bad"
@@ -24,10 +20,11 @@ echo wrong > "$runtime/bad/ggml-tiny.en.bin"
 if wisp models install "$runtime/bad"; then exit 1; fi
 test ! -e "$XDG_DATA_HOME/wisp/models/ggml-tiny.en.bin"
 if [[ -d target/m0/whisper/models ]]; then
-    export PATH="$PWD/target/m0/whisper/build/bin:$PATH"
+    export PATH="$runtime:$PWD/target/m0/whisper/build/bin:$PATH"
     wisp models install target/m0/whisper/models
     wisp models verify
 fi
+source probes/m4-interlock.bash
 wispd &
 for i in {1..50}; do [[ -S "$runtime/wisp/control.sock" ]] && break; sleep .05; done
 wisp doctor
@@ -37,10 +34,7 @@ wisp speech contextual
 if wisp unknown; then exit 1; fi
 for i in {1..50}; do cmp -s crates/wispd/prompts/error.pcm "$runtime/played" && break; sleep .03; done
 cmp crates/wispd/prompts/error.pcm "$runtime/played"
-if wisp listen >"$runtime/rejected" 2>&1; then exit 1; fi
-grep 'Wait for spoken feedback' "$runtime/rejected"
-test ! -e "$runtime/captured"
-wisp stop
+check_capture_interlock touch "$runtime/release"
 sleep .6
 touch "$runtime/disconnected"
 wisp speech always
