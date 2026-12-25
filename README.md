@@ -4,16 +4,16 @@
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
-The [Quickshell HUD](ui/overlay.qml) brings Wisp’s glowing flame cursor to the bottom-right corner while you speak. A live mic meter shows what it hears. The flame glides along curved paths, leaves a comet trail, marks clicks with ripples and traces drags. It returns with a brief reply bubble, then disappears. The HUD never takes keyboard focus. Clicks pass through everywhere except the **Stop** button.
+The [Quickshell HUD](ui/overlay.qml) shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. Clicks pass through except on **Stop**.
 
 > [!WARNING]
-> **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history and window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
+> **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
 >
 > Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
 
 ## Quick start
 
-Use **one unrotated Niri output**. Install Rust with Cargo, GIO and `wtype`. Add Quickshell for the HUD, plus `python-gobject` and `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
+Use **one unrotated Niri output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO, GNU coreutils and `wtype`. Add Quickshell for the HUD, plus `python-gobject` and `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace
@@ -33,7 +33,18 @@ Mod+Space repeat=false { spawn "wisp" "ptt"; }
 Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 ```
 
-### Choose a vision provider
+### Open the desktop app
+
+Launch **Wisp** from the desktop launcher after installation, or run `wisp app` from the checkout. The native GTK4 and Libadwaita app (`wisp-app`) has four tabs.
+
+- **Control** shows live status, runs typed goals and offers **Start Live**, **Push-to-Talk** and **Stop**. Start or restart the daemon and launch or reload the HUD here.
+- **Provider & Models** starts ChatGPT browser sign-in with one click. Choose SubQ AI, OpenAI API, OpenRouter, Local (Ollama or LM Studio) or Custom for compatible endpoints. Refresh the live model picker or enter a model, then set thinking effort.
+- **Voice & Audio** selects the microphone, local recognizer and spoken feedback.
+- **Shortcuts & System** provides Niri bindings to copy and an option to start the daemon at login via the installed user service.
+
+**Test Connection** checks the model catalog without sending screenshots. **Save & Apply** reloads the provider and cancels active work. API keys use GNOME Keyring or another Secret Service via `secret-tool` from libsecret.
+
+### Choose a vision provider from the CLI
 
 **Sign in with ChatGPT.** With no provider file, Wisp uses OpenAI’s [open-source OAuth flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Install `xdg-utils` and grant plan access in your browser. No API key is required. Tokens stay in daemon memory, so sign in again after a restart.
 
@@ -44,20 +55,7 @@ wisp model
 
 Use `wisp model SLUG` to select a listed model and `wisp logout` to sign out.
 
-**OpenAI-compatible vision endpoint.** For a local VLM or a hosted model such as SubQ Savant, check that the server supports nonstreaming Chat Completions, system messages, PNG data URLs and strict JSON schema output. Set the full endpoint and model name in `~/.config/wisp/provider.toml`.
-
-```toml
-endpoint = "http://127.0.0.1:8080/v1/chat/completions"
-model = "your-model-name"
-vision = true
-keyring = false
-
-# Optional, if supported by the model
-# reasoning_effort = "low"
-# max_tokens = 512
-```
-
-Use HTTPS for remote servers. For bearer keys, enable `keyring` and follow the [Secret Service setup](docs/providers.md). Restart `wispd` after editing the file and check `wisp model`. Wisp never silently switches providers.
+**OpenAI-compatible vision endpoint.** Set the full Chat Completions URL and model in `~/.config/wisp/provider.toml`, enable vision and run `wisp reload-provider`. See [provider configuration](docs/providers.md) for a local example, protocol requirements and key storage.
 
 ### Try a typed goal
 
@@ -67,6 +65,21 @@ wisp --delay 3 "Open the first search result"
 ```
 
 Use `--delay 1` through `--delay 5` to give yourself time to switch windows. Wisp checks the desktop after each action. Verify the result yourself, especially if the target moves.
+
+Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring at the last click help the model aim. AT-SPI supplies control centers where available, including entries, lists and tree items. The model can use `submit TEXT` to type one line and press Return in one step. Compatible providers reuse HTTP connections across requests.
+
+## CLI reference
+
+| Command | Purpose |
+| --- | --- |
+| `wisp app`, `wisp setup`, `wisp settings` | Open the desktop app. |
+| `wisp model [SLUG]` | List models or select one. |
+| `wisp effort [default\|low\|medium\|high\|max\|xhigh]` | Show or set reasoning effort. |
+| `wisp reload-provider` | Reload provider settings and clear task history. |
+| `wisp mic [SOURCE]` | List inputs or select a source. Use `default` for the system input. |
+| `wisp stt [auto\|parakeet\|whisper]` | Inspect or select the local recognizer. |
+| `wisp stop` | Cancel recording, live listening or the current task. |
+| `wisp status`, `wisp doctor` | Show daemon state or diagnose missing dependencies. |
 
 ## Local voice
 
@@ -87,7 +100,7 @@ Run `wisp mic` to list inputs with `pactl`. Select one with `wisp mic SOURCE` or
 | --- | --- |
 | `wisp ptt` | Tap once to record, again to send. Noise and silence never submit a command. Stop or the 30-second timeout discards the recording. |
 | `wisp talk` | Speak one command. About 1.1 seconds of quiet ends it, or tap again to send early. |
-| `wisp live` | Listen again after each reply. Say “stop” while listening or press Ctrl-C to exit. |
+| `wisp live` | Listen again after each reply. The HUD stays visible across silent retries to avoid flicker. Say “stop” while listening or press Ctrl-C to exit. |
 
 **Redirect mid-task** by triggering `wisp ptt` or `wisp talk` while Wisp is working. The daemon keeps up to eight recent turns in memory for follow-ups. `wisp reset` cancels work and clears that history.
 
@@ -103,7 +116,7 @@ WISP_DRIVE=1 probes/desktop.sh  # Disposable nested Niri session, requires a deb
 packaging/arch/build.sh        # Build the x86-64 Arch package under target/arch/
 ```
 
-On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package includes a user service and HUD. Start the packaged overlay with `qs -p /usr/share/wisp/overlay.qml`.
+On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `gtk4>=4.14`, `libadwaita>=1.6` and GNU coreutils. It installs `wisp`, `wispd`, `wisp-app`, the Wisp desktop entry and icon, the HUD and the `wispd.service` user unit. Start the packaged overlay with `qs -p /usr/share/wisp/overlay.qml`.
 
 [Desktop control and limits](docs/drive.md) · [Provider configuration](docs/providers.md) · [Audio and Arch setup](docs/m4.md)
 

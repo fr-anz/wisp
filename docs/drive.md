@@ -2,7 +2,7 @@
 
 Use matching builds of the CLI and daemon on one unrotated Niri output. Configure a [multimodal provider](providers.md), install GIO and wtype, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a floating cursor with a clickable Stop button.
 
-**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay.
+**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The helper does not request field values or document text.
 
 ```sh
 wisp open firefox
@@ -21,7 +21,7 @@ The daemon keeps up to eight recent turns in memory, including short goals, summ
 
 ## Execution and limits
 
-Wisp observes the desktop, requests one step, validates the proposal, executes it and observes the result. Animations and window changes do not invalidate a screenshot. A keyboard proposal aimed at a different focused window goes back to the model for reassessment. Pointer motion can move focus. The model may act on outdated coordinates, so supervise tasks and stop if the target changes unexpectedly.
+Wisp observes the desktop, requests one step, validates the proposal, executes it and observes the result. The model sees coordinate marks and a ring at the previous click on its copy of the screenshot. A `submit TEXT` proposal types one line (up to 512 bytes) and presses Return without another observation. Animations and window changes do not invalidate a screenshot. A keyboard proposal aimed at a different focused window goes back to the model for reassessment. Pointer motion can move focus. The model may act on outdated coordinates, so supervise tasks and stop if the target changes unexpectedly.
 
 The loop allows 25 proposals, four unsuccessful attempts and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
 
