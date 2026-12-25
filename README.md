@@ -9,7 +9,7 @@ The [Quickshell HUD](ui/overlay.qml) shows microphone activity, pointer movement
 > [!WARNING]
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
 >
-> Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
+> Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. If the AT-SPI helper fails, Wisp stops desktop control. Run `wisp doctor` to check PyGObject and access to the accessibility bus. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
 
 ## Quick start
 
