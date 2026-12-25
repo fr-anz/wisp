@@ -1,6 +1,11 @@
 mod action;
+mod chatgpt;
 mod engine;
 mod linux;
+mod provider;
+mod speech;
+mod vision;
+mod voice;
 
 use anyhow::{Context, Result, ensure};
 use engine::Engine;
@@ -10,7 +15,6 @@ use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     io::AsyncReadExt,
@@ -37,7 +41,7 @@ async fn serve(mut client: UnixStream, server: Arc<Server>) -> Result<()> {
         tokio::select! {
             biased;
             _=client.read(&mut extra)=>return Ok(()),
-            result=timeout(Duration::from_secs(10),server.engine.handle_delayed(req.command,req.delay_secs))=>
+            result=timeout(req.command.timeout(),server.engine.handle_delayed(req.command,req.delay_secs))=>
                 result.unwrap_or_else(|_|Err(anyhow::anyhow!("Timed out. Check the desktop before retrying.")))
         }
     };

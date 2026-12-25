@@ -2,6 +2,7 @@ use anyhow::{Result, bail, ensure};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    Github(String),
     Launch(String),
     Downloads,
     Scroll(bool),
@@ -66,6 +67,7 @@ pub struct Plan {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Github(String),
     Launch {
         desktop: String,
         directory: Option<String>,

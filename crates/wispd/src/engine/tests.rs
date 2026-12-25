@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use tokio::sync::Notify;
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     focus: AtomicU64,
     count: AtomicU64,
     ready: Notify,
@@ -46,7 +46,7 @@ async fn request(e: &Engine<Fake>) -> Uuid {
     e.handle(ask()).await.unwrap();
     e.state.lock().unwrap().pending.as_ref().unwrap().ticket
 }
-fn setup() -> (tempfile::TempDir, Engine<Fake>) {
+pub(super) fn setup() -> (tempfile::TempDir, Engine<Fake>) {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::new(Fake::default(), dir.path().join("grants.toml")).unwrap();
     (dir, e)
@@ -193,5 +193,273 @@ async fn unrelated_ticket_cannot_approve_or_discard() {
     );
     assert!(e.handle(ask()).await.is_err());
     e.handle(Deny { ticket }).await.unwrap();
+    assert_eq!(e.desktop.count.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn voice_requires_original_focus_and_uses_typed_approval() {
+    let (_dir, e) = setup();
+    for window in [None, Some(42)] {
+        assert!(e.submit(ask(), 0, Origin::Voice { window }).await.is_err());
+        assert!(e.state.lock().unwrap().pending.is_none());
+    }
+    let approval = e
+        .submit(ask(), 0, Origin::Voice { window: Some(0) })
+        .await
+        .unwrap();
+    assert!(approval.contains("Approval required"));
+    assert_eq!(e.desktop.count.load(SeqCst), 0);
+    let ticket = e.state.lock().unwrap().pending.as_ref().unwrap().ticket;
+    e.handle(Allow {
+        ticket,
+        always: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(e.desktop.count.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn chatgpt_requires_fresh_one_time_approval_even_with_grant() {
+    let (_dir, e) = setup();
+    e.state
+        .lock()
+        .unwrap()
+        .grants
+        .allow
+        .insert("zen:scroll".into());
+    let proposal = || provider::Proposal {
+        kind: Kind::Action,
+        text: "scroll down".into(),
+    };
+    assert!(
+        e.review_step(proposal(), "scroll", Some(1), 0)
+            .await
+            .is_err()
+    );
+    for stale in [true, false] {
+        e.desktop.focus.store(0, SeqCst);
+        e.review_step(proposal(), "scroll", Some(0), 0)
+            .await
+            .unwrap();
+        let ticket = e.state.lock().unwrap().pending.as_ref().unwrap().ticket;
+        assert!(
+            e.handle(Allow {
+                ticket,
+                always: true
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(e.desktop.count.load(SeqCst), 0);
+        if stale {
+            e.desktop.focus.store(1, SeqCst);
+        }
+        assert_eq!(
+            e.handle(Allow {
+                ticket,
+                always: false
+            })
+            .await
+            .is_err(),
+            stale
+        );
+    }
+    assert_eq!(e.desktop.count.load(SeqCst), 1);
+    e.handle(Stop).await.unwrap();
+    assert!(
+        e.review_step(proposal(), "scroll", Some(0), 0)
+            .await
+            .is_err()
+    );
+    assert!(e.state.lock().unwrap().pending.is_none());
+}
+
+#[tokio::test]
+async fn chatgpt_sharing_denial_and_logout_clear_work() {
+    let (_dir, e) = setup();
+    for (epoch, logout) in [false, true].into_iter().enumerate() {
+        let ticket = Uuid::new_v4();
+        e.pending_chat(
+            epoch as u64,
+            ticket,
+            Decision::Share {
+                model: "test".into(),
+                goal: "private".into(),
+                focus: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            e.handle(Allow {
+                ticket,
+                always: true
+            })
+            .await
+            .is_err()
+        );
+        if logout {
+            e.handle(Logout).await.unwrap();
+        } else {
+            e.handle(Deny { ticket }).await.unwrap();
+        }
+        assert!(
+            e.handle(Allow {
+                ticket,
+                always: false
+            })
+            .await
+            .is_err()
+        );
+        assert!(!e.handle(Status).await.unwrap().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn github_search_is_url_encoded_and_only_from_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::new(crate::linux::Linux, dir.path().join("grants.toml")).unwrap();
+    let proposal = |text: &str| provider::Proposal {
+        kind: Kind::Github,
+        text: text.into(),
+    };
+    for query in ["elsewhere", "https://example.org", "a&b", ""] {
+        assert!(
+            e.review_step(proposal(query), "find fr-anz/wisp", None, 0)
+                .await
+                .is_err()
+        );
+    }
+    let prompt = e
+        .review_step(proposal("fr-anz/wisp"), "find fr-anz/wisp", None, 0)
+        .await
+        .unwrap();
+    assert!(prompt.contains("https://github.com/search?type=repositories&q=fr-anz%2Fwisp"));
+    e.handle(Stop).await.unwrap();
+}
+
+#[tokio::test]
+async fn drive_preferences_survive_restart_but_session_consent_does_not() {
+    let (_dir, e) = setup();
+    let set = |mode| Mode { mode: Some(mode) };
+    assert!(
+        e.handle(Mode { mode: None })
+            .await
+            .unwrap()
+            .contains("mode: autonomous")
+    );
+    for mode in [ControlMode::Manual, ControlMode::Autonomous] {
+        e.handle(set(mode)).await.unwrap();
+        e.handle(set(ControlMode::Session)).await.unwrap();
+        assert!(!e.state.lock().unwrap().session);
+        e.state.lock().unwrap().session = true;
+        e.handle(Speech {
+            mode: SpeechMode::Off,
+        })
+        .await
+        .unwrap();
+        let saved = fs::read_to_string(e.path.with_file_name("config.toml")).unwrap();
+        assert!(!saved.contains("session"));
+        let fresh = Engine::new(Fake::default(), e.path.clone()).unwrap();
+        {
+            let state = fresh.state.lock().unwrap();
+            assert_eq!(state.mode, mode);
+            assert!(!state.session);
+        }
+        e.handle(set(mode)).await.unwrap();
+        assert!(!e.state.lock().unwrap().session);
+    }
+    for grant in ["all", "session"] {
+        e.state.lock().unwrap().session = true;
+        e.control.send_modify(|s| {
+            s.active = true;
+            s.mode = Some(ControlMode::Session);
+        });
+        let json = e
+            .handle(WatchControlJson { after_seq: None })
+            .await
+            .unwrap();
+        assert!(
+            serde_json::from_str::<wisp_protocol::ControlState>(&json)
+                .unwrap()
+                .active
+        );
+        e.handle(Revoke {
+            grant: grant.into(),
+        })
+        .await
+        .unwrap();
+        assert!(!e.state.lock().unwrap().session);
+        assert_eq!(e.handle(WatchControl { after: None }).await.unwrap(), "off");
+    }
+}
+
+pub(super) fn turn(goal: &str) -> Turn {
+    Turn {
+        goal: plain(goal, 120),
+        status: "running",
+        summary: String::new(),
+        actions: 2,
+    }
+}
+
+#[tokio::test]
+async fn memory_bounds_reset_and_logout() {
+    let (_dir, e) = setup();
+    for clear in [Reset, Logout] {
+        {
+            let mut state = e.state.lock().unwrap();
+            for i in 0..10 {
+                state.current = Some(turn(&format!("open page {i}")));
+                state.remember("done", "password is private");
+            }
+            assert_eq!(state.memory.len(), 8);
+            assert_eq!(state.memory[0].goal, "open page 2");
+            assert_eq!(state.memory[7].summary, "[redacted]");
+            assert_eq!(turn("token=private").goal, "[redacted]");
+        }
+        e.handle(clear).await.unwrap();
+        assert!(e.state.lock().unwrap().memory.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn talk_redirects_before_reacquiring_busy_lock() {
+    let (_dir, e) = setup();
+    let busy = e.busy.lock().await;
+    let mut cancelled = e.cancel.subscribe();
+    e.state.lock().unwrap().current = Some(turn("open the issues"));
+    tokio::select! {
+        biased;
+        _=e.handle(Talk{mode:None})=>panic!("must wait for previous task"),
+        _=cancelled.changed()=>{}
+    }
+    drop(busy);
+    let state = e.state.lock().unwrap();
+    assert_eq!(state.epoch, 1);
+    assert_eq!(state.memory[0].status, "redirected");
+    assert_eq!(state.memory[0].goal, "open the issues");
+}
+
+#[tokio::test]
+async fn spoken_stop_and_live_cancellation() {
+    let (_dir, e) = setup();
+    for word in ["Stop", "CANCEL", "never mind", "quit", "exit"] {
+        assert!(
+            e.spoken(word.into(), None, None, 0)
+                .await
+                .unwrap()
+                .ends_with("Cancelled")
+        );
+    }
+    let token = e.handle(LiveToken).await.unwrap().parse().unwrap();
+    e.handle(Stop).await.unwrap();
+    assert_eq!(
+        e.handle(LiveTurn { mode: None, token })
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Cancelled"
+    );
     assert_eq!(e.desktop.count.load(SeqCst), 0);
 }

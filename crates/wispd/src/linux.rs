@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
     env,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -16,8 +17,9 @@ use tokio::{
 };
 
 pub struct Linux;
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Window {
+    pid: Option<u32>,
     id: u64,
     app_id: Option<String>,
     workspace_id: u64,
@@ -29,8 +31,12 @@ struct Workspace {
     output: Option<String>,
 }
 
-fn tool(name: &str) -> bool {
-    env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p.join(name).is_file())
+pub fn tool(name: &str) -> bool {
+    env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
+        p.join(name)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 fn process(program: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(program);
@@ -40,7 +46,7 @@ fn process(program: &str, args: &[&str]) -> Command {
         .stderr(Stdio::null());
     cmd
 }
-async fn query(program: &str, args: &[&str]) -> Result<String> {
+pub(crate) async fn query(program: &str, args: &[&str]) -> Result<String> {
     let out = timeout(Duration::from_secs(2), process(program, args).output())
         .await
         .with_context(|| format!("{program} timed out"))?
@@ -51,10 +57,24 @@ async fn query(program: &str, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
+pub async fn focus_id() -> Option<u64> {
+    focused().await.ok().map(|w| w.id)
+}
 async fn focused() -> Result<Window> {
     let data = query("niri", &["msg", "-j", "focused-window"]).await?;
     serde_json::from_str::<Option<Window>>(&data)?.context("No focused window")
 }
+pub async fn page() -> Result<crate::engine::screen::Page> {
+    let win = focused().await?;
+    let app = win.app_id.as_deref().context("Missing app identity")?;
+    ensure!(browser(app), "Focus a supported browser page");
+    let pid = win.pid.context("Missing browser process ID")?;
+    let data=query("/usr/bin/python3",&["-I","-c",include_str!("read_page.py"),&pid.to_string()]).await
+        .context("Cannot inspect page. Focus the document outside editable fields and check AT-SPI and python-gobject.")?;
+    ensure!(win == focused().await?, "Focus changed during observation");
+    crate::engine::screen::Page::parse(win.id, pid, app, &data)
+}
+
 async fn destination(from: u64, index: u8) -> Result<u64> {
     let data = query("niri", &["msg", "-j", "workspaces"]).await?;
     let workspaces: Vec<Workspace> = serde_json::from_str(&data)?;
@@ -70,7 +90,7 @@ async fn destination(from: u64, index: u8) -> Result<u64> {
     Ok(dest.id)
 }
 
-fn application(name: &str) -> Result<&'static [&'static str]> {
+pub(crate) fn application(name: &str) -> Result<&'static [&'static str]> {
     Ok(match name {
         "calculator" => &[
             "org.gnome.Calculator",
@@ -86,7 +106,7 @@ fn application(name: &str) -> Result<&'static [&'static str]> {
         _ => bail!("Unsupported app. Try calculator, Zen, Firefox, Brave, Spotify or Files."),
     })
 }
-fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
+fn data_dirs() -> Vec<PathBuf> {
     let home = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
@@ -97,6 +117,39 @@ fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
         .chain(env::split_paths(&paths))
         .filter(|p| p.is_absolute())
         .collect();
+    dirs
+}
+pub(crate) fn desktop_named(name: &str) -> Result<(String, String)> {
+    for dir in data_dirs() {
+        let Ok(entries) = std::fs::read_dir(dir.join("applications")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "desktop") || !path.is_file() {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if id.eq_ignore_ascii_case(name)
+                || std::fs::read_to_string(&path).is_ok_and(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("Name="))
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                })
+            {
+                return Ok((
+                    id.into(),
+                    path.to_str().context("Invalid desktop path")?.into(),
+                ));
+            }
+        }
+    }
+    bail!("No installed desktop entry for {name}")
+}
+pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
+    let dirs = data_dirs();
     for id in ids {
         for dir in &dirs {
             let path = dir.join("applications").join(format!("{id}.desktop"));
@@ -128,7 +181,7 @@ fn browser(app: &str) -> bool {
             | "google-chrome"
     )
 }
-fn safe_window(app: &str) -> bool {
+pub(crate) fn safe_window(app: &str) -> bool {
     browser(app)
         || matches!(
             app,
@@ -199,8 +252,11 @@ impl Desktop for Linux {
         .collect();
         format!(
             "Launch, Downloads, scroll, tabs, workspaces, media\nNiri socket: {} · Missing tools: {}",
-            if env::var_os("NIRI_SOCKET").is_some() {
-                "configured"
+            if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
+                .metadata()
+                .is_ok_and(|m| m.file_type().is_socket()))
+            {
+                "present"
             } else {
                 "missing"
             },
@@ -213,6 +269,19 @@ impl Desktop for Linux {
     }
     async fn resolve(&self, action: &Action) -> Result<Plan> {
         match action {
+            Action::Github(name) => {
+                let mut url = reqwest::Url::parse("https://github.com/search")?;
+                url.query_pairs_mut()
+                    .append_pair("type", "repositories")
+                    .append_pair("q", name);
+                return Ok(Plan {
+                    grant: "github.com:search".into(),
+                    description: format!(
+                        "send {name} to GitHub and open {url} in the default browser"
+                    ),
+                    operation: Operation::Github(url.into()),
+                });
+            }
             Action::Downloads | Action::Launch(_) => return launch(action).await,
             Action::Media(command) => {
                 let players = query("playerctl", &["-l"])
@@ -299,6 +368,7 @@ impl Desktop for Linux {
 
     async fn execute(&self, plan: &Plan, permit: Permit<'_>) -> Result<String> {
         let mut cmd = match &plan.operation {
+            Operation::Github(url) => process("xdg-open", &[url]),
             Operation::Launch { desktop, directory } => {
                 let mut cmd = process("gio", &["launch", desktop]);
                 if let Some(path) = directory {
