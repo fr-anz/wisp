@@ -20,7 +20,9 @@ controls = []
 editable = False
 
 roles = (A.Role.PUSH_BUTTON, A.Role.CHECK_BOX, A.Role.RADIO_BUTTON, A.Role.PAGE_TAB,
-         A.Role.LINK, A.Role.MENU_ITEM, A.Role.TOGGLE_BUTTON, A.Role.PUSH_BUTTON_MENU)
+         A.Role.LINK, A.Role.MENU_ITEM, A.Role.TOGGLE_BUTTON, A.Role.PUSH_BUTTON_MENU,
+         A.Role.ENTRY, A.Role.COMBO_BOX, A.Role.LIST_ITEM, A.Role.TREE_ITEM,
+         A.Role.SPIN_BUTTON, A.Role.ICON)
 
 
 def bounds(node, frame, layout):
@@ -59,13 +61,16 @@ def inspect(window, frame):
             if role == A.Role.PASSWORD_TEXT:
                 sys.exit(10)
             focused = window["is_focused"] and states.contains(A.StateType.FOCUSED)
-            if states.contains(A.StateType.EDITABLE):
+            is_editable = states.contains(A.StateType.EDITABLE)
+            if is_editable:
                 editable |= focused
-            elif role in roles or (focused and role not in (A.Role.FRAME, A.Role.TEXT, A.Role.DOCUMENT_WEB)):
-                name = node.get_name()
-                if name:
-                    if len(name) > 512 or len(controls) - start >= 256:
-                        return
+            if len(controls) - start < 256 and (role in roles or (
+                    focused and not is_editable and role not in
+                    (A.Role.FRAME, A.Role.TEXT, A.Role.DOCUMENT_WEB))):
+                # Some toolkits mirror a field's contents in its accessible name.
+                field = is_editable or role in (A.Role.ENTRY, A.Role.COMBO_BOX, A.Role.SPIN_BUTTON)
+                name = node.get_role_name() if field else node.get_name()
+                if name and len(name) <= 512:
                     controls.append(dict(role=node.get_role_name(), name=name, focused=focused,
                                          bounds=bounds(node, frame, window["layout"])))
         budget -= node.get_child_count()

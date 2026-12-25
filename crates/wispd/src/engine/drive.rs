@@ -97,6 +97,7 @@ enum Step {
     Scroll(u32, u32, i32),
     Key(String),
     Text(String),
+    Submit(String),
     Focus(u64),
     Launch(String),
 }
@@ -107,9 +108,13 @@ impl Step {
             ensure!(n < 1000, "Coordinate outside screen");
             Ok(n)
         }
-        if let Some(text) = raw.strip_prefix("type ") {
+        if let Some((kind @ ("type" | "submit"), text)) = raw.split_once(' ') {
             ensure!(safe(text, 512), "Invalid text input");
-            return Ok(Self::Text(text.into()));
+            return Ok(if kind == "submit" {
+                Self::Submit(text.into())
+            } else {
+                Self::Text(text.into())
+            });
         }
         Ok(match raw.split(' ').collect::<Vec<_>>().as_slice() {
             ["wait"] => Self::Wait,
@@ -171,6 +176,7 @@ impl Step {
             Self::Drag(..) => "Drag",
             Self::Scroll(..) => "Scroll",
             Self::Text(_) => "Type",
+            Self::Submit(_) => "Submit",
             Self::Key(k) => return format!("Key {k}"),
             Self::Workspace(n) => return format!("Workspace {n}"),
             Self::Focus(id) => return format!("Focus {id}"),
@@ -202,7 +208,14 @@ impl Access {
             "Close sensitive fields before desktop control"
         );
         Ok(if code == Some(0) {
-            serde_json::from_slice(data).unwrap_or_default()
+            let mut access: Self = serde_json::from_slice(data).unwrap_or_default();
+            for control in &mut access.controls {
+                control.center = control
+                    .bounds
+                    .map(|[x, y, u, v]| [x.midpoint(u), y.midpoint(v)]);
+            }
+            access.controls.sort_by_key(|c| c.bounds.is_none());
+            access
         } else {
             Self::default()
         })
@@ -215,6 +228,8 @@ struct Control {
     role: String,
     focused: bool,
     bounds: Option<[u32; 4]>,
+    #[serde(skip_deserializing)]
+    center: Option<[u32; 2]>,
 }
 
 #[derive(Default)]
@@ -303,11 +318,15 @@ struct Scene {
 }
 impl Scene {
     async fn read() -> Result<Self> {
-        let overview: Value =
-            serde_json::from_str(&linux::query("niri", &["msg", "-j", "overview-state"]).await?)?;
+        let (overview, outputs, all, workspaces) = tokio::try_join!(
+            linux::query("niri", &["msg", "-j", "overview-state"]),
+            linux::query("niri", &["msg", "-j", "outputs"]),
+            linux::query("niri", &["msg", "-j", "windows"]),
+            linux::query("niri", &["msg", "-j", "workspaces"]),
+        )?;
+        let overview: Value = serde_json::from_str(&overview)?;
         ensure!(overview["is_open"] == false, "Close the workspace overview");
-        let outputs: Value =
-            serde_json::from_str(&linux::query("niri", &["msg", "-j", "outputs"]).await?)?;
+        let outputs: Value = serde_json::from_str(&outputs)?;
         let active = outputs
             .as_object()
             .context("Missing Niri outputs")?
@@ -321,10 +340,8 @@ impl Scene {
                         && active[0]["logical"]["transform"] == "Flipped180")),
             "Use one unrotated output"
         );
-        let all: Vec<Value> =
-            serde_json::from_str(&linux::query("niri", &["msg", "-j", "windows"]).await?)?;
-        let workspaces: Vec<Value> =
-            serde_json::from_str(&linux::query("niri", &["msg", "-j", "workspaces"]).await?)?;
+        let all: Vec<Value> = serde_json::from_str(&all)?;
+        let workspaces: Vec<Value> = serde_json::from_str(&workspaces)?;
         let workspace = workspaces
             .iter()
             .find(|w| w["is_focused"] == true)
@@ -408,7 +425,9 @@ impl Scene {
     }
     fn validate(&self, step: &Step) -> Result<()> {
         match step {
-            Step::Text(_) | Step::Key(_) => ensure!(self.focus().is_some(), "Focus a window first"),
+            Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
+                ensure!(self.focus().is_some(), "Focus a window first")
+            }
 
             Step::Focus(id) => ensure!(
                 self.windows.iter().any(|w| w.id == *id && !w.is_focused),
@@ -436,7 +455,9 @@ struct Observation {
 }
 impl Observation {
     async fn read(stream: &mut Stream) -> Result<Self> {
-        let scene = Scene::read().await?;
+        Self::capture(stream, Scene::read().await?).await
+    }
+    async fn capture(stream: &mut Stream, scene: Scene) -> Result<Self> {
         let frame = stream.fresh().await?;
         ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
         Ok(Self { scene, frame })
@@ -448,7 +469,7 @@ impl Observation {
             && !pixel_change(
                 &self.frame.rgb,
                 &other.frame.rgb,
-                if matches!(step, Step::Text(_)) {
+                if matches!(step, Step::Text(_) | Step::Submit(_)) {
                     0.00018
                 } else {
                     0.0005
@@ -483,7 +504,13 @@ impl Drop for Held<'_> {
     }
 }
 impl Engine {
-    async fn dispatch_step(&self, step: &Step, epoch: u64, launch: Option<&str>) -> Result<()> {
+    async fn dispatch_step(
+        &self,
+        step: &Step,
+        epoch: u64,
+        launch: Option<&str>,
+        pointer: &mut Option<Mouse>,
+    ) -> Result<()> {
         let permit = || Permit {
             state: &self.state,
             epoch,
@@ -494,6 +521,7 @@ impl Engine {
             | Step::Workspace(_)
             | Step::Focus(_)
             | Step::Text(_)
+            | Step::Submit(_)
             | Step::Key(_) => {
                 let mut cmd = match step {
                     Step::Launch(_) => {
@@ -511,9 +539,12 @@ impl Engine {
                         cmd.args(["msg", "action", "focus-window", "--id", &id.to_string()]);
                         cmd
                     }
-                    Step::Text(_) => {
+                    Step::Text(_) | Step::Submit(_) => {
                         let mut cmd = Command::new("wtype");
                         cmd.arg("-").stdin(Stdio::piped());
+                        if matches!(step, Step::Submit(_)) {
+                            cmd.args(["-k", "Return"]);
+                        }
                         cmd
                     }
                     Step::Key(key) => {
@@ -527,7 +558,7 @@ impl Engine {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 let mut child = permit().dispatch(|| Ok(cmd.spawn()?))?;
-                if let Step::Text(text) = step {
+                if let Step::Text(text) | Step::Submit(text) = step {
                     child
                         .stdin
                         .take()
@@ -543,11 +574,21 @@ impl Engine {
                 );
             }
             _ => {
-                let mouse = Mouse::open()?;
+                let mut mouse = match pointer.take() {
+                    Some(mouse) => mouse,
+                    None => Mouse::open()?,
+                };
                 let [x, y] = step.points()[0];
                 // Let the HUD arrive before moving the virtual pointer once.
-                sleep(Duration::from_millis(310)).await;
-                permit().dispatch(|| mouse.motion(x, y))?;
+                sleep(Duration::from_millis(180)).await;
+                // Only retry positioning. Replaying a click or scroll could duplicate input.
+                permit().dispatch(|| {
+                    if mouse.motion(x, y).is_err() {
+                        mouse = Mouse::open()?;
+                        mouse.motion(x, y)?;
+                    }
+                    Ok(())
+                })?;
                 match *step {
                     Step::Scroll(_, _, n) => permit().dispatch(|| mouse.scroll(n))?,
                     Step::Move(..) => (),
@@ -582,6 +623,7 @@ impl Engine {
                     _ => unreachable!(),
                 }
                 mouse.finish().await?;
+                *pointer = Some(mouse);
             }
         }
         Ok(())
@@ -616,11 +658,13 @@ impl Engine {
         }
         let indicator = Controlling(&self.control);
         // Let the passive indicator map before taking the reference image.
-        sleep(Duration::from_millis(350)).await;
+        sleep(Duration::from_millis(80)).await;
         check()?;
         let mut stream =
             Stream::start(initial.outputs["winit"]["logical"]["transform"] == "Flipped180")?;
-        let mut current = Observation::read(&mut stream).await?;
+        let mut current = Observation::capture(&mut stream, initial).await?;
+        let mut pointer = None;
+        let mut last_point = None;
         let mut progress = Progress::default();
         let limit = 25;
         for turn in 0..=limit {
@@ -633,7 +677,7 @@ impl Engine {
                 &progress.history,
                 &memory,
             ))?;
-            let png = current.frame.png()?;
+            let png = current.frame.annotated_png(last_point.take())?;
             {
                 let mut state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
@@ -681,7 +725,7 @@ impl Engine {
             let latest = Scene::read().await?;
             let proposal = Step::parse(&reply.text).and_then(|step| {
                 latest.validate(&step)?;
-                if matches!(step, Step::Text(_) | Step::Key(_)) {
+                if matches!(step, Step::Text(_) | Step::Submit(_) | Step::Key(_)) {
                     ensure!(
                         latest.id() == current.scene.id(),
                         "Reassess the newly focused window"
@@ -713,20 +757,35 @@ impl Engine {
                 number,
                 Some(&step),
             );
-            self.dispatch_step(&step, epoch, launch.as_ref().map(|(_, path)| path.as_str()))
-                .await?;
+            self.dispatch_step(
+                &step,
+                epoch,
+                launch.as_ref().map(|(_, path)| path.as_str()),
+                &mut pointer,
+            )
+            .await?;
+            let points = step.points();
+            if let [point] = points.as_slice() {
+                last_point = Some(*point);
+            }
             if step != Step::Wait {
-                sleep(Duration::from_millis(if step.points().is_empty() {
-                    400
+                sleep(Duration::from_millis(if points.is_empty() {
+                    120
                 } else {
-                    740
+                    200
                 }))
                 .await;
             }
             indicator.update("observing", number, None);
             // Compare frames with the HUD in the same phase, after the compositor repaints.
-            sleep(Duration::from_millis(160)).await;
+            sleep(Duration::from_millis(50)).await;
             let mut next = Observation::read(&mut stream).await?;
+            let mut changed = !current.same(&next, &step);
+            if !changed && !matches!(step, Step::Wait | Step::Move(..)) {
+                sleep(Duration::from_millis(280)).await;
+                next = Observation::read(&mut stream).await?;
+                changed = !current.same(&next, &step);
+            }
             let expected = launch.map(|(id, _)| id);
             let verified = |scene: &Scene| match &step {
                 Step::Focus(id) => scene.id() == Some(*id),
@@ -759,7 +818,7 @@ impl Engine {
                 )?;
             } else if step == Step::Wait {
                 progress.record(&reply.text, "waited", "Check the latest screen")?;
-            } else if !current.same(&next, &step) || matches!(step, Step::Move(..)) {
+            } else if changed || matches!(step, Step::Move(..) | Step::Focus(_) | Step::Launch(_)) {
                 progress.record(&reply.text, "changed", "Verify the visible result")?;
             } else {
                 progress.record(
@@ -813,6 +872,42 @@ mod tests {
         );
     }
     #[test]
+    fn submit_is_one_safe_line() {
+        let step = Step::parse("submit two words").unwrap();
+        assert_eq!(step, Step::Submit("two words".into()));
+        assert_eq!(step.label(), "Submit");
+        for raw in [
+            "submit",
+            "submit ",
+            "submit   ",
+            "submit a\nb",
+            "submit a\tb",
+            "submit a\0",
+        ] {
+            assert!(Step::parse(raw).is_err());
+        }
+        assert!(Step::parse(&format!("submit {}", "x".repeat(513))).is_err());
+    }
+    #[test]
+    fn bounded_controls_precede_unbounded_labels() {
+        let mut controls =
+            vec![json!({"name":"label","role":"link","focused":false,"bounds":null}); 40];
+        controls
+            .push(json!({"name":"target","role":"entry","focused":true,"bounds":[10,21,31,99]}));
+        let data = json!({"editable":true,"controls":controls}).to_string();
+        let scene = Scene {
+            workspace: 1,
+            windows: vec![],
+            outputs: Value::Null,
+            access: Access::inspect(Some(0), data.as_bytes()).unwrap(),
+        };
+        let context = scene.context("goal", &[], &[]);
+        let shown = context["accessibility"]["controls"].as_array().unwrap();
+        assert_eq!(shown.len(), 36);
+        assert_eq!(shown[0]["center"], json!([20, 60]));
+        assert!(shown[1]["center"].is_null());
+    }
+    #[test]
     fn input_requires_current_context() {
         let mut scene = Scene {
             workspace: 1,
@@ -834,6 +929,7 @@ mod tests {
         scene.windows[0].is_focused = false;
         assert!(scene.validate(&Step::Text("a".into())).is_err());
         assert!(scene.validate(&Step::Key("Tab".into())).is_err());
+        assert!(scene.validate(&Step::Submit("a".into())).is_err());
         scene.windows[0].is_focused = true;
         scene.access.editable = true;
         assert!(scene.validate(&Step::Text("a".into())).is_ok());

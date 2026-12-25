@@ -100,14 +100,94 @@ pub struct Frame {
     pub started: Instant,
 }
 impl Frame {
-    pub fn png(&self) -> Result<Vec<u8>> {
+    pub fn annotated_png(&self, last_point: Option<[u32; 2]>) -> Result<Vec<u8>> {
+        let mut rgb = self.rgb.clone();
+        let (width, height) = self.size;
+        let mut paint = |x: i32, y: i32, color: [u8; 3], alpha: u16| {
+            if x as u32 >= width || y as u32 >= height {
+                return;
+            }
+            let offset = ((y as u32 * width + x as u32) * 3) as usize;
+            for (dst, src) in rgb[offset..offset + 3].iter_mut().zip(color) {
+                *dst =
+                    ((u16::from(*dst) * (255 - alpha) + u16::from(src) * alpha + 127) / 255) as u8;
+            }
+        };
+        let position = |n: u32, extent: u32| ((2 * n + 1) * extent / 2000) as i32;
+        const DIGITS: [[u8; 5]; 10] = [
+            [7, 5, 5, 5, 7],
+            [2, 6, 2, 2, 7],
+            [7, 1, 7, 4, 7],
+            [7, 1, 7, 1, 7],
+            [5, 5, 7, 1, 1],
+            [7, 4, 7, 1, 7],
+            [7, 4, 7, 5, 7],
+            [7, 1, 2, 2, 2],
+            [7, 5, 7, 5, 7],
+            [7, 5, 7, 1, 7],
+        ];
+        for i in 1..=9 {
+            let x = position(i * 100, width);
+            let y = position(i * 100, height);
+            for (left, top) in [(x - 6, 0), (0, y - 3)] {
+                for dy in 0..7 {
+                    for dx in 0..13 {
+                        paint(left + dx, top + dy, [0; 3], 155);
+                    }
+                }
+                for (k, digit) in [i, 0, 0].into_iter().enumerate() {
+                    for (row, bits) in DIGITS[digit as usize].iter().enumerate() {
+                        for col in 0..3 {
+                            if bits & (4 >> col) != 0 {
+                                paint(
+                                    left + 1 + 4 * k as i32 + col,
+                                    top + 1 + row as i32,
+                                    [255; 3],
+                                    235,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for d in 0..3 {
+                paint(x, 7 + d, [0; 3], 175);
+                paint(x + 1, 7 + d, [255; 3], 190);
+                paint(13 + d, y, [0; 3], 175);
+                paint(13 + d, y + 1, [255; 3], 190);
+            }
+            for j in 1..=9 {
+                let cy = position(j * 100, height);
+                for d in -3..=3 {
+                    paint(x + d, cy, [0; 3], 64);
+                    paint(x + d, cy + 1, [255; 3], 64);
+                    if d != 0 && d != 1 {
+                        paint(x, cy + d, [0; 3], 64);
+                        paint(x + 1, cy + d, [255; 3], 64);
+                    }
+                }
+            }
+        }
+        if let Some([x, y]) = last_point {
+            let (x, y) = (position(x, width), position(y, height));
+            for dy in -11..=11 {
+                for dx in -11..=11 {
+                    let color = match dx * dx + dy * dy {
+                        0..=2 | 64..=99 => [255, 32, 24],
+                        3..=5 | 49..=63 | 100..=120 => [255, 192, 32],
+                        _ => continue,
+                    };
+                    paint(x + dx, y + dy, color, 255);
+                }
+            }
+        }
         let mut bytes = Vec::new();
         let (w, h) = self.size;
         let mut enc = png::Encoder::new(&mut bytes, w, h);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
-        enc.write_header()?.write_image_data(&self.rgb)?;
+        enc.write_header()?.write_image_data(&rgb)?;
         ensure!(bytes.len() <= 4_194_304, "Screen image too large");
         Ok(bytes)
     }
@@ -151,6 +231,62 @@ impl Stream {
         .context("No fresh desktop frame")?
     }
 }
+fn scaled_size(w: u32, h: u32) -> (u32, u32) {
+    if w <= 1280 && h <= 800 {
+        (w, h)
+    } else if w * 800 >= h * 1280 {
+        (1280, (h * 1280 / w).max(1))
+    } else {
+        ((w * 800 / h).max(1), 800)
+    }
+}
+
+// Measure overlap in integer subpixels: each source pixel spans dst units,
+// each output pixel spans src units. Fractional edge pixels contribute to both boxes.
+fn overlaps(index: u32, src: u32, dst: u32) -> impl Iterator<Item = (u32, u32)> {
+    let start = index * src;
+    let end = start + src;
+    (start / dst..end.div_ceil(dst)).map(move |i| (i, end.min((i + 1) * dst) - start.max(i * dst)))
+}
+
+fn downscale(raw: &[u8], w: u32, h: u32, width: u32, height: u32, flip_y: bool) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    if (w, h) == (width, height) {
+        for y in 0..h {
+            let start = ((if flip_y { h - 1 - y } else { y }) * w * 4) as usize;
+            for pixel in raw[start..start + w as usize * 4].as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            }
+        }
+        return rgb;
+    }
+    let columns = (0..width)
+        .flat_map(|x| {
+            overlaps(x, w, width).map(move |(sx, weight)| (x as usize, (sx * 4) as usize, weight))
+        })
+        .collect::<Vec<_>>();
+    let area = u64::from(w * h);
+    let mut row = vec![[0u64; 3]; width as usize];
+    for y in 0..height {
+        row.fill([area / 2; 3]);
+        for (sy, wy) in overlaps(y, h, height) {
+            let line = if flip_y { h - 1 - sy } else { sy };
+            let pixels = &raw[(line * w * 4) as usize..];
+            for &(x, offset, wx) in &columns {
+                let weight = u64::from(wx * wy);
+                let sum = &mut row[x];
+                sum[0] += weight * u64::from(pixels[offset + 2]);
+                sum[1] += weight * u64::from(pixels[offset + 1]);
+                sum[2] += weight * u64::from(pixels[offset]);
+            }
+        }
+        for sum in &row {
+            rgb.extend_from_slice(&sum.map(|v| (v / area) as u8));
+        }
+    }
+    rgb
+}
+
 fn produce(conn: Connection, tx: &watch::Sender<Slot>, flip_y: bool) -> Result<()> {
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = &queue.handle();
@@ -201,20 +337,8 @@ fn produce(conn: Connection, tx: &watch::Sender<Slot>, flip_y: bool) -> Result<(
         request.destroy();
         buf.destroy();
         pool.destroy();
-        let scale = (w as f64 / 1200.).max(h as f64 / 760.).max(1.);
-        let (width, height) = (
-            ((w as f64 / scale) as u32).max(1),
-            ((h as f64 / scale) as u32).max(1),
-        );
-        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-        for y in 0..height {
-            let line = y * h / height;
-            let row = if flip_y { h - 1 - line } else { line } * w;
-            for x in 0..width {
-                let i = ((row + x * w / width) * 4) as usize;
-                rgb.extend_from_slice(&[raw[i + 2], raw[i + 1], raw[i]]);
-            }
-        }
+        let (width, height) = scaled_size(w, h);
+        let rgb = downscale(&raw, w, h, width, height, flip_y);
         if tx
             .send(Some(Ok(Arc::new(Frame {
                 size: (width, height),
@@ -225,7 +349,7 @@ fn produce(conn: Connection, tx: &watch::Sender<Slot>, flip_y: bool) -> Result<(
         {
             break;
         }
-        std::thread::sleep(Duration::from_millis(150).saturating_sub(started.elapsed()));
+        std::thread::sleep(Duration::from_millis(60).saturating_sub(started.elapsed()));
     }
     Ok(())
 }
@@ -250,7 +374,8 @@ impl Mouse {
         (t.tv_sec * 1000 + t.tv_nsec / 1_000_000) as u32
     }
     pub fn motion(&self, x: u32, y: u32) -> Result<()> {
-        self.pointer.motion_absolute(Self::time(), x, y, 1000, 1000);
+        self.pointer
+            .motion_absolute(Self::time(), x * 2 + 1, y * 2 + 1, 2000, 2000);
         self.flush()
     }
     pub fn button(&self, code: u32, down: bool) -> Result<()> {
@@ -271,8 +396,9 @@ impl Mouse {
     }
     // Closing the socket after flush alone can discard the last release or wheel
     // event. Keep the connection alive until the compositor acknowledges it.
-    pub async fn finish(self) -> Result<()> {
-        tokio::task::spawn_blocking(move || self.conn.roundtrip()).await??;
+    pub async fn finish(&self) -> Result<()> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || conn.roundtrip()).await??;
         Ok(())
     }
     pub fn emergency_release(&self) {
@@ -284,5 +410,65 @@ impl Mouse {
         self.pointer.frame();
         self.conn.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_box_preserves_thin_lines_and_orientation() {
+        let raw = [
+            0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0,
+        ];
+        assert_eq!(
+            downscale(&raw, 3, 2, 2, 2, true),
+            [0, 0, 255, 0, 0, 255, 85, 0, 0, 85, 0, 0]
+        );
+        assert_eq!(downscale(&raw, 3, 2, 1, 1, false), [43, 0, 128]);
+        assert_eq!(&downscale(&raw, 3, 2, 3, 2, true)[..3], &[0, 0, 255]);
+        assert_eq!(scaled_size(3840, 2160), (1280, 720));
+        assert_eq!(scaled_size(1440, 2560), (450, 800));
+        assert_eq!(scaled_size(1, 8192), (1, 800));
+        assert_eq!(scaled_size(8192, 1), (1280, 1));
+        assert_eq!(scaled_size(320, 240), (320, 240));
+    }
+
+    #[test]
+    fn annotations_are_confined_to_model_png() {
+        let frame = Frame {
+            size: (1280, 800),
+            rgb: vec![128; 1280 * 800 * 3],
+            started: Instant::now(),
+        };
+        for point in [None, Some([500, 500]), Some([999, 999]), Some([0, 0])] {
+            let png = frame.annotated_png(point).unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+                .read_info()
+                .unwrap();
+            let mut data = vec![0; frame.rgb.len()];
+            let info = reader.next_frame(&mut data).unwrap();
+            assert_eq!((info.width, info.height), frame.size);
+            let pixel = |x: usize, y: usize| &data[(y * 1280 + x) * 3..][..3];
+            assert_ne!(pixel(128, 2), [128; 3]);
+            assert_ne!(pixel(2, 80), [128; 3]);
+            assert_ne!(pixel(128, 80), [128; 3]);
+            assert_eq!(pixel(150, 90), [128; 3]);
+            if let Some([x, y]) = point {
+                assert_eq!(
+                    pixel(
+                        ((2 * x + 1) * 1280 / 2000) as usize,
+                        ((2 * y + 1) * 800 / 2000) as usize
+                    ),
+                    [255, 32, 24]
+                );
+            }
+            if point == Some([500, 500]) {
+                assert_eq!(pixel(649, 400), [255, 32, 24]);
+                assert_eq!(pixel(647, 400), [255, 192, 32]);
+            }
+            assert!(frame.rgb.iter().all(|v| *v == 128));
+        }
     }
 }

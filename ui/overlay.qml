@@ -123,7 +123,7 @@ Scope {
         }
         SequentialAnimation {
             id: glide
-            NumberAnimation { target: cursor; property: "travel"; to: 1; duration: 310; easing.type: Easing.OutCubic }
+            NumberAnimation { target: cursor; property: "travel"; to: 1; duration: 180; easing.type: Easing.OutCubic }
             ScriptAction {
                 script: if (cursor.press) {
                     ripple.x = cursor.tipX - ripple.radius

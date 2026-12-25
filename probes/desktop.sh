@@ -36,6 +36,8 @@ if [[ ${WISP_DRIVE:-0} == 1 ]]; then
     registry=$!
     trap 'kill "$registry" "$pid" 2>/dev/null || true; wait || true' EXIT
     sleep .3
+    GSK_RENDERER=cairo G_DEBUG=fatal-warnings ../target/debug/wisp-app --smoke-test
+    GSK_RENDERER=cairo G_DEBUG=fatal-warnings ../target/debug/wisp setup --smoke-test
     /usr/bin/python3 -u drive.py
     exit
 fi
