@@ -111,13 +111,22 @@ For separate press and release bindings, use `wisp listen` and `wisp release`. S
 ## Development and packaging
 
 ```sh
-cargo test --workspace
-WISP_DRIVE=1 probes/desktop.sh  # Disposable nested Niri session, requires a debug build
-packaging/arch/build.sh        # Build the x86-64 Arch package under target/arch/
+git config core.hooksPath .githooks  # Enable pre-commit (fmt) and pre-push (fmt + clippy) hooks
+cargo test --locked --workspace
+WISP_DRIVE=1 probes/desktop.sh       # Disposable nested Niri session, requires a debug build
+packaging/arch/build.sh              # Build the x86-64 Arch package under target/arch/
 ```
 
 On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `gtk4>=4.14`, `libadwaita>=1.6` and GNU coreutils. It installs `wisp`, `wispd`, `wisp-app`, the Wisp desktop entry and icon, the HUD and the `wispd.service` user unit. Start the packaged overlay with `qs -p /usr/share/wisp/overlay.qml`.
 
+CI runs `cargo fmt`, `cargo clippy`, and `cargo test --locked --workspace` automatically on pushes and pull requests via [GitHub Actions](.github/workflows/ci.yml) — executing inside a [Daytona](https://daytona.io) sandbox when `DAYTONA_API_KEY` is configured and falling back to a `rust:1-trixie` container job on fork PRs. You can also run the Daytona CI script locally with `uv run --python 3.12 --with "daytona[v0-sdk]" python scripts/ci-daytona.py`.
+
 [Desktop control and limits](docs/drive.md) · [Provider configuration](docs/providers.md) · [Audio and Arch setup](docs/m4.md)
 
-*License selection is pending.*
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Wisp by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+Optional local speech models are downloaded on demand at runtime by `wisp models install*` and are not redistributed with Wisp: Whisper Tiny (`MIT`), Silero VAD (`MIT`), and NVIDIA Parakeet-TDT v3 (`CC-BY-4.0`).

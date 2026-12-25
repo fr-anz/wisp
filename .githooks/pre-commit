@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast pre-commit check: verify Rust formatting across the workspace.
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: cargo not found on PATH; skipping rustfmt check" >&2
+    exit 0
+fi
+
+# Only run rustfmt when staged changes include Rust or Cargo files.
+if git diff --cached --name-only --diff-filter=ACMR | grep -Eq '(\.rs$|Cargo\.toml$)'; then
+    echo "pre-commit: checking Rust formatting..."
+    if ! cargo fmt --all -- --check; then
+        echo "pre-commit: formatting check failed. Run 'cargo fmt --all' and re-stage." >&2
+        exit 1
+    fi
+fi
