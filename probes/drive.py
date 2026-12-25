@@ -34,7 +34,7 @@ if len(sys.argv) > 1:
     box.pack_start(entry, False, True, 0)
     box.pack_start(area, True, True, 0)
     area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
-                    Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+                    Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK)
     def event(widget, e):
         if e.type in [Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE, Gdk.EventType.DOUBLE_BUTTON_PRESS, Gdk.EventType.SCROLL]:
             if e.type == Gdk.EventType.BUTTON_PRESS:
@@ -45,6 +45,7 @@ if len(sys.argv) > 1:
             return True
         return False
     area.connect("event",event)
+    area.connect("enter-notify-event", lambda w,e: print("enter", int(e.x), int(e.y), flush=True))
     area.connect("motion-notify-event", lambda w,e: print("drag",int(e.x),int(e.y),flush=True) if e.state & Gdk.ModifierType.BUTTON1_MASK else print("motion",int(e.x),int(e.y),flush=True))
     entry.connect("changed", lambda e: print("TEXT",e.get_text(),flush=True))
     def key(_, e):
@@ -97,7 +98,7 @@ def wait_listening():
 def passive_mic():
     assert json.loads(subprocess.check_output(["niri","msg","-j","focused-window"]))["id"] == target["id"]
     layers = json.loads(subprocess.check_output(["niri","msg","-j","layers"]))
-    assert any(l["namespace"]=="wisp-mic" and l["keyboard_interactivity"]=="None" for l in layers)
+    assert any(l["namespace"]=="wisp-cursor" and l["keyboard_interactivity"]=="None" for l in layers)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -112,8 +113,8 @@ class Handler(BaseHTTPRequestHandler):
         i = len(calls)
         calls.append(metadata)
         layers = json.loads(subprocess.check_output(["niri", "msg", "-j", "layers"]))
-        for namespace in ("wisp-mic", "wisp-cursor"):
-            assert any(l["namespace"] == namespace and l["keyboard_interactivity"] == "None" for l in layers)
+        assert [l["keyboard_interactivity"] for l in layers if l["namespace"] == "wisp-cursor"] == ["None"]
+        assert not any(l["namespace"] == "wisp-mic" for l in layers)
         assert not metadata["windows"] or any(w["focused"] for w in metadata["windows"])
         if phase == "redirect" and not i:
             redirect.append(subprocess.Popen([bin_dir/"wisp","talk"],stdout=subprocess.PIPE,text=True))
@@ -210,6 +211,22 @@ print(Path(os.environ['HOME'],'utterance').read_text())
         assert watcher.stdout.readline().strip() == "off"
         state_log = (home/"states").open("w+")
         stream = subprocess.Popen([bin_dir/"wisp", "watch-control","--json"], stdout=state_log)
+        # Nested 1280x800 output. A click through the label reaches GTK, while
+        # only the circle at the right of the listening pill cancels capture.
+        assert "Listening" in wisp("ptt")
+        time.sleep(1.8)
+        passive_mic()
+        assert "Wisp listening" in wisp("status")
+        for x in (620, 703):
+            subprocess.run(["xdotool", "mousemove", str(x), "681", "sleep", ".2", "click", "1"], check=True)
+            time.sleep(.2)
+            if x == 620:
+                assert "Wisp listening" in wisp("status")
+                passive_mic()
+        assert "Wisp idle" in wisp("status")
+        assert '"phase":"transcribing"' not in (home/"states").read_text()
+        assert json.loads(subprocess.check_output(["niri","msg","-j","focused-window"]))["id"] == target["id"]
+        print("PASS  PTT held through silence, click-through label and Stop without focus change")
         actions = ["focus 999999", "key Escape", "wait", "type Wisp", "key Ctrl+a",
                    "key Ctrl+Shift+z", "move 200 400", "right 210 450", "middle 220 470",
                    "click 250 500", "double 270 500", "drag 270 500 350 620", "scroll 320 600 2",
@@ -292,18 +309,22 @@ print(Path(os.environ['HOME'],'utterance').read_text())
         events=fixture.communicate(timeout=3)[0]
         print(events)
         daemon.wait(timeout=3)
-    assert "ERROR" not in qml and "WARN qml" not in qml and "Error:" not in qml
+    assert "ERROR" not in qml and "Error:" not in qml
+    assert not any("WARN" in line and ("qml" in line.lower() or "overlay.qml" in line) for line in qml.splitlines())
     assert all(a["seq"] < b["seq"] for a,b in zip(states,states[1:]))
     assert any(s["phase"]=="listening" and 0<s["level"]<=1 for s in states)
     assert any(s["phase"]=="done" and s["heard"]=="Now check the first one" and s["reply"]=="done" for s in states)
     assert {"listening","transcribing","done","error","idle","observing","thinking","acting","waiting"} <= {s["phase"] for s in states}
     assert any(s["action"]=="Drag" and s["points"]==[[270,500],[350,620]] for s in states)
     assert any(s["action"]=="Right-click" and s["points"]==[[210,450]] for s in states)
-    assert "BUTTON 3" in events and "BUTTON 2" in events and events.count("motion")>=9
+    # After keyboard input the compositor can send enter instead of motion.
+    # (200,400) on this output is (256,320) minus the GTK area's origin.
+    assert any(event in events for event in ("enter 240 233", "motion 240 233"))
+    assert "BUTTON 3" in events and "BUTTON 2" in events
     assert "rejected" not in events and events.count("CLICKED Delete") == 1
     assert "Dynamic" in events and "Again" in events
     assert all("mode" not in s for s in states)
     assert "TEXT Wisp" in events and "scroll" in events and "2button-press" in events
     assert "Shortcut z" in events and "Shortcut a" in events and "drag " in events
-    assert events.count("button-release")==6
+    assert events.count("button-release")==7
     print("PASS  immediate desktop control, changing screen, recovery, voice, memory, cancellation, password protection and overlay")

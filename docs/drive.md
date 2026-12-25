@@ -1,6 +1,6 @@
 # Desktop control and voice
 
-Use matching builds of the CLI and daemon on one unrotated Niri output. Configure a [multimodal provider](providers.md), install GIO and wtype, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a passive indicator.
+Use matching builds of the CLI and daemon on one unrotated Niri output. Configure a [multimodal provider](providers.md), install GIO and wtype, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a floating cursor with a clickable Stop button.
 
 **Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay.
 
@@ -15,7 +15,7 @@ wisp reset
 
 ## Voice and memory
 
-After [local audio setup](m4.md), press your talk shortcut once and speak. Silence ends recording automatically. Press again during recording to submit early or during execution to interrupt and redirect. For push-to-talk, bind `wisp listen` and `wisp release` separately. Live waits for feedback and listens again. Say “stop” during capture or press Ctrl-C to exit live.
+After [local audio setup](m4.md), press your talk shortcut once and speak. Silence ends recording automatically. Press again during recording to submit early or during execution to interrupt and redirect. For push-to-talk, tap `wisp ptt` once to record and again to submit, or bind `wisp listen` and `wisp release` separately. Live waits for feedback and listens again. Say “stop” during capture or press Ctrl-C to exit live.
 
 The daemon keeps up to eight recent turns in memory, including short goals, summaries, status and action counts. Reset cancels work and clears memory. Logout and daemon exit also clear it.
 

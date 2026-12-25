@@ -17,9 +17,9 @@ Speak naturally or type a goal — Wisp observes your screen, moves the cursor, 
 
 ## Highlights
 
-- **Skydive-style voice workflow** — Press one shortcut (`wisp talk`) to speak with automatic silence detection, or run `wisp live` for continuous hands-free turns. Tap `wisp talk` mid-task to interrupt and redirect Wisp while keeping up to 8 turns of session memory.
-- **Autonomous desktop control** — Continuous Wayland screencopy, smooth virtual pointer motion (left/double/right/middle click, hover, drag, scroll), keyboard shortcuts, workspace switching, dynamic `.desktop` app launching, UI settling, and bounded recovery when a step fails or has no effect.
-- **Live click-through Wayland HUD** — The [Quickshell overlay](ui/overlay.qml) shows your voice waveform, transcript and current step. Wisp acts immediately, tracing clicks and drags on screen while keeping your app focused. A brief toast shows the result.
+- **Skydive-style voice workflow** — Tap `wisp ptt` to record and tap again to send. Use `wisp talk` for automatic silence detection or `wisp live` for continuous hands-free turns. Tap `wisp ptt` or `wisp talk` mid-task to interrupt and redirect Wisp while keeping up to 8 turns of session memory.
+- **Autonomous desktop control** — Continuous Wayland screencopy, direct pointer targeting (left/double/right/middle click, hover, scroll), smooth drags, keyboard shortcuts, workspace switching, dynamic `.desktop` app launching, UI settling, and bounded recovery when a step fails or has no effect.
+- **Live click-through Wayland HUD** — The [Quickshell overlay](ui/overlay.qml) pairs a floating sky-blue cursor with a mic meter and task status. It glides to each target and traces drags. Only the black Stop button takes clicks. A brief toast shows what Wisp heard and its reply.
 - **Model-agnostic brain** — Connects via official **Sign in with ChatGPT** open-source OAuth (no API key required) or any **OpenAI-compatible multimodal endpoint** via `provider.toml` (local VLMs, self-hosted servers, or cloud providers).
 - **Local-first safety net** — Password-manager & AT-SPI password-field blocking, local Parakeet or Whisper transcription, and an instant `wisp stop` kill switch.
 
@@ -100,6 +100,9 @@ wisp doctor
 ### 5. Use Wisp
 
 ```sh
+# Tap once to record, again to send. Silence never submits a recording.
+wisp ptt
+
 # Speak one command (auto-stops after ~1.1s of silence; tap again to submit or redirect mid-task)
 wisp talk
 
@@ -118,7 +121,8 @@ wisp --delay 3 "scroll down and open the first link"
 Add to `~/.config/niri/config.kdl`:
 
 ```kdl
-Mod+Shift+Space { spawn "wisp" "talk"; }
+Mod+Space repeat=false { spawn "wisp" "ptt"; }
+Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 F8 { spawn "wisp" "stop"; }
 ```
 
@@ -133,7 +137,8 @@ Wisp immediately sends full desktop images and recent task context to your confi
 | Command | Description |
 | --- | --- |
 | `wisp "GOAL"` | Run autonomous desktop control directly for a typed goal |
-| `wisp talk` | Start/finish a voice command, or interrupt & redirect an active task |
+| `wisp ptt` | Tap to start or redirect, tap again to send. Stop or the 30-second timeout discards audio. |
+| `wisp talk` | Speak one hands-free command. Silence ends it automatically. |
 | `wisp mic [SOURCE\|default]` | List microphones, select a PipeWire input, or follow the system default |
 | `wisp live` | Continuous hands-free voice loop |
 | `wisp reset` | Clear the 8-turn in-memory session history |

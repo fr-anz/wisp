@@ -483,13 +483,7 @@ impl Drop for Held<'_> {
     }
 }
 impl Engine {
-    async fn dispatch_step(
-        &self,
-        step: &Step,
-        epoch: u64,
-        pointer: &mut Option<[u32; 2]>,
-        launch: Option<&str>,
-    ) -> Result<()> {
+    async fn dispatch_step(&self, step: &Step, epoch: u64, launch: Option<&str>) -> Result<()> {
         let permit = || Permit {
             state: &self.state,
             epoch,
@@ -551,14 +545,9 @@ impl Engine {
             _ => {
                 let mouse = Mouse::open()?;
                 let [x, y] = step.points()[0];
-                let [a, b] = pointer.unwrap_or([500, 500]);
-                for i in 1..=9 {
-                    let pos = [(a * (9 - i) + x * i) / 9, (b * (9 - i) + y * i) / 9];
-                    permit().dispatch(|| mouse.motion(pos[0], pos[1]))?;
-                    *pointer = Some(pos);
-                    sleep(Duration::from_millis(13)).await;
-                }
-                sleep(Duration::from_millis(55)).await;
+                // Let the HUD arrive before moving the virtual pointer once.
+                sleep(Duration::from_millis(200)).await;
+                permit().dispatch(|| mouse.motion(x, y))?;
                 match *step {
                     Step::Scroll(_, _, n) => permit().dispatch(|| mouse.scroll(n))?,
                     Step::Move(..) => (),
@@ -586,7 +575,6 @@ impl Engine {
                             })?;
                         }
                         mouse.button(0x110, false)?;
-                        *pointer = Some([u, v]);
                         held.0 = None;
                     }
                     _ => unreachable!(),
@@ -633,7 +621,6 @@ impl Engine {
         let mut current = Observation::read(&mut stream).await?;
         let mut progress = Progress::default();
         let limit = 25;
-        let mut pointer = None;
         for turn in 0..=limit {
             let number = progress.actions as u32 + 1;
             if let Some(turn) = &mut self.state.lock().unwrap().current {
@@ -724,13 +711,8 @@ impl Engine {
                 number,
                 Some(&step),
             );
-            self.dispatch_step(
-                &step,
-                epoch,
-                &mut pointer,
-                launch.as_ref().map(|(_, path)| path.as_str()),
-            )
-            .await?;
+            self.dispatch_step(&step, epoch, launch.as_ref().map(|(_, path)| path.as_str()))
+                .await?;
             if step != Step::Wait {
                 sleep(Duration::from_millis(if step.points().is_empty() {
                     400
