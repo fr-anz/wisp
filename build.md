@@ -1,6 +1,8 @@
-# Building Wisp
+# Original build plan
 
-**M4 is underway.** [Set up the local build, models and spoken replies](docs/m4.md). [Choose ChatGPT or a compatible model server](docs/providers.md) for assisted tasks and cropped window questions. [Screen mode](docs/screen.md) reads browser articles and navigates to a sequence of headings. See [voice setup and remaining work](docs/m2.md). See [typed control](docs/m1.md) for setup, supported commands and current limitations. The [M0 report](docs/m0.md) tracks compatibility checks. Live voice sessions and the interactive companion are still planned.
+> **Historical plan.** The requirements and scenarios below describe the original design. Offline routing, action previews, per-app grants and confirmation prompts are not available in the current goal workflow.
+>
+> **Current behavior.** Spoken and typed goals can send full screenshots to the configured provider and execute immediately, including sending or deleting items. Bind `wisp stop` first. It cancels pending work but cannot undo input or recall images. See the [README](README.md) for setup and the [desktop control guide](docs/drive.md) for safety limits.
 
 ```sh
 cargo build --locked --workspace
@@ -40,17 +42,6 @@ Use a disposable desktop session, a test browser profile and non-sensitive fixtu
 2. Implement a finite set of typed actions such as launch app, open directory, scroll, switch tab, move window and control media. Resolve app IDs through installed desktop entries and Downloads through XDG user directories.
 3. Route native actions before app-specific shortcuts and AT-SPI controls. Bind requests to a target window and check the target again immediately before dispatch.
 4. Enforce preview, one-time grants, persistent grants and revocation in the daemon. Check permissions again after waiting for approval. Label unverifiable results explicitly.
-
-CLI contract through M2
-
-| Command | Behavior |
-|---|---|
-| `wisp ask --preview "open downloads"` | Show the proposed action without dispatching input |
-| `wisp ask "open downloads"` | Submit a typed request through policy |
-| `wisp listen` / `wisp release` | Begin push-to-talk capture and submit on release |
-| `wisp toggle` | Start or end a live session |
-| `wisp stop` | Cancel pending work and end listening, even when already idle |
-| `wisp status` | Show session state, supported capabilities and missing permissions |
 
 **Exit** — P3, P4 and P8 pass with typed input. A denied grant, stale target or cancelled request produces zero subsequent desktop input.
 
