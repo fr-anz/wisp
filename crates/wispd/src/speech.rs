@@ -113,6 +113,36 @@ impl Output {
     }
 }
 
+fn date_like(group: &str) -> bool {
+    let group = group.trim_matches(|c: char| !c.is_ascii_digit());
+    let mut parts = group.split('-');
+    let (Some(year), Some(month), Some(day), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    year.len() == 4
+        && month.len() == 2
+        && day.len() == 2
+        && group.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && matches!(month.parse::<u8>(), Ok(1..=12))
+        && matches!(day.parse::<u8>(), Ok(1..=31))
+}
+
+fn sensitive_marker(text: &str) -> bool {
+    // Keep compound labels such as accessToken and client_secret, but skip
+    // ordinary continuations such as tokenizer and secretary.
+    ["secret", "secrets", "token", "tokens", "otp", "pin"]
+        .iter()
+        .any(|label| {
+            text.match_indices(label)
+                .any(|(i, _)| !text[i + label.len()..].starts_with(char::is_alphabetic))
+        })
+        || text
+            .match_indices("sk-")
+            .any(|(i, _)| !text[..i].ends_with(char::is_alphanumeric))
+}
+
 pub fn plain(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = text.to_lowercase();
@@ -120,16 +150,11 @@ pub fn plain(text: &str, limit: usize) -> String {
         "password",
         "passwd",
         "passcode",
-        "secret",
-        "token",
         "api key",
         "api_key",
         "apikey",
         "private key",
         "bearer ",
-        "otp",
-        "pin ",
-        "sk-",
         "ghp_",
         "github_pat_",
         "glpat-",
@@ -146,9 +171,18 @@ pub fn plain(text: &str, limit: usize) -> String {
     ]
     .iter()
     .any(|pat| lower.contains(pat))
-        || lower.chars().filter(char::is_ascii_digit).count() >= 6
+        || sensitive_marker(&lower)
+        // Keep spaced and punctuated codes together without adding counts
+        // across unrelated words. Exempt only a complete date-shaped group.
+        || lower.split(char::is_alphabetic).any(|group| {
+            group.bytes().filter(u8::is_ascii_digit).count() >= 6 && !date_like(group)
+        })
         || lower.split_whitespace().any(|w| {
             w.len() > 32
+                || (w.contains("eyj") && w.matches('.').count() >= 2)
+                || w.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+                    part.len() >= 20 && (part.starts_with("akia") || part.starts_with("asia"))
+                })
                 || w.contains(['=', '@'])
                 || (w.len() >= 8
                     && w.contains(|c: char| c.is_ascii_digit())
@@ -259,6 +293,63 @@ mod tests {
         off.speak_reply("No playback");
         assert!(!off.busy());
     }
+    #[test]
+    fn ordinary_replies_survive_redaction() {
+        for reply in [
+            "Opened your calendar for 2026-12-25.",
+            "Checked your disk-usage report.",
+            "Opened the tokenizer docs.",
+            "Opened the secretary job listing.",
+            "Opened Firefox and found the Rust book.",
+            "Checked keyboard shortcuts and hotspot settings.",
+            "Opened task-list and disk-space reports.",
+            "Reviewed 2026-01-02 through 2026-12-25.",
+            "Found 123 files in 456 folders.",
+        ] {
+            assert_eq!(plain(reply, 120), reply);
+        }
+    }
+
+    #[test]
+    fn credentials_and_codes_redact_the_entire_reply_before_truncation() {
+        for value in [
+            "ghp_example",
+            "github_pat_example",
+            "glpat-example",
+            "xoxb-example",
+            "(sk-example)",
+            "sk-proj-example",
+            "sk-ant-example",
+            "Bearer abc",
+            "eyJhbGciOiJub25lIn0.e30.",
+            "AKIAABCDEFGHIJKLMNOP",
+            "ASIAABCDEFGHIJKLMNOP",
+            "secret=abc",
+            "token: abc",
+            "password: abc",
+            "api_key=abc",
+            "accessToken: abc",
+            "CLIENT_SECRET: abc",
+            "OTP: 1234",
+            "PIN: 1234",
+            "Verification code 1234",
+            "123456",
+            "123 456",
+            "123-456",
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "1234-56-78",
+            "2026-12-25 and 123456",
+            "2026-12-25 and sk-example",
+        ] {
+            assert_eq!(
+                plain(&format!("Here is the result: {value}"), 10),
+                "[redacted]",
+                "{value}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stop_keeps_cooldown_gate() {
         let mut output = Output::new(Always);
