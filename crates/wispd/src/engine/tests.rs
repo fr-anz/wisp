@@ -506,3 +506,28 @@ async fn microphone_preference_and_override() {
     let saved = fs::read_to_string(dir.path().join("config.toml")).unwrap();
     assert!(!saved.contains("audio_source"));
 }
+
+#[tokio::test]
+async fn stt_persists_across_restarts() {
+    let (dir, mut engine) = setup();
+    let query = || Stt { backend: None };
+    assert!(engine.handle(query()).await.unwrap().contains("STT auto"));
+    for backend in [SttBackend::Parakeet, SttBackend::Whisper, SttBackend::Auto] {
+        engine
+            .handle(Stt {
+                backend: Some(backend),
+            })
+            .await
+            .unwrap();
+        engine = Engine::new(Fake::default(), dir.path().join("grants.toml")).unwrap();
+        let expected = format!("STT {backend}");
+        for cmd in [query(), Status] {
+            let report = engine.handle(cmd).await.unwrap();
+            assert!(
+                report.contains(&expected)
+                    && report.contains("Parakeet:")
+                    && report.contains("Whisper:")
+            );
+        }
+    }
+}

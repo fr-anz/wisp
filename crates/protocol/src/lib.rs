@@ -14,6 +14,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub mod parakeet;
+
 pub const VERSION: u8 = 1;
 const MAX: usize = 16384;
 
@@ -29,6 +31,9 @@ pub struct Request {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Command {
+    Stt {
+        backend: Option<SttBackend>,
+    },
     Mode {
         mode: Option<ControlMode>,
     },
@@ -172,13 +177,46 @@ pub async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<(
 pub const SPEECH_MODEL: &str = "ggml-tiny.en.bin";
 pub const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 
-pub fn model_dir() -> Result<PathBuf> {
+fn data_dir() -> Result<PathBuf> {
     let base = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .context("Missing data directory")?;
     ensure!(base.is_absolute(), "Expected absolute data directory");
-    Ok(base.join("wisp/models"))
+    Ok(base.join("wisp"))
+}
+
+pub fn model_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("models"))
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SttBackend {
+    #[default]
+    Auto,
+    Parakeet,
+    Whisper,
+}
+impl std::str::FromStr for SttBackend {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "parakeet" => Ok(Self::Parakeet),
+            "whisper" => Ok(Self::Whisper),
+            _ => anyhow::bail!("Choose auto, parakeet or whisper"),
+        }
+    }
+}
+impl std::fmt::Display for SttBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Parakeet => "parakeet",
+            Self::Whisper => "whisper",
+        })
+    }
 }
 
 #[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

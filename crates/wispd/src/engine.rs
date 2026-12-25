@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
-use wisp_protocol::{Command, ControlMode, ControlState, SpeechMode};
+use wisp_protocol::{Command, ControlMode, ControlState, SpeechMode, SttBackend};
 
 pub trait Desktop {
     fn capabilities(&self) -> String;
@@ -72,6 +72,7 @@ struct Pending {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    stt: SttBackend,
     audio_source: Option<String>,
     speech: SpeechMode,
     control: ControlMode,
@@ -116,6 +117,7 @@ struct State {
     epoch: u64,
 }
 pub struct Engine<D> {
+    stt: voice::Stt,
     desktop: D,
     source_override: Option<String>,
     provider: tokio::sync::Mutex<Provider>,
@@ -192,6 +194,7 @@ impl<D: Desktop> Engine<D> {
         Ok(Self {
             source_override,
             desktop,
+            stt: voice::Stt::default(),
             provider: tokio::sync::Mutex::new(provider),
             path,
             state: Mutex::new(State {
@@ -308,6 +311,25 @@ impl<D: Desktop> Engine<D> {
             )
             .await;
             return Ok(if *mic.borrow() > 0 { "on" } else { "off" }.into());
+        }
+        let mut stt_status = String::new();
+        if matches!(command, Stt { .. } | Status) {
+            let preference = {
+                let mut state = self.state.lock().unwrap();
+                if let Stt { backend: Some(stt) } = command {
+                    let settings = Settings {
+                        stt,
+                        ..state.settings.clone()
+                    };
+                    Self::save(&self.path.with_file_name("config.toml"), &settings)?;
+                    state.settings = settings;
+                }
+                state.settings.stt
+            };
+            stt_status = self.stt.status(preference).await;
+            if matches!(command, Stt { .. }) {
+                return Ok(stt_status);
+            }
         }
         if let AudioSource { source } = command {
             let mut message = {
@@ -500,7 +522,7 @@ impl<D: Desktop> Engine<D> {
                             .try_lock()
                             .map_or_else(|_| "Provider busy".into(), |a| a.status()),
                         self.control_status(&state),
-                        voice::availability(),
+                        stt_status,
                         self.audio_source(&state).unwrap_or("default"),
                         state.speech.status(),
                         self.desktop.capabilities(),
@@ -611,6 +633,12 @@ impl<D: Desktop> Engine<D> {
         result
     }
     async fn run(&self, command: Command, epoch: u64, delay_secs: u8) -> Result<String> {
+        let recognizer = if matches!(command, Command::Talk { .. } | Command::Listen) {
+            let preference = self.state.lock().unwrap().settings.stt;
+            Some(self.stt.resolve(preference).await?)
+        } else {
+            None
+        };
         if let Command::Talk { mode } = command {
             while self.state.lock().unwrap().speech.busy() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -635,6 +663,7 @@ impl<D: Desktop> Engine<D> {
                 });
                 let mut seq = self.control.borrow().seq;
                 let (recording, release) = Recording::start_utterance(
+                    recognizer.unwrap(),
                     self.microphones.clone(),
                     self.audio_source(&state),
                     move |level| {
@@ -688,6 +717,7 @@ impl<D: Desktop> Engine<D> {
                         "Already listening"
                     );
                     state.recording = Some(Recording::start(
+                        recognizer.unwrap(),
                         self.microphones.clone(),
                         self.audio_source(&state),
                     )?);

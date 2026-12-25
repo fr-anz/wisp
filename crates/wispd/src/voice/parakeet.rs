@@ -1,0 +1,237 @@
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    io::Write,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command},
+    sync::Mutex,
+    time::timeout,
+};
+use wisp_protocol::parakeet as pk;
+
+#[derive(Default)]
+pub(super) struct Cache(Mutex<Option<Arc<Runtime>>>);
+
+pub(crate) struct Runtime {
+    dir: PathBuf,
+    python: PathBuf,
+    // Detect replacement or in-place changes without rehashing 650 MB per turn.
+    identity: Vec<(u64, u64, i64, i64)>,
+    worker: Mutex<Option<ParakeetWorker>>,
+}
+
+impl Cache {
+    pub async fn get(&self) -> Result<Arc<Runtime>> {
+        let dir = pk::directory()?;
+        let python = pk::python()?;
+        let mut cached = self.0.lock().await;
+        let mut identity = Vec::new();
+        for path in pk::FILES
+            .iter()
+            .map(|(name, _, _)| dir.join(name))
+            .chain([python.clone()])
+        {
+            let m = path
+                .metadata()
+                .with_context(|| format!("Missing {}", path.display()))?;
+            ensure!(m.is_file(), "Expected file {}", path.display());
+            identity.push((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()));
+        }
+        if let Some(runtime) = cached.as_ref()
+            && runtime.identity == identity
+        {
+            return Ok(runtime.clone());
+        }
+        let path = dir.clone();
+        tokio::task::spawn_blocking(move || pk::verify(&path)).await??;
+        let status = timeout(
+            Duration::from_secs(5),
+            Command::new(&python)
+                .args(["-c", pk::IMPORTS])
+                .kill_on_drop(true)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await??;
+        ensure!(status.success(), "Cannot import onnx_asr and onnxruntime");
+        let runtime = Arc::new(Runtime {
+            dir,
+            python,
+            identity,
+            worker: Mutex::default(),
+        });
+        *cached = Some(runtime.clone());
+        Ok(runtime)
+    }
+}
+
+struct ParakeetWorker {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+impl ParakeetWorker {
+    async fn read(&mut self) -> Result<serde_json::Value> {
+        let mut line = Vec::new();
+        (&mut self.output)
+            .take(16384)
+            .read_until(b'\n', &mut line)
+            .await?;
+        ensure!(
+            line.last() == Some(&b'\n'),
+            "Parakeet worker exited or sent an incomplete reply"
+        );
+        Ok(serde_json::from_slice(&line)?)
+    }
+    async fn start(python: &Path, dir: &Path, script: &str) -> Result<Self> {
+        let mut child = Command::new(python)
+            .arg("-c")
+            .arg(script)
+            .arg(dir)
+            .env("HF_HUB_OFFLINE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Cannot start Parakeet worker")?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut worker = Self { child, output };
+        ensure!(
+            worker.read().await?["ready"] == true,
+            "Parakeet worker failed to load"
+        );
+        Ok(worker)
+    }
+
+    async fn request(&mut self, request: &[u8]) -> Result<serde_json::Value> {
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(request)
+            .await?;
+        self.read().await
+    }
+}
+
+impl Runtime {
+    pub async fn transcribe(&self, samples: &[u8]) -> Result<String> {
+        self.recognize(samples, include_str!("../parakeet.py"))
+            .await
+    }
+
+    async fn recognize(&self, samples: &[u8], script: &str) -> Result<String> {
+        let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
+        file.write_all(&super::wav_header(samples.len() as u32))?;
+        file.write_all(samples)?;
+        let mut request = serde_json::to_vec(&serde_json::json!({"wav":file.path()}))?;
+        request.push(b'\n');
+        let mut slot = self.worker.lock().await;
+        // Taking ownership makes cancellation and timeout drop the child, so
+        // a delayed response can never be read as the next command.
+        let mut existing = slot.take();
+        let reply = loop {
+            let reused = existing.is_some();
+            let mut worker = match existing.take() {
+                Some(mut worker) => {
+                    if worker.child.try_wait()?.is_some() {
+                        continue;
+                    }
+                    worker
+                }
+                None => timeout(
+                    Duration::from_secs(30),
+                    ParakeetWorker::start(&self.python, &self.dir, script),
+                )
+                .await
+                .context("Parakeet load timed out")??,
+            };
+            match timeout(Duration::from_secs(15), worker.request(&request))
+                .await
+                .context("Parakeet transcription timed out")?
+            {
+                Ok(reply) => {
+                    *slot = Some(worker);
+                    break reply;
+                }
+                Err(_) if reused => continue, // exited after try_wait
+                Err(error) => return Err(error),
+            }
+        };
+        if reply["ok"] != true {
+            bail!(
+                "Parakeet: {}",
+                reply["error"].as_str().unwrap_or("invalid reply")
+            );
+        }
+        let text = reply["text"]
+            .as_str()
+            .context("Missing Parakeet transcript")?;
+        ensure!(text.len() <= 1024, "Transcript too long");
+        super::transcript(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn warm_worker_reuse_error_and_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = Runtime {
+            python: "python3".into(),
+            dir: tmp.path().into(),
+            identity: vec![],
+            worker: Mutex::default(),
+        };
+        // Exercise the embedded worker with fake imports, including its
+        // session configuration and JSON error handling.
+        let script = concat!(
+            r#"
+import sys, wave, types
+from pathlib import Path
+class Model:
+    turn = 0
+    def recognize(self, wav):
+        self.turn += 1
+        p = Path(wav)
+        assert p.stat().st_mode & 0o777 == 0o600
+        with wave.open(wav) as f:
+            assert f.getframerate() == 16000 and f.getnframes() == 320
+        (Path(sys.argv[1]) / 'last').write_text(wav)
+        if self.turn == 2:
+            raise ValueError('fixture error')
+        if self.turn == 4:
+            sys.exit()
+        return f'[music] turn {self.turn}!'
+def load_model(name, path, *, quantization, providers, sess_options):
+    assert name == 'nemo-conformer-tdt' and path == sys.argv[1]
+    assert quantization == 'int8' and providers == ['CPUExecutionProvider']
+    assert (sess_options.intra_op_num_threads, sess_options.inter_op_num_threads) == (4, 1)
+    return Model()
+sys.modules['onnx_asr'] = types.SimpleNamespace(load_model=load_model)
+sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNamespace)
+"#,
+            include_str!("../parakeet.py")
+        );
+        let call = || runtime.recognize(&[0; super::super::FRAME], script);
+        assert_eq!(call().await.unwrap(), "turn 1");
+        let wav = std::fs::read_to_string(tmp.path().join("last")).unwrap();
+        assert!(!Path::new(&wav).exists());
+        assert!(
+            call()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("fixture error")
+        );
+        assert_eq!(call().await.unwrap(), "turn 3");
+        assert_eq!(call().await.unwrap(), "turn 1");
+    }
+}

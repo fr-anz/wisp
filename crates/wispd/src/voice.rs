@@ -1,4 +1,5 @@
 //! Local push-to-talk and endpointed PipeWire recording.
+mod parakeet;
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
@@ -8,11 +9,12 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use wisp_protocol::SttBackend;
 
 const BYTES_PER_SEC: usize = 16000 * 2;
 const LIMIT: usize = 15 * BYTES_PER_SEC;
 
-fn models() -> Result<(PathBuf, PathBuf)> {
+fn whisper() -> Result<(PathBuf, PathBuf)> {
     use wisp_protocol::{SPEECH_MODEL, VAD_MODEL, model_dir};
     let path = |key, name: &str| -> Result<PathBuf> {
         match env::var_os(key) {
@@ -32,16 +34,64 @@ fn models() -> Result<(PathBuf, PathBuf)> {
         "Missing speech or VAD model. Run wisp models install or check overrides"
     );
     ensure!(
-        crate::linux::tool("pw-record") && crate::linux::tool("whisper-cli"),
-        "Need pw-record and whisper-cli on PATH"
+        crate::linux::tool("whisper-cli"),
+        "Need whisper-cli on PATH"
     );
     Ok((model, vad))
 }
 
-pub fn availability() -> String {
-    match models() {
-        Ok(_) => "configured (device access untested)".into(),
-        Err(e) => format!("unavailable ({e})"),
+#[derive(Default)]
+pub struct Stt(parakeet::Cache);
+
+pub enum Recognizer {
+    Parakeet(std::sync::Arc<parakeet::Runtime>),
+    Whisper(PathBuf, PathBuf),
+}
+
+fn select(preference: SttBackend, available: bool) -> SttBackend {
+    match preference {
+        SttBackend::Auto if available => SttBackend::Parakeet,
+        SttBackend::Auto => SttBackend::Whisper,
+        other => other,
+    }
+}
+
+impl Stt {
+    pub async fn resolve(&self, preference: SttBackend) -> Result<Recognizer> {
+        if preference != SttBackend::Whisper {
+            let runtime = self.0.get().await;
+            if select(preference, runtime.is_ok()) == SttBackend::Parakeet {
+                return Ok(Recognizer::Parakeet(runtime.map_err(|e| {
+                    anyhow::anyhow!("Parakeet unavailable ({e}). Run wisp models install-parakeet")
+                })?));
+            }
+        }
+        let (model, vad) = whisper()?;
+        Ok(Recognizer::Whisper(model, vad))
+    }
+
+    pub async fn status(&self, preference: SttBackend) -> String {
+        let pk = self.0.get().await;
+        let wh = whisper();
+        let selected = select(preference, pk.is_ok());
+        let active = match selected {
+            SttBackend::Parakeet if pk.is_ok() => "parakeet",
+            SttBackend::Whisper if wh.is_ok() => "whisper",
+            _ => "none",
+        };
+        let pk = pk.map_or_else(
+            |e| format!("unavailable ({e}). Run wisp models install-parakeet"),
+            |_| "available".into(),
+        );
+        let wh = wh.map_or_else(|e| format!("unavailable ({e})"), |_| "available".into());
+        let capture = if crate::linux::tool("pw-record") {
+            "configured (device access untested)"
+        } else {
+            "missing pw-record"
+        };
+        format!(
+            "STT {preference} · active {active}\nParakeet: {pk}\nWhisper: {wh}\nCapture: {capture}"
+        )
     }
 }
 
@@ -56,7 +106,7 @@ impl Drop for Mic {
 pub struct Recording {
     release: Option<oneshot::Sender<()>>,
     worker: JoinHandle<Result<(Vec<u8>, Option<u64>)>>,
-    models: (PathBuf, PathBuf),
+    recognizer: Recognizer,
 }
 
 impl Drop for Recording {
@@ -66,24 +116,29 @@ impl Drop for Recording {
 }
 
 impl Recording {
-    pub fn start(active: watch::Sender<usize>, source: Option<&str>) -> Result<Self> {
-        Self::spawn(active, source, None)
+    pub fn start(
+        recognizer: Recognizer,
+        active: watch::Sender<usize>,
+        source: Option<&str>,
+    ) -> Result<Self> {
+        Self::spawn(recognizer, active, source, None)
     }
     pub fn start_utterance(
+        recognizer: Recognizer,
         active: watch::Sender<usize>,
         source: Option<&str>,
         level: impl FnMut(f32) + Send + 'static,
     ) -> Result<(Self, oneshot::Sender<()>)> {
-        let mut recording = Self::spawn(active, source, Some(Box::new(level)))?;
+        let mut recording = Self::spawn(recognizer, active, source, Some(Box::new(level)))?;
         let release = recording.release.take().unwrap();
         Ok((recording, release))
     }
     fn spawn(
+        recognizer: Recognizer,
         active: watch::Sender<usize>,
         source: Option<&str>,
         level: Option<Box<dyn FnMut(f32) + Send>>,
     ) -> Result<Self> {
-        let models = models()?;
         let mut command = Command::new("pw-record");
         if let Some(name) = source {
             validate_source(name)?;
@@ -135,7 +190,7 @@ impl Recording {
         Ok(Self {
             release: Some(release),
             worker,
-            models,
+            recognizer,
         })
     }
     pub fn finished(&self) -> bool {
@@ -149,7 +204,12 @@ impl Recording {
     pub async fn transcribe(mut self, ready: impl FnOnce()) -> Result<(String, Option<u64>)> {
         let (samples, focus) = (&mut self.worker).await??;
         ready();
-        let (model, vad) = &self.models;
+        let (model, vad) = match &self.recognizer {
+            Recognizer::Parakeet(runtime) => {
+                return Ok((runtime.transcribe(&samples).await?, focus));
+            }
+            Recognizer::Whisper(model, vad) => (model, vad),
+        };
         let mut child = Command::new("whisper-cli")
             .arg("-m")
             .arg(model)
@@ -351,6 +411,10 @@ struct Endpoint {
     voiced: usize,
     quiet: usize,
     started: bool,
+    peak_db: Option<f32>,
+    steady: usize,
+    steady_lo: f32,
+    steady_hi: f32,
 }
 
 impl Endpoint {
@@ -364,7 +428,29 @@ impl Endpoint {
             self.voiced += 1;
             self.quiet = 0;
             self.started |= self.voiced >= ONSET;
+            let db = 20.0 * level.log10();
+            let peak = self.peak_db.get_or_insert(db);
+            *peak = peak.max(db);
+            if self.started && db <= *peak - 10.0 {
+                let lo = self.steady_lo.min(db);
+                let hi = self.steady_hi.max(db);
+                if self.steady > 0 && hi - lo <= 6.0 {
+                    self.steady_lo = lo;
+                    self.steady_hi = hi;
+                    self.steady += 1;
+                } else {
+                    self.steady_lo = db;
+                    self.steady_hi = db;
+                    self.steady = 1;
+                }
+            } else {
+                self.steady = 0;
+            }
         } else {
+            if !self.started {
+                self.peak_db = None;
+            }
+            self.steady = 0;
             self.voiced = 0;
             self.quiet += 1;
             let rate = if level < self.floor { 0.2 } else { 0.02 };
@@ -446,6 +532,11 @@ async fn collect_utterance(
             level(((power - endpoint.floor * 1.3).max(0.) * 10.).min(1.));
         }
         ensure!(endpoint.started || i < 400, "No speech detected");
+        // A fan above the continuation threshold can otherwise hold the mic open.
+        if endpoint.steady >= 38 {
+            endpoint.quiet = endpoint.steady;
+            break;
+        }
         if endpoint.started && endpoint.quiet >= 55 {
             break;
         }
@@ -501,6 +592,37 @@ fn wav_header(n: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_selection() {
+        use SttBackend::*;
+        assert_eq!(select(Auto, false), Whisper);
+        assert_eq!(select(Auto, true), Parakeet);
+        assert_eq!(select(Whisper, true), Whisper);
+        assert_eq!(select(Parakeet, false), Parakeet);
+    }
+
+    #[tokio::test]
+    async fn noise_escape_trims_fan_but_keeps_modulated_speech() {
+        for modulated in [false, true] {
+            let mut data = tone(500., 0.002, 20);
+            data.extend(tone(500., 0.3, 20));
+            if modulated {
+                for _ in 0..4 {
+                    for amp in [0.025, 0.075, 0.025, 0.2] {
+                        data.extend(tone(500., amp, 15));
+                    }
+                }
+            }
+            let before = data.len() / FRAME;
+            data.extend(tone(500., 0.04, 80));
+            let mut input = data.as_slice();
+            let (_tx, rx) = oneshot::channel();
+            let audio = collect_utterance(&mut input, rx, |_| {}).await.unwrap();
+            assert_eq!(input.len() / FRAME, 80 - 38);
+            assert_eq!(audio.len() / FRAME, before + 15);
+        }
+    }
 
     fn tone(hz: f32, amplitude: f32, frames: usize) -> Vec<u8> {
         (0..frames * FRAME / 2)

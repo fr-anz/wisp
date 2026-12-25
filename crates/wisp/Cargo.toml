@@ -10,3 +10,4 @@ tokio.workspace = true
 uuid.workspace = true
 wisp-protocol.workspace = true
 tempfile = "3"
+rustix = { version = "1", features = ["fs"] }

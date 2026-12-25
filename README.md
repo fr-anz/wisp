@@ -21,14 +21,14 @@ Speak naturally or type a goal — Wisp observes your screen, moves the cursor, 
 - **Autonomous desktop control** — Continuous Wayland screencopy, smooth virtual pointer motion (left/double/right/middle click, hover, drag, scroll), keyboard shortcuts, workspace switching, dynamic `.desktop` app launching, UI settling, and bounded recovery when a step fails or has no effect.
 - **Live click-through Wayland HUD** — Built with [Quickshell](ui/overlay.qml): reactive microphone waveform bars while speaking, glowing screen border while controlling, animated cursor target rings, expanding click ripples, drag trajectories, and auto-fading reply toasts — without ever stealing window focus.
 - **Model-agnostic brain** — Connects via official **Sign in with ChatGPT** open-source OAuth (no API key required) or any **OpenAI-compatible multimodal endpoint** via `provider.toml` (local VLMs, self-hosted servers, or cloud providers).
-- **Local-first safety net** — Three permission modes (`autonomous`, `manual`, `session`), local confirmation before consequential actions (delete, send, buy, submit, sign out), password-manager & AT-SPI password-field blocking, local Whisper transcription, and an instant `wisp stop` kill switch.
+- **Local-first safety net** — Three permission modes (`autonomous`, `manual`, `session`), local confirmation before consequential actions (delete, send, buy, submit, sign out), password-manager & AT-SPI password-field blocking, local Parakeet or Whisper transcription, and an instant `wisp stop` kill switch.
 
 ---
 
 ## Architecture
 
 ```text
-  Voice (PipeWire + Whisper + Silero VAD)    CLI (`wisp`)    Quickshell HUD (`ui/overlay.qml`)
+  Voice (PipeWire + Parakeet or Whisper)    CLI (`wisp`)    Quickshell HUD (`ui/overlay.qml`)
                       \                           |                           /
                        +----------------------> wispd <----------------------+
                                            (Unix socket IPC)
@@ -80,7 +80,17 @@ Or configure any OpenAI-compatible vision server in `~/.config/wisp/provider.tom
 
 ### 4. Set up local voice (optional)
 
-Install `whisper-cli`, `pw-record`, and `pw-play`, then download and verify the speech models (Tiny English + Silero VAD; drop `ggml-base.en.bin` into `~/.local/share/wisp/models/` for higher accuracy):
+Install `pw-record` for capture and `pw-play` for playback. Choose either local recognizer or install both. For Parakeet-TDT v3 INT8, use `uv` or Python 3.12/3.13 with venv and pip.
+
+```sh
+wisp models install-parakeet
+wisp models verify-parakeet
+wisp stt
+```
+
+The default `auto` setting prefers verified Parakeet and falls back to Whisper when Parakeet is unavailable. Use `wisp stt [auto|parakeet|whisper]` to inspect or save your preference. The first Parakeet transcription loads the model into a local CPU worker that stays warm between recordings.
+
+For Whisper, install `whisper-cli` and download Tiny English and Silero VAD. You can also put `ggml-base.en.bin` in `~/.local/share/wisp/models/` for higher accuracy.
 
 ```sh
 wisp models install
@@ -146,6 +156,7 @@ wisp stop                   # emergency stop at any time
 | `wisp stop` | Cancel active work immediately and release held inputs |
 | `wisp login [--consent]` / `logout` | Sign in or revoke the in-memory ChatGPT session |
 | `wisp model [SLUG]` | List or select available models |
+| `wisp stt [auto\|parakeet\|whisper]` | Show available recognizers or save the local transcription backend |
 | `wisp speech off\|contextual\|always` | Configure local spoken cues / optional `espeak-ng` replies |
 | `wisp ask "CMD"` | Run fast, strictly offline local commands (media, tabs, workspaces, Downloads) |
 | `wisp assist --text "GOAL"` | Text-only non-visual assistance with explicit ticket approval |
@@ -175,7 +186,7 @@ packaging/arch/build.sh
 
 - [Desktop control & voice guide](docs/drive.md) — Permission modes, recovery loop, live HUD, and safety boundaries
 - [Providers & vision setup](docs/providers.md) — ChatGPT OAuth vs. OpenAI-compatible servers and window crops
-- [Local setup & audio](docs/m4.md) — Dependencies, Whisper model verification, spoken replies, and Arch packaging
+- [Local setup & audio](docs/m4.md) — Dependencies, Parakeet and Whisper model verification, spoken replies, and Arch packaging
 - [Screen mode](docs/screen.md) — Accessible browser document reading and heading navigation
 - [Assisted text mode](docs/m3.md) — Offline demo and ChatGPT SIWC architecture
 - [Push-to-talk](docs/m2.md) & [Typed local control](docs/m1.md) — Offline local command foundations

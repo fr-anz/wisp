@@ -32,6 +32,8 @@ const HELP: &str = "Wisp · local control
   wisp release
   wisp mic [SOURCE|default]
   wisp watch-mic
+  wisp stt [auto|parakeet|whisper]
+  wisp models install-parakeet [DIRECTORY] | verify-parakeet
   wisp doctor
   wisp models install [DIRECTORY] | verify
   wisp speech off | contextual | always
@@ -61,6 +63,10 @@ fn parse(args: &[String]) -> Result<Command> {
                 .chain(rest)
                 .map(|s| s.to_string())
                 .collect(),
+        },
+        ["stt"] => Command::Stt { backend: None },
+        ["stt", backend] => Command::Stt {
+            backend: Some(backend.parse()?),
         },
         ["mode"] => Command::Mode { mode: None },
         ["mode", mode] => Command::Mode {
@@ -190,6 +196,13 @@ async fn main() -> Result<()> {
         ["models", "install", dir] => {
             return print_line(&models::run(true, Some(std::path::Path::new(dir)))?);
         }
+        ["models", "install-parakeet", source @ ..] if source.len() <= 1 => {
+            return print_line(&models::parakeet(
+                true,
+                source.first().map(std::path::Path::new),
+            )?);
+        }
+        ["models", "verify-parakeet"] => return print_line(&models::parakeet(false, None)?),
         ["doctor"] => {
             print_line("Local setup · no sign-in or microphone required for typed commands")?;
             for name in [
@@ -211,6 +224,11 @@ async fn main() -> Result<()> {
             print_line(
                 &models::run(false, None)
                     .unwrap_or_else(|e| format!("Managed models: {e}. Try wisp models install.")),
+            )?;
+            print_line(
+                &models::parakeet(false, None).unwrap_or_else(|e| {
+                    format!("Parakeet: {e}. Try wisp models install-parakeet.")
+                }),
             )?;
             return print_line(&request(Command::Status, 0).await?);
         }
@@ -402,5 +420,21 @@ mod tests {
         ] {
             assert!(command(bad).is_err());
         }
+    }
+
+    #[test]
+    fn parse_stt() {
+        assert!(matches!(
+            parse(&["stt".into()]).unwrap(),
+            Command::Stt { backend: None }
+        ));
+        for name in ["auto", "whisper", "parakeet"] {
+            let cmd = parse(&["stt".into(), name.into()]).unwrap();
+            let bytes = serde_json::to_vec(&cmd).unwrap();
+            assert!(
+                matches!(serde_json::from_slice(&bytes).unwrap(), Command::Stt{backend:Some(b)} if b.to_string()==name)
+            );
+        }
+        assert!(parse(&["stt".into(), "invalid".into()]).is_err());
     }
 }

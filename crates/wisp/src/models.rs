@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, process::Command};
-use wisp_protocol::{SPEECH_MODEL, VAD_MODEL, model_dir};
+use wisp_protocol::{SPEECH_MODEL, VAD_MODEL, model_dir, parakeet as pk};
 
 const FILES: [(&str, &str, &str); 2] = [
     (
@@ -83,4 +83,220 @@ pub fn run(install: bool, source: Option<&Path>) -> Result<String> {
         "Verified Tiny English and Silero in {}",
         dir.display()
     ))
+}
+
+const REVISIONS: [&str; 3] = [
+    "676e7dfc730a954fba4463b3c03611ab513fa273",
+    "52f237ef8ceb35228717b31a9f689eec2b5d704b",
+    "30888a17aa193ffcca9f8c9348bc03cee370bcc5",
+];
+
+fn download(file: &Path, name: &str, size: u64, hash: &str) -> Result<()> {
+    for revision in REVISIONS {
+        eprintln!("Downloading {name} at {revision}");
+        let url = format!(
+            "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/{revision}/{name}"
+        );
+        if Command::new("curl")
+            .args([
+                "-q",
+                "--fail",
+                "--location",
+                "--proto",
+                "=https",
+                "--max-time",
+                "1800",
+                "--max-filesize",
+                "750000000",
+                "--progress-bar",
+                "--output",
+            ])
+            .arg(file)
+            .arg(url)
+            .status()
+            .context("Need curl")?
+            .success()
+        {
+            match pk::verify_file(file, size, hash) {
+                Ok(()) => return Ok(()),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+    }
+    anyhow::bail!("Could not download a verified copy of {name}")
+}
+
+fn install_files(dir: &Path, source: Option<&Path>, files: &[(&str, u64, &str)]) -> Result<()> {
+    let parent = dir.parent().context("Invalid model directory")?;
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::tempdir_in(parent)?;
+    let mut ready = Vec::new();
+    for &(name, size, hash) in files {
+        if pk::verify_file(&dir.join(name), size, hash).is_ok() {
+            continue;
+        }
+        let file = stage.path().join(name);
+        if let Some(src) = source {
+            fs::copy(src.join(name), &file).with_context(|| format!("Cannot copy {name}"))?;
+            pk::verify_file(&file, size, hash)?;
+        } else {
+            download(&file, name, size, hash)?;
+        }
+        ready.push(name);
+    }
+    // A reader must see either the previous set or the fully verified set.
+    // Reuse valid files by hard link so repairs need no second encoder copy.
+    if ready.is_empty() {
+        return Ok(());
+    }
+    if !dir.exists() {
+        fs::rename(stage.path(), dir)?;
+    } else if let [name] = ready.as_slice() {
+        fs::rename(stage.path().join(name), dir.join(name))?;
+    } else {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        ensure!(
+            dir.symlink_metadata()?.is_dir(),
+            "Expected a dedicated model directory at {}",
+            dir.display()
+        );
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            ensure!(
+                !entry.file_type()?.is_dir(),
+                "Cannot atomically repair {} with nested directories. Use a dedicated model directory",
+                dir.display()
+            );
+            if !ready.iter().any(|&n| name == n) {
+                fs::hard_link(entry.path(), stage.path().join(name))?;
+            }
+        }
+        renameat_with(CWD, stage.path(), CWD, dir, RenameFlags::EXCHANGE)?;
+    }
+    Ok(())
+}
+
+fn imports(python: &Path) -> bool {
+    Command::new(python)
+        .args(["-c", pk::IMPORTS])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn checked(cmd: &mut Command) -> Result<()> {
+    ensure!(
+        cmd.status()
+            .with_context(|| format!("Cannot run {cmd:?}"))?
+            .success(),
+        "Failed to run {cmd:?}"
+    );
+    Ok(())
+}
+
+fn install_runtime(python: &Path) -> Result<()> {
+    if std::env::var_os("WISP_PARAKEET_PYTHON").is_some() || imports(python) {
+        return Ok(());
+    }
+    let venv = pk::venv()?;
+    let available = |name: &str| {
+        Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let packages = ["onnx-asr==0.13.0", "onnxruntime==1.23.2", "numpy==2.5.5"];
+    if available("uv") {
+        if !python.is_file() {
+            checked(
+                Command::new("uv")
+                    .args(["venv", "--python", "3.13"])
+                    .arg(&venv),
+            )?;
+        }
+        checked(
+            Command::new("uv")
+                .args(["pip", "install", "--python"])
+                .arg(python)
+                .args(packages),
+        )
+    } else {
+        let interpreter = ["python3.13", "python3.12"]
+            .into_iter()
+            .find(|p| available(p))
+            .context("Install uv or Python 3.13/3.12 with venv and pip to set up Parakeet")?;
+        checked(Command::new(interpreter).args(["-m", "venv"]).arg(&venv))?;
+        checked(
+            Command::new(python)
+                .args(["-m", "pip", "install"])
+                .args(packages),
+        )
+    }
+}
+
+pub fn parakeet(install: bool, source: Option<&Path>) -> Result<String> {
+    let dir = pk::directory()?;
+    let python = pk::python()?;
+    if install {
+        install_runtime(&python)?;
+    } else {
+        pk::verify(&dir)?;
+    }
+    ensure!(
+        imports(&python),
+        "{} cannot import onnx_asr and onnxruntime. Check WISP_PARAKEET_PYTHON or run wisp models install-parakeet",
+        python.display()
+    );
+    if install {
+        install_files(&dir, source, &pk::FILES)?;
+    }
+    Ok(format!(
+        "Verified Parakeet-TDT v3 INT8 in {} with {}",
+        dir.display(),
+        python.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parakeet_manifest_and_staged_copy() {
+        assert_eq!(
+            pk::FILES.map(|(_, size, _)| size),
+            [131, 93939, 18202004, 652183999]
+        );
+        for (_, _, hash) in pk::FILES {
+            assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path();
+        let dir = src.join("models");
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let files = [("a", 3, hash), ("b", 3, hash)];
+        fs::write(src.join("a"), b"abc").unwrap();
+        fs::write(src.join("b"), b"bad").unwrap();
+        assert!(
+            install_files(&dir, Some(src), &files)
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256")
+        );
+        assert!(!dir.exists());
+        fs::write(src.join("b"), b"abc").unwrap();
+        install_files(&dir, Some(src), &files).unwrap();
+        assert!(pk::verify_file(&dir.join("a"), 4, hash).is_err());
+        fs::write(dir.join("a"), b"old").unwrap();
+        fs::write(dir.join("b"), b"old").unwrap();
+        fs::write(src.join("b"), b"bad").unwrap();
+        assert!(install_files(&dir, Some(src), &files).is_err());
+        assert_eq!(fs::read(dir.join("a")).unwrap(), b"old");
+        fs::write(src.join("b"), b"abc").unwrap();
+        fs::write(dir.join("notes"), b"keep").unwrap();
+        install_files(&dir, Some(src), &files).unwrap();
+        for (name, size, hash) in files {
+            pk::verify_file(&dir.join(name), size, hash).unwrap();
+        }
+        assert_eq!(fs::read(dir.join("notes")).unwrap(), b"keep");
+    }
 }
