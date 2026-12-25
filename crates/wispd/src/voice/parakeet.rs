@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -15,46 +15,78 @@ use tokio::{
 };
 use wisp_protocol::parakeet as pk;
 
+const IMPORT_RETRY: Duration = Duration::from_secs(30);
+type FileIdentity = (u64, u64, i64, i64);
+
+fn file_identity(path: &Path) -> Result<FileIdentity> {
+    let m = path
+        .metadata()
+        .with_context(|| format!("Missing {}", path.display()))?;
+    ensure!(m.is_file(), "Expected file {}", path.display());
+    Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
 #[derive(Default)]
-pub(super) struct Cache(Mutex<Option<Arc<Runtime>>>);
+pub(super) struct Cache(Mutex<CacheState>);
+
+#[derive(Default)]
+struct CacheState {
+    verified_models: Vec<FileIdentity>,
+    python: Option<(FileIdentity, ImportState)>,
+}
+
+enum ImportState {
+    Ready(Arc<Runtime>),
+    Failed(Instant),
+}
 
 pub(crate) struct Runtime {
     dir: PathBuf,
     python: PathBuf,
-    // Detect replacement or in-place changes without rehashing 650 MB per turn.
-    identity: Vec<(u64, u64, i64, i64)>,
     worker: Mutex<Option<ParakeetWorker>>,
 }
 
 impl Cache {
     pub async fn get(&self) -> Result<Arc<Runtime>> {
-        let dir = pk::directory()?;
-        let python = pk::python()?;
+        self.get_with(pk::directory()?, pk::python()?, pk::verify, Instant::now)
+            .await
+    }
+
+    async fn get_with(
+        &self,
+        dir: PathBuf,
+        python: PathBuf,
+        verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+        now: impl Fn() -> Instant,
+    ) -> Result<Arc<Runtime>> {
         let mut cached = self.0.lock().await;
-        let mut identity = Vec::new();
-        for path in pk::FILES
-            .iter()
-            .map(|(name, _, _)| dir.join(name))
-            .chain(
-                dir.join(pk::SILERO.0)
-                    .try_exists()?
-                    .then(|| dir.join(pk::SILERO.0)),
-            )
-            .chain([python.clone()])
-        {
-            let m = path
-                .metadata()
-                .with_context(|| format!("Missing {}", path.display()))?;
-            ensure!(m.is_file(), "Expected file {}", path.display());
-            identity.push((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()));
+        let mut models = Vec::new();
+        for (name, _, _) in pk::FILES {
+            models.push(file_identity(&dir.join(name))?);
         }
-        if let Some(runtime) = cached.as_ref()
-            && runtime.identity == identity
-        {
-            return Ok(runtime.clone());
+        let silero = dir.join(pk::SILERO.0);
+        if silero.try_exists()? {
+            models.push(file_identity(&silero)?);
         }
-        let path = dir.clone();
-        tokio::task::spawn_blocking(move || pk::verify(&path)).await??;
+        let interpreter = file_identity(&python)?;
+        if cached.verified_models != models {
+            let path = dir.clone();
+            tokio::task::spawn_blocking(move || verify(&path)).await??;
+            cached.verified_models = models;
+            cached.python = None;
+        }
+        if let Some((identity, state)) = &cached.python
+            && *identity == interpreter
+        {
+            match state {
+                ImportState::Ready(runtime) => return Ok(runtime.clone()),
+                // Installing packages can leave the interpreter unchanged.
+                ImportState::Failed(at) if now().duration_since(*at) < IMPORT_RETRY => {
+                    bail!("Cannot import onnx_asr and onnxruntime");
+                }
+                ImportState::Failed(_) => {}
+            }
+        }
         let status = timeout(
             Duration::from_secs(5),
             Command::new(&python)
@@ -65,14 +97,16 @@ impl Cache {
                 .status(),
         )
         .await??;
-        ensure!(status.success(), "Cannot import onnx_asr and onnxruntime");
+        if !status.success() {
+            cached.python = Some((interpreter, ImportState::Failed(now())));
+            bail!("Cannot import onnx_asr and onnxruntime");
+        }
         let runtime = Arc::new(Runtime {
             dir,
             python,
-            identity,
             worker: Mutex::default(),
         });
-        *cached = Some(runtime.clone());
+        cached.python = Some((interpreter, ImportState::Ready(runtime.clone())));
         Ok(runtime)
     }
 }
@@ -209,6 +243,73 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_import_retries_without_rehashing_verified_models() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for (name, _, _) in pk::FILES {
+            fs::write(dir.join(name), b"abc").unwrap();
+        }
+        let python = dir.join("python");
+        fs::write(
+            &python,
+            r#"#!/bin/sh
+echo probe >> "$0.probes"
+test -f "$0.repaired"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+        let verify = |path: &Path| {
+            for (name, _, _) in pk::FILES {
+                pk::verify_file(
+                    &path.join(name),
+                    3,
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                )?;
+            }
+            writeln!(
+                fs::File::options()
+                    .append(true)
+                    .create(true)
+                    .open(path.join("verified"))?,
+                "verified"
+            )?;
+            Ok(())
+        };
+        let cache = Cache::default();
+        let check = |at| cache.get_with(dir.into(), python.clone(), verify, move || at);
+        let start = Instant::now();
+        for seconds in [0, 5, 10, 30] {
+            let err = check(start + Duration::from_secs(seconds))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.to_string(), "Cannot import onnx_asr and onnxruntime");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("python.probes")).unwrap(),
+            "probe\nprobe\n"
+        );
+
+        fs::write(dir.join("python.repaired"), []).unwrap();
+        let runtime = check(start + 2 * IMPORT_RETRY).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &runtime,
+            &check(start + 3 * IMPORT_RETRY).await.unwrap()
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.join("verified")).unwrap(),
+            "verified\n"
+        );
+
+        fs::write(dir.join(pk::FILES[0].0), b"bad").unwrap();
+        assert!(check(start + 4 * IMPORT_RETRY).await.is_err());
+    }
+
     #[tokio::test]
     async fn silero_segments_and_silence() {
         let tmp = tempfile::tempdir().unwrap();
@@ -216,7 +317,6 @@ mod tests {
         let runtime = Runtime {
             python: "python3".into(),
             dir: tmp.path().into(),
-            identity: vec![],
             worker: Mutex::default(),
         };
         let script = concat!(
@@ -255,7 +355,6 @@ sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNa
         let runtime = Runtime {
             python: "python3".into(),
             dir: tmp.path().into(),
-            identity: vec![],
             worker: Mutex::default(),
         };
         // Exercise the embedded worker with fake imports, including its
