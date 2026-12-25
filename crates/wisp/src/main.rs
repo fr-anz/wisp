@@ -13,7 +13,9 @@ const HELP: &str = "Wisp · local control
   wisp login [--consent] | logout
   wisp model [SLUG]
   wisp watch-control [--json]
-  wisp talk | live
+  wisp ptt      Tap to record, tap again to send. Stop discards.
+  wisp talk     Hands-free command, auto-stop on silence
+  wisp live     Continuous hands-free conversation
   wisp reset
   wisp listen
   wisp release
@@ -46,6 +48,7 @@ fn parse(args: &[String]) -> Result<Command> {
         ["model", slug] => Command::Model {
             slug: Some(slug.to_string()),
         },
+        ["ptt"] => Command::Ptt,
         ["talk" | "live"] => Command::Talk,
         ["reset"] => Command::Reset,
         ["mic"] => Command::AudioSource { source: None },
@@ -66,7 +69,7 @@ fn parse(args: &[String]) -> Result<Command> {
         ["listen"] => Command::Listen,
         ["release"] => Command::Release,
         [
-            "talk" | "live" | "login" | "logout" | "model" | "models" | "status" | "doctor"
+            "ptt" | "talk" | "live" | "login" | "logout" | "model" | "models" | "status" | "doctor"
             | "speech" | "stt" | "watch-control" | "watch-mic" | "mic" | "stop" | "listen"
             | "release" | "reset" | "help" | "assist" | "mode" | "allow" | "deny" | "revoke"
             | "choose" | "correct" | "permissions" | "ask" | "screen",
@@ -268,6 +271,7 @@ mod tests {
                 matches!(parse(&args.into_iter().map(String::from).collect::<Vec<_>>()),Ok(Command::Drive{goal}) if goal=="open firefox")
             );
         }
+        assert!(matches!(parse(&["ptt".into()]), Ok(Command::Ptt)));
         assert!(matches!(parse(&["talk".into()]), Ok(Command::Talk)));
         for args in [
             ["talk", "--mode"],

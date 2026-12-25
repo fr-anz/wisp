@@ -28,6 +28,11 @@ pub const FILES: [(&str, u64, &str); 4] = [
         "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
     ),
 ];
+pub const SILERO: (&str, u64, &str) = (
+    "silero_vad.onnx",
+    2204103,
+    "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+);
 pub const IMPORTS: &str = "import onnx_asr, onnxruntime";
 
 pub fn directory() -> Result<PathBuf> {
@@ -64,6 +69,9 @@ pub fn verify_file(path: &Path, size: u64, hash: &str) -> Result<()> {
     Ok(())
 }
 pub fn verify(dir: &Path) -> Result<()> {
+    if dir.join(SILERO.0).try_exists()? {
+        verify_file(&dir.join(SILERO.0), SILERO.1, SILERO.2)?;
+    }
     for (name, size, hash) in FILES {
         verify_file(&dir.join(name), size, hash)?;
     }

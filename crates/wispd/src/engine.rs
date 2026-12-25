@@ -266,7 +266,7 @@ impl Engine {
         } else {
             None
         };
-        let command = if let LiveTurn { .. } = command {
+        let mut command = if let LiveTurn { .. } = command {
             Talk
         } else {
             command
@@ -289,7 +289,10 @@ impl Engine {
                     let _ = state.talk.take().unwrap().send(());
                     return Ok("Finishing recording".into());
                 }
-                Talk if live.is_none() && self.busy.try_lock().is_err() => {
+                Ptt if state.recording.as_ref().is_some_and(|r| !r.finished()) => {
+                    command = Release;
+                }
+                Talk | Ptt if live.is_none() && self.busy.try_lock().is_err() => {
                     state.remember("redirected", "Redirected by user");
                     self.invalidate(&mut state);
                 }
@@ -342,7 +345,7 @@ impl Engine {
         let talk = matches!(command, Talk);
         let voice = talk || matches!(command, Release);
         let hud = voice || matches!(command, Drive { .. });
-        let _busy = if talk && live.is_none() {
+        let _busy = if (talk || matches!(command, Ptt)) && live.is_none() {
             self.busy.lock().await
         } else {
             self.busy
@@ -407,7 +410,7 @@ impl Engine {
             let control = self.control.clone();
             let seq = control.borrow().seq;
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_millis(5500)).await;
                 control.send_if_modified(|s| {
                     if s.seq != seq {
                         return false;
@@ -429,13 +432,14 @@ impl Engine {
         result
     }
     async fn run(&self, command: Command, epoch: u64, delay_secs: u8) -> Result<String> {
-        let recognizer = if matches!(command, Command::Talk | Command::Listen) {
+        let recognizer = if matches!(command, Command::Talk | Command::Listen | Command::Ptt) {
             let preference = self.state.lock().unwrap().settings.stt;
             Some(self.stt.resolve(preference).await?)
         } else {
             None
         };
-        if let Command::Talk = command {
+        if let Some(recognizer) = recognizer {
+            let automatic = matches!(command, Command::Talk);
             while self.state.lock().unwrap().speech.busy() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -447,17 +451,13 @@ impl Engine {
                     "Release or stop first"
                 );
                 let control = self.control.clone();
-                self.control.send_modify(|s| {
-                    *s = ControlState {
-                        phase: "listening".into(),
-                        ..ControlState::idle(s.seq + 1)
-                    }
-                });
-                let mut seq = self.control.borrow().seq;
-                let (recording, release) = Recording::start_utterance(
-                    recognizer.unwrap(),
+                let mut seq = self.control.borrow().seq + 1;
+                let initial = seq;
+                let mut recording = Recording::start(
+                    recognizer,
                     self.microphones.clone(),
                     self.audio_source(&state),
+                    automatic,
                     move |level| {
                         control.send_if_modified(|s| {
                             if s.seq != seq {
@@ -465,12 +465,24 @@ impl Engine {
                             }
                             seq += 1;
                             s.seq = seq;
-                            s.level = level;
+                            if let Some(level) = level {
+                                s.level = level;
+                            } else {
+                                *s = ControlState::idle(seq);
+                            }
                             true
                         });
                     },
                 )?;
-                state.talk = Some(release);
+                self.control.send_replace(ControlState {
+                    phase: "listening".into(),
+                    ..ControlState::idle(initial)
+                });
+                if !automatic {
+                    state.recording = Some(recording);
+                    return Ok("Listening locally for up to 30 seconds. Use ptt or release to submit, stop to discard.".into());
+                }
+                state.talk = Some(recording.take_release());
                 recording
             };
             let (text, _) = tokio::time::timeout(
@@ -495,22 +507,6 @@ impl Engine {
             let mut state = self.state.lock().unwrap();
             ensure!(state.epoch == epoch, "Cancelled");
             match command {
-                Command::Listen => {
-                    ensure!(
-                        !state.speech.busy(),
-                        "Wait for spoken feedback to finish before listening"
-                    );
-                    ensure!(
-                        state.recording.as_ref().is_none_or(Recording::finished),
-                        "Already listening"
-                    );
-                    state.recording = Some(Recording::start(
-                        recognizer.unwrap(),
-                        self.microphones.clone(),
-                        self.audio_source(&state),
-                    )?);
-                    return Ok("Listening locally for up to 15 seconds. Release to submit or stop to discard.".into());
-                }
                 Command::Release => {
                     let recording = state.recording.take().context("No recording to release")?;
                     self.control.send_modify(|s| {

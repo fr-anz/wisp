@@ -92,11 +92,17 @@ const REVISIONS: [&str; 3] = [
 ];
 
 fn download(file: &Path, name: &str, size: u64, hash: &str) -> Result<()> {
-    for revision in REVISIONS {
+    let (repo, revisions): (_, &[&str]) = if name == pk::SILERO.0 {
+        (
+            "silero-vad-onnx",
+            &["4eb445749f1adca3812a6a971e870c7d344d733d"],
+        )
+    } else {
+        ("parakeet-tdt-0.6b-v3-onnx", &REVISIONS)
+    };
+    for revision in revisions {
         eprintln!("Downloading {name} at {revision}");
-        let url = format!(
-            "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/{revision}/{name}"
-        );
+        let url = format!("https://huggingface.co/istupakov/{repo}/resolve/{revision}/{name}");
         if Command::new("curl")
             .args([
                 "-q",
@@ -248,7 +254,13 @@ pub fn parakeet(install: bool, source: Option<&Path>) -> Result<String> {
         python.display()
     );
     if install {
-        install_files(&dir, source, &pk::FILES)?;
+        let mut files = pk::FILES.to_vec();
+        if source.is_none_or(|src| src.join(pk::SILERO.0).exists()) {
+            files.push(pk::SILERO);
+        } else if dir.join(pk::SILERO.0).try_exists()? {
+            pk::verify_file(&dir.join(pk::SILERO.0), pk::SILERO.1, pk::SILERO.2)?;
+        }
+        install_files(&dir, source, &files)?;
     }
     Ok(format!(
         "Verified Parakeet-TDT v3 INT8 in {} with {}",

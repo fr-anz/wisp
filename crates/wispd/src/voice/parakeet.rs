@@ -35,6 +35,11 @@ impl Cache {
         for path in pk::FILES
             .iter()
             .map(|(name, _, _)| dir.join(name))
+            .chain(
+                dir.join(pk::SILERO.0)
+                    .try_exists()?
+                    .then(|| dir.join(pk::SILERO.0)),
+            )
             .chain([python.clone()])
         {
             let m = path
@@ -181,6 +186,46 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn silero_segments_and_silence() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(pk::SILERO.0), []).unwrap();
+        let runtime = Runtime {
+            python: "python3".into(),
+            dir: tmp.path().into(),
+            identity: vec![],
+            worker: Mutex::default(),
+        };
+        let script = concat!(
+            r#"
+import sys, types
+class Model:
+    words = [' open ', '', 'tabs']
+    def with_vad(self, vad, **kw):
+        assert vad == 'silero' and kw == dict(threshold=.55, min_speech_duration_ms=250, min_silence_duration_ms=300)
+        return self
+    def recognize(self, wav):
+        words, self.words = self.words, []
+        return (types.SimpleNamespace(text=w) for w in words)
+sys.modules['onnx_asr'] = types.SimpleNamespace(load_model=lambda *a, **kw: Model(), load_vad=lambda name, **kw: name)
+sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNamespace)
+"#,
+            include_str!("../parakeet.py")
+        );
+        assert_eq!(
+            runtime.recognize(&[0; 640], script).await.unwrap(),
+            "open tabs"
+        );
+        assert_eq!(
+            runtime
+                .recognize(&[0; 640], script)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "No speech detected"
+        );
+    }
+
     #[tokio::test]
     async fn warm_worker_reuse_error_and_exit() {
         let tmp = tempfile::tempdir().unwrap();

@@ -42,6 +42,7 @@ pub enum Command {
     Speech { mode: SpeechMode },
     Mic { after: Option<bool> },
     Talk,
+    Ptt,
     LiveToken,
     LiveTurn { token: Uuid },
     Reset,
@@ -198,7 +199,7 @@ impl Command {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(match self {
             Self::Drive { .. } => 600,
-            Self::Talk | Self::LiveTurn { .. } | Self::Release => 660,
+            Self::Talk | Self::Ptt | Self::LiveTurn { .. } | Self::Release => 660,
             Self::Login { .. } => 300,
             Self::Model { .. } | Self::Logout => 75,
             _ => 10,

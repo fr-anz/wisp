@@ -75,21 +75,23 @@ async fn memory_bounds_reset_and_logout() {
 }
 
 #[tokio::test]
-async fn talk_redirects_before_reacquiring_busy_lock() {
-    let (_dir, e) = setup();
-    let busy = e.busy.lock().await;
-    let mut cancelled = e.cancel.subscribe();
-    e.state.lock().unwrap().current = Some(turn("open the issues"));
-    tokio::select! {
-        biased;
-        _=e.handle(Talk)=>panic!("must wait for previous task"),
-        _=cancelled.changed()=>{}
+async fn talk_and_ptt_redirect_before_reacquiring_busy_lock() {
+    for command in [Talk, Ptt] {
+        let (_dir, e) = setup();
+        let busy = e.busy.lock().await;
+        let mut cancelled = e.cancel.subscribe();
+        e.state.lock().unwrap().current = Some(turn("open the issues"));
+        tokio::select! {
+            biased;
+            _=e.handle(command)=>panic!("must wait for previous task"),
+            _=cancelled.changed()=>{}
+        }
+        drop(busy);
+        let state = e.state.lock().unwrap();
+        assert_eq!(state.epoch, 1);
+        assert_eq!(state.memory[0].status, "redirected");
+        assert_eq!(state.memory[0].goal, "open the issues");
     }
-    drop(busy);
-    let state = e.state.lock().unwrap();
-    assert_eq!(state.epoch, 1);
-    assert_eq!(state.memory[0].status, "redirected");
-    assert_eq!(state.memory[0].goal, "open the issues");
 }
 
 #[tokio::test]
@@ -175,6 +177,59 @@ async fn stt_persists_across_restarts() {
                     && report.contains("Parakeet:")
                     && report.contains("Whisper:")
             );
+        }
+    }
+}
+
+// Scope fake PipeWire and Whisper executables to a child test process so other
+// tests never inherit a modified PATH or touch an actual microphone.
+#[tokio::test]
+async fn ptt_toggle_release_and_discard() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("WISP_TEST_PTT_CHILD").is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        for (name, script) in [
+            ("pw-record", "printf '%02560d' 1; exec /usr/bin/sleep 10"),
+            ("whisper-cli", "/usr/bin/cat >/dev/null; echo 'Never mind.'"),
+        ] {
+            let file = dir.join(name);
+            fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "engine::tests::ptt_toggle_release_and_discard"])
+            .env("WISP_TEST_PTT_CHILD", "1")
+            .env("PATH", dir)
+            .env("WISP_MODEL", dir.join("whisper-cli"))
+            .env("WISP_VAD_MODEL", dir.join("whisper-cli"))
+            .env_remove("WISP_AUDIO_SOURCE")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (_dir, engine) = setup();
+    engine.state.lock().unwrap().settings.stt = SttBackend::Whisper;
+    for (start, end) in [(Ptt, Ptt), (Ptt, Release), (Listen, Release), (Ptt, Stop)] {
+        let mut events = engine.control.subscribe();
+        assert!(engine.handle(start).await.unwrap().contains("Listening"));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            events.wait_for(|s| s.phase == "listening" && s.level > 0.),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let discard = matches!(end, Stop);
+        let reply = engine.handle(end).await.unwrap();
+        assert!(engine.state.lock().unwrap().recording.is_none());
+        if discard {
+            assert_eq!(engine.control.borrow().phase, "idle");
+            assert!(engine.handle(Release).await.is_err());
+        } else {
+            assert!(reply.contains("Heard: Never mind"));
         }
     }
 }
