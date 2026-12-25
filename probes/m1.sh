@@ -36,9 +36,23 @@ cat > "$HOME/bin/record-launch" <<'RECORD'
 echo "$@" > "$HOME/launch"
 RECORD
 chmod +x "$HOME/bin/record-launch"
-wispd &
+if [[ ${WISP_M4_VOICE:-0} == 1 ]]; then
+    export PIPEWIRE_RUNTIME_DIR="$HOME" PATH="$PWD/../target/m0/whisper/build/bin:$PATH"
+    unset PIPEWIRE_REMOTE PIPEWIRE_CONFIG_DIR WISP_MODEL WISP_VAD_MODEL
+    wisp models install ../target/m0/whisper/models
+    pipewire -c /usr/share/pipewire/pipewire.conf >"$HOME/pw.log" 2>&1 &
+    graph=$!
+    cat > "$HOME/bin/pw-record" <<'CAPTURE'
+#!/bin/sh
+exec /usr/bin/pw-record --target 0 -P 'adapter.auto-port-config = { mode = dsp monitor = false position = preserve }' "$@"
+CAPTURE
+    chmod +x "$HOME/bin/pw-record"
+    bwrap --unshare-net --die-with-parent --ro-bind / / --dev /dev --tmpfs /dev/shm --proc /proc --bind "$HOME" "$HOME" wispd &
+else
+    wispd &
+fi
 daemon=$!
-trap 'kill "$daemon" 2>/dev/null || true; wait "$daemon" || true' EXIT
+trap 'kill "$daemon" ${graph:+"$graph"} 2>/dev/null || true; wait "$daemon" || true' EXIT
 for i in {1..50}; do
   [[ -S "$HOME/wisp/control.sock" ]] && break
   sleep .05
@@ -67,6 +81,33 @@ grep 'Cancelled' "$HOME/delayed"
 title "Wisp fixture"
 echo "PASS  preview, denial and stop sent no input"
 
+if [[ ${WISP_M4_VOICE:-0} == 1 ]]; then
+    test -S "$HOME/pipewire-0"
+    spoken() {
+        wisp listen
+        pw-play --target 0 --channels 1 --rate 16000 -P 'adapter.auto-port-config = { mode = dsp monitor = false position = preserve }' "voice/$1.wav" &
+        local player=$!
+        sleep .35
+        pw-link pw-play:output_MONO pw-record:input_MONO
+        timeout 6s tail --pid="$player" -f /dev/null
+        wait "$player"
+        local reply
+        reply=$(wisp release)
+        echo "$reply"
+        grep -F "$2" <<< "$reply"
+        wisp allow "$(awk '/^Allow once:/ {print $5}' <<< "$reply")"
+    }
+    spoken downloads 'Downloads with org.gnome.Nautilus'
+    sleep .3
+    grep -Fx "org.gnome.Nautilus $HOME/Downloads" "$HOME/launch"
+    spoken calculator 'Launch org.gnome.Calculator'
+    sleep .3
+    grep -Fx org.gnome.Calculator "$HOME/launch"
+    spoken move 'Move to workspace 2' | tee "$HOME/moved"
+    grep '^Verified:' "$HOME/moved"
+    echo 'PASS  offline voice, disposable launch handlers and verified Zen move'
+    exit
+fi
 third=$(ticket "scroll down")
 wisp allow "$third" --always
 sleep .6

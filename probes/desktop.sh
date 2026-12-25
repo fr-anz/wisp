@@ -29,6 +29,17 @@ test -f "$XDG_RUNTIME_DIR/stop"
 xdotool keyup F8
 echo "PASS  nested Niri received the stop binding on press"
 
+if [[ ${WISP_DRIVE:-0} == 1 ]]; then
+    export HOME="$XDG_RUNTIME_DIR" GIO_USE_VFS=local NO_AT_BRIDGE=0 GDK_BACKEND=wayland
+    export AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" GTK_MODULES=gail:atk-bridge
+    /usr/lib/at-spi2-registryd >"$HOME/reg.log" 2>&1 &
+    registry=$!
+    trap 'kill "$registry" "$pid" 2>/dev/null || true; wait || true' EXIT
+    sleep .3
+    /usr/bin/python3 -u drive.py
+    exit
+fi
+
 z=$(flatpak info --show-location app.zen_browser.zen)/files/zen
 export HOME="$XDG_RUNTIME_DIR" GIO_USE_VFS=local MOZ_ENABLE_WAYLAND=1
 export AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" TMPDIR="$HOME"
@@ -37,7 +48,7 @@ cat > "$HOME/profile/user.js" <<'PREFS'
 user_pref("accessibility.force_disabled", -1);
 user_pref("zen.welcome-screen.seen", true);
 PREFS
-cp site.html "$HOME/"
+if [[ ${WISP_ARTICLE:-0} == 1 ]]; then cp article.html "$HOME/site.html"; else cp site.html "$HOME/"; fi
 /usr/lib/at-spi2-registryd >"$HOME/reg.log" 2>&1 &
 registry=$!
 sleep .2
@@ -61,6 +72,7 @@ check_overlay() {
 }
 sleep 2
 check_overlay
+if [[ ${WISP_ARTICLE:-0} == 1 ]]; then bash article.sh; exit; fi
 if [[ ${WISP_M1:-0} == 1 ]]; then
     bash ./m1.sh
     exit
