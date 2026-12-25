@@ -1,5 +1,9 @@
 # Product decisions
 
+> **Historical plan.** The requirements and scenarios below describe the original design. Offline routing, action previews, per-app grants and confirmation prompts are not available in the current goal workflow.
+>
+> **Current behavior.** Spoken and typed goals can send full screenshots to the configured provider and execute immediately, including sending or deleting items. Bind `wisp stop` first. It cancels pending work but cannot undo input or recall images. See the [README](../README.md) for setup and the [desktop control guide](drive.md) for safety limits.
+
 Start on Linux with Niri on Wayland. Keep compositor-specific behavior behind adapters so contributors can add other desktops.
 
 ## One assistant, two kinds of request

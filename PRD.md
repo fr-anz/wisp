@@ -1,5 +1,9 @@
 # Wisp · Product requirements
 
+> **Historical plan.** The requirements and scenarios below describe the original design. Offline routing, action previews, per-app grants and confirmation prompts are not available in the current goal workflow.
+>
+> **Current behavior.** Spoken and typed goals can send full screenshots to the configured provider and execute immediately, including sending or deleting items. Bind `wisp stop` first. It cancels pending work but cannot undo input or recall images. See the [README](README.md) for setup and the [desktop control guide](docs/drive.md) for safety limits.
+
 **v0.1 public alpha · Planned · Linux, starting with Niri on Wayland**
 
 Wisp lets people control their Linux desktop by speaking or typing. A person reading an article can say “scroll down” without leaving the page. They can also ask Wisp to find a repository, watch it work and say “actually, the second one” before it opens the wrong result.

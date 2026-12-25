@@ -1,22 +1,18 @@
-# Proposed architecture
+# Desktop control architecture
 
-Use a Rust core. Prototype the overlay with Qt Quick/QML after validating layer-shell support, focus behavior and packaging on Niri. Keep the UI separate from action execution.
+The CLI and desktop app submit goals to the Rust daemon, `wispd`. The Quickshell HUD shows activity and offers a Stop button without taking keyboard focus.
 
-1. Capture audio with PipeWire during an active session. Benchmark small local speech recognizers on short commands and free-form queries. Typed requests enter after transcription.
-2. Match explicit commands against local rules and the current app. Resolve “next” only when the context supports a clear meaning.
-3. For other requests, offer a cloud planner. Investigate [Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart) first. Verify plan eligibility, supported inputs, tool support and usage limits before committing to this provider. Keep speech independent of subscription access.
-4. Read focused window identity through Niri IPC. Inspect the relevant AT-SPI subtree only when needed. Request permission before capturing a screenshot. Treat all page and application content as untrusted data.
-5. Validate each proposed action against a fixed set of operations and local policy. Resolve the target again immediately before execution. Cancel stale actions if focus or session changes.
-6. Execute one step using the desktop adapter, observe the result and then decide whether another step is needed. Bound retries and report uncertainty.
+## Goal execution
 
-## Permissions and cancellation
+1. Typed goals and transcribed voice requests enter the same desktop control loop. The CLI treats unreserved words such as `find` as goal text. Check the [CLI reference](../README.md) before trying an unfamiliar command.
+2. The daemon observes the Niri desktop. Each request can send a full screenshot, the goal, recent history, window metadata and available AT-SPI context to the [configured provider](providers.md).
+3. The provider proposes a step, asks for clarification or returns an answer. The daemon validates each proposed action, executes it and observes the result. A keyboard target that differs from the focused window goes back to the model for reassessment. Pointer coordinates can become stale.
+4. The loop ends on completion, cancellation or a limit on proposals, failures or waits. See [execution limits](drive.md#execution-and-limits).
 
-- Default to preview for new apps. Offer one-time or persistent grants by app and capability. Separate desktop control from permission to send context to a provider.
-- Keep microphone audio local. Minimize shared text and prefer a cropped target over a full display. If sensitive content cannot be excluded, stop and ask. Keep recordings, screenshots and transcript history off disk by default.
-- Block password fields, password managers and terminals by default. Never accept arbitrary shell commands from a planner. Require fresh confirmation for sending, deleting or purchasing.
-- Provide a local stop shortcut and visible stop button. Invalidate queued work and ignore late model replies on cancellation. Verify manual takeover support per compositor and disclose any gaps.
-- If offline or signed out, retain local commands. Explain when a request requires a provider. Never silently switch providers.
+## Safety and cancellation
 
-## First compatibility checks
+Goals execute directly. There are no per-app grants, screenshot previews or confirmation prompts before sending, submitting or deleting. Close private content and silence notifications before starting.
 
-Inspect whether Zen exposes site search through AT-SPI on the target session. If it does not, offer guidance or an approved visual fallback. Never silently send a site query to the browser address bar. Check shortcut press and release events, overlay focus, scrolling and cancellation separately on Niri.
+Wisp blocks known password managers on the active workspace and visible password fields detected through AT-SPI. These checks can miss secrets.
+
+Bind `wisp stop` before starting a goal. Stop cancels pending work and releases a held drag. It cannot undo delivered input or recall shared images.
