@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # Select Daytona when DAYTONA_API_KEY is available (pushes, same-repo PRs);
@@ -44,6 +44,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Test Daytona CI runner script
+        run: python3 -m unittest discover -s scripts -v
 
       - name: Install Daytona SDK
         run: python3 -m pip install --upgrade pip "daytona[v0-sdk]"

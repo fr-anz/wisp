@@ -18,11 +18,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import inspect
 import io
 import os
+import random
+import signal
 import subprocess
+import sys
 import tarfile
+import threading
+import time
 from pathlib import Path
+from typing import Callable, TypeVar
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE_PATH = REPO_ROOT / "ci" / "Dockerfile"
@@ -34,6 +42,155 @@ CHECKS: dict[str, str] = {
     "clippy": "cargo clippy --workspace --all-targets -- -D warnings",
     "test": "cargo test --locked --workspace",
 }
+
+CAPACITY_ERROR_MARKERS: tuple[str, ...] = (
+    "memory limit exceeded",
+    "cpu limit exceeded",
+    "disk limit exceeded",
+    "concurrency limit",
+    "quota exceeded",
+    "too many requests",
+    "rate limit",
+    "service unavailable",
+    "temporarily unavailable",
+    "http 429",
+    "status code: 429",
+    "http 503",
+    "status code: 503",
+)
+
+T = TypeVar("T")
+
+
+class SandboxCancelled(BaseException):
+    """Raised on SIGTERM/SIGINT so finally blocks delete active Daytona sandboxes."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = str(signum)
+        super().__init__(f"Received signal {name} ({signum})")
+
+
+def iter_exception_chain(exc: BaseException):
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def is_capacity_error(exc: BaseException) -> bool:
+    """Return True when Daytona rejects sandbox creation due to transient capacity/quota limits."""
+    for item in iter_exception_chain(exc):
+        message = str(item).lower()
+        if any(marker in message for marker in CAPACITY_ERROR_MARKERS):
+            return True
+    return False
+
+
+def supported_lifecycle_kwargs(params_cls, auto_stop_minutes: int = 5) -> dict:
+    """Pass auto_stop_interval only when supported by the installed Daytona SDK."""
+    fields = getattr(params_cls, "model_fields", None)
+    if isinstance(fields, dict):
+        if "auto_stop_interval" in fields:
+            return {"auto_stop_interval": auto_stop_minutes}
+        return {}
+    try:
+        params = inspect.signature(params_cls).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "auto_stop_interval" in params:
+        return {"auto_stop_interval": auto_stop_minutes}
+    return {}
+
+
+@contextmanager
+def install_cancel_handlers():
+    """Convert SIGTERM/SIGINT into SandboxCancelled so cleanup always runs."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    signals = [signal.SIGTERM, signal.SIGINT]
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+
+    def handle(signum: int, _frame) -> None:
+        raise SandboxCancelled(signum)
+
+    for sig in signals:
+        signal.signal(sig, handle)
+    try:
+        yield
+    finally:
+        for sig, prev in previous.items():
+            signal.signal(sig, prev)
+
+
+def delete_sandbox(client, sandbox) -> None:
+    """Best-effort sandbox deletion shielded from re-entrant cancellation signals."""
+    in_main = threading.current_thread() is threading.main_thread()
+    previous = {}
+    if in_main:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, signal.SIG_IGN)
+    try:
+        print(f"\nDeleting sandbox {sandbox.id}...", flush=True)
+        client.delete(sandbox)
+    except Exception as exc:  # noqa: BLE001 - never mask the original CI failure
+        print(
+            f"Warning: failed to delete sandbox {sandbox.id}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+    finally:
+        for sig, prev in previous.items():
+            signal.signal(sig, prev)
+
+
+def create_sandbox_with_retry(
+    create_fn: Callable[[], T],
+    *,
+    wait_timeout: float,
+    retry_interval: float = 15.0,
+    max_interval: float = 30.0,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[], float] = random.random,
+) -> T:
+    """Retry sandbox creation on transient Daytona capacity limits up to wait_timeout."""
+    start = monotonic()
+    interval = max(1.0, float(retry_interval))
+    cap = max(interval, float(max_interval))
+    attempt = 0
+
+    while True:
+        attempt += 1
+        try:
+            return create_fn()
+        except Exception as exc:
+            if not is_capacity_error(exc):
+                raise
+            elapsed = monotonic() - start
+            remaining = float(wait_timeout) - elapsed
+            if remaining <= 0:
+                raise SystemExit(
+                    f"Timed out after {elapsed:.0f}s waiting for Daytona capacity: {exc}"
+                ) from exc
+            jitter_factor = 1.0 + 0.25 * max(0.0, min(1.0, float(jitter())))
+            delay = min(remaining, interval * jitter_factor)
+            first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            print(
+                f"Daytona capacity limit reached on attempt {attempt} ({first_line}); "
+                f"retrying in {delay:.1f}s ({remaining:.0f}s budget left)...",
+                flush=True,
+            )
+            sleep(delay)
+            interval = min(cap, interval * 1.5)
 
 
 def import_daytona():
@@ -184,40 +341,53 @@ def run_ci(args) -> None:
     snapshot_name = (args.snapshot or os.environ.get("DAYTONA_SNAPSHOT", "")).strip()
     target = (args.region or os.environ.get("DAYTONA_TARGET", "")).strip() or None
 
-    with make_client(Daytona, DaytonaConfig) as root:
+    with install_cancel_handlers(), make_client(Daytona, DaytonaConfig) as root:
         client = root.v0
-        if snapshot_name:
-            print(
-                f"Starting Daytona sandbox from snapshot '{snapshot_name}'...",
-                flush=True,
-            )
-            params = CreateSandboxFromSnapshotParams(
-                snapshot=snapshot_name,
-                ephemeral=True,
-                target=target,
-            )
-            sandbox = client.create(params, timeout=float(args.boot_timeout))
-        else:
-            print(
-                f"Starting Daytona sandbox from {DOCKERFILE_PATH.relative_to(REPO_ROOT)}...",
-                flush=True,
-            )
-            image = Image.from_dockerfile(DOCKERFILE_PATH)
-            resources = Resources(cpu=args.cpu, memory=args.memory, disk=args.disk)
-            params = CreateSandboxFromImageParams(
-                image=image,
-                resources=resources,
-                ephemeral=True,
-                target=target,
-            )
-            sandbox = client.create(
-                params,
-                timeout=float(args.boot_timeout),
-                on_snapshot_create_logs=lambda chunk: print(chunk, end="", flush=True),
-            )
-
-        print(f"Sandbox ready: {sandbox.id}", flush=True)
+        sandbox = None
         try:
+            if snapshot_name:
+                print(
+                    f"Starting Daytona sandbox from snapshot '{snapshot_name}'...",
+                    flush=True,
+                )
+                params = CreateSandboxFromSnapshotParams(
+                    snapshot=snapshot_name,
+                    ephemeral=True,
+                    target=target,
+                    **supported_lifecycle_kwargs(CreateSandboxFromSnapshotParams),
+                )
+                sandbox = create_sandbox_with_retry(
+                    lambda: client.create(params, timeout=float(args.boot_timeout)),
+                    wait_timeout=float(args.capacity_wait_timeout),
+                    retry_interval=float(args.capacity_retry_interval),
+                )
+            else:
+                print(
+                    f"Starting Daytona sandbox from {DOCKERFILE_PATH.relative_to(REPO_ROOT)}...",
+                    flush=True,
+                )
+                image = Image.from_dockerfile(DOCKERFILE_PATH)
+                resources = Resources(cpu=args.cpu, memory=args.memory, disk=args.disk)
+                params = CreateSandboxFromImageParams(
+                    image=image,
+                    resources=resources,
+                    ephemeral=True,
+                    target=target,
+                    **supported_lifecycle_kwargs(CreateSandboxFromImageParams),
+                )
+                sandbox = create_sandbox_with_retry(
+                    lambda: client.create(
+                        params,
+                        timeout=float(args.boot_timeout),
+                        on_snapshot_create_logs=lambda chunk: print(
+                            chunk, end="", flush=True
+                        ),
+                    ),
+                    wait_timeout=float(args.capacity_wait_timeout),
+                    retry_interval=float(args.capacity_retry_interval),
+                )
+
+            print(f"Sandbox ready: {sandbox.id}", flush=True)
             sandbox.fs.upload_file(archive, REMOTE_ARCHIVE)
             exec_step(
                 sandbox,
@@ -234,9 +404,12 @@ def run_ci(args) -> None:
             for name in selected:
                 exec_step(sandbox, name, CHECKS[name], timeout=args.step_timeout)
             print("\nAll Daytona CI checks passed.", flush=True)
+        except SandboxCancelled as exc:
+            print(f"\n{exc}; aborting CI run.", file=sys.stderr, flush=True)
+            raise SystemExit(128 + exc.signum) from None
         finally:
-            print(f"\nDeleting sandbox {sandbox.id}...", flush=True)
-            client.delete(sandbox)
+            if sandbox is not None:
+                delete_sandbox(client, sandbox)
 
 
 def parse_args() -> argparse.Namespace:
@@ -286,6 +459,18 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=1200,
         help="Per-check command timeout in seconds (default: 1200).",
+    )
+    parser.add_argument(
+        "--capacity-wait-timeout",
+        type=int,
+        default=600,
+        help="Max seconds to wait and retry when Daytona capacity is full (default: 600).",
+    )
+    parser.add_argument(
+        "--capacity-retry-interval",
+        type=float,
+        default=15.0,
+        help="Initial retry delay in seconds when Daytona capacity is full (default: 15).",
     )
     return parser.parse_args()
 
