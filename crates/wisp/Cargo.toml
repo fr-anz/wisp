@@ -4,7 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 wisp-protocol.workspace = true
+tempfile = "3"
