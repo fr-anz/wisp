@@ -1,189 +1,110 @@
-<div align="center">
-
 # Wisp
 
-**A voice-first, model-agnostic autonomous desktop agent for Linux Wayland (Niri).**
+**A voice-and-vision desktop agent for Linux on Wayland, built for Niri.**
 
-Speak naturally or type a goal — Wisp observes your screen, moves the cursor, clicks, types, navigates across apps, and lets you steer or interrupt it in real time.
+Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
-[![Rust](https://img.shields.io/badge/Rust-Workspace-f74c00?logo=rust&logoColor=white)](Cargo.toml)
-[![Wayland](https://img.shields.io/badge/Wayland-Niri-38bdf8?logo=wayland&logoColor=white)](docs/drive.md)
-[![Quickshell](https://img.shields.io/badge/HUD-Quickshell-a78bfa)](ui/overlay.qml)
-[![Status](https://img.shields.io/badge/Status-Experimental-eab308)](build.md)
+The [Quickshell HUD](ui/overlay.qml) brings Wisp’s glowing flame cursor to the bottom-right corner while you speak. A live mic meter shows what it hears. The flame glides along curved paths, leaves a comet trail, marks clicks with ripples and traces drags. It returns with a brief reply bubble, then disappears. The HUD never takes keyboard focus. Clicks pass through everywhere except the **Stop** button.
 
-</div>
+> [!WARNING]
+> **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history and window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
+>
+> Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
 
----
+## Quick start
 
-## Highlights
-
-- **Skydive-style voice workflow** — Tap `wisp ptt` to record and tap again to send. Use `wisp talk` for automatic silence detection or `wisp live` for continuous hands-free turns. Tap `wisp ptt` or `wisp talk` mid-task to interrupt and redirect Wisp while keeping up to 8 turns of session memory.
-- **Autonomous desktop control** — Continuous Wayland screencopy, direct pointer targeting (left/double/right/middle click, hover, scroll), smooth drags, keyboard shortcuts, workspace switching, dynamic `.desktop` app launching, UI settling, and bounded recovery when a step fails or has no effect.
-- **Live click-through Wayland HUD** — The [Quickshell overlay](ui/overlay.qml) pairs a floating sky-blue cursor with a mic meter and task status. It glides to each target and traces drags. Only the black Stop button takes clicks. A brief toast shows what Wisp heard and its reply.
-- **Model-agnostic brain** — Connects via official **Sign in with ChatGPT** open-source OAuth (no API key required) or any **OpenAI-compatible multimodal endpoint** via `provider.toml` (local VLMs, self-hosted servers, or cloud providers).
-- **Local-first safety net** — Password-manager & AT-SPI password-field blocking, local Parakeet or Whisper transcription, and an instant `wisp stop` kill switch.
-
----
-
-## Architecture
-
-```text
-  Voice (PipeWire + Parakeet or Whisper)    CLI (`wisp`)    Quickshell HUD (`ui/overlay.qml`)
-                      \                           |                           /
-                       +----------------------> wispd <----------------------+
-                                           (Unix socket IPC)
-                                      /                         \
-                            Model Adapter                    Desktop Engine
-                      ┌────────────────────────┐      ┌──────────────────────────┐
-                      │ • ChatGPT (SIWC OAuth) │      │ • Wayland screencopy     │
-                      │ • OpenAI-compatible    │      │ • Wayland virtual mouse  │
-                      │   vision endpoints     │      │ • wtype keyboard input   │
-                      └────────────────────────┘      │ • Niri IPC & GIO launch  │
-                                                      │ • Best-effort AT-SPI     │
-                                                      └──────────────────────────┘
-```
-
----
-
-## Quick Start
-
-### 1. Build & install locally
+Use **one unrotated Niri output**. Install Rust with Cargo, GIO and `wtype`. Add Quickshell for the HUD, plus `python-gobject` and `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace
-```
-
-Optionally symlink the binaries onto your `PATH` (or build the Arch package with `packaging/arch/build.sh`):
-
-```sh
-ln -sf "$PWD/target/debug/wisp" ~/.local/bin/wisp
-ln -sf "$PWD/target/debug/wispd" ~/.local/bin/wispd
-```
-
-### 2. Start the daemon & live HUD
-
-```sh
+export PATH="$PWD/target/debug:$PATH"
 wispd &
 qs -p ui/overlay.qml &
+wisp doctor
 ```
 
-### 3. Connect a model
+### Bind Stop and voice shortcuts
 
-Use your ChatGPT subscription (official open-source OAuth flow, session-only tokens in daemon memory):
+Add these lines inside the `binds { … }` block in `~/.config/niri/config.kdl`. Niri needs `wisp` on its own `PATH`. For a source build, replace `"wisp"` with the absolute path to `target/debug/wisp` in each binding.
+
+```kdl
+F8 repeat=false { spawn "wisp" "stop"; }
+Mod+Space repeat=false { spawn "wisp" "ptt"; }
+Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
+```
+
+### Choose a vision provider
+
+**Sign in with ChatGPT.** With no provider file, Wisp uses OpenAI’s [open-source OAuth flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Install `xdg-utils` and grant plan access in your browser. No API key is required. Tokens stay in daemon memory, so sign in again after a restart.
 
 ```sh
 wisp login --consent
 wisp model
 ```
 
-Or configure any OpenAI-compatible vision server in `~/.config/wisp/provider.toml` — see [docs/providers.md](docs/providers.md).
+Use `wisp model SLUG` to select a listed model and `wisp logout` to sign out.
 
-### 4. Set up local voice (optional)
+**OpenAI-compatible vision endpoint.** For a local VLM or a hosted model such as SubQ Savant, check that the server supports nonstreaming Chat Completions, system messages, PNG data URLs and strict JSON schema output. Set the full endpoint and model name in `~/.config/wisp/provider.toml`.
 
-Install `pw-record` for capture and `pw-play` for playback. Choose either local recognizer or install both. For Parakeet-TDT v3 INT8, use `uv` or Python 3.12/3.13 with venv and pip.
+```toml
+endpoint = "http://127.0.0.1:8080/v1/chat/completions"
+model = "your-model-name"
+vision = true
+keyring = false
+
+# Optional, if supported by the model
+# reasoning_effort = "low"
+# max_tokens = 512
+```
+
+Use HTTPS for remote servers. For bearer keys, enable `keyring` and follow the [Secret Service setup](docs/providers.md). Restart `wispd` after editing the file and check `wisp model`. Wisp never silently switches providers.
+
+### Try a typed goal
 
 ```sh
-wisp models install-parakeet
-wisp models verify-parakeet
-wisp stt
+wisp "Open Firefox and find the Rust book"
+wisp --delay 3 "Open the first search result"
 ```
 
-The default `auto` setting prefers verified Parakeet and falls back to Whisper when Parakeet is unavailable. Use `wisp stt [auto|parakeet|whisper]` to inspect or save your preference. The first Parakeet transcription loads the model into a local CPU worker that stays warm between recordings.
+Use `--delay 1` through `--delay 5` to give yourself time to switch windows. Wisp checks the desktop after each action. Verify the result yourself, especially if the target moves.
 
-For Whisper, install `whisper-cli` and download Tiny English and Silero VAD. You can also put `ggml-base.en.bin` in `~/.local/share/wisp/models/` for higher accuracy.
+## Local voice
 
-```sh
-wisp models install
-wisp doctor
-```
+Install PipeWire’s `pw-record` for capture and `pw-play` for feedback. Choose either recognizer below. Both installers use `curl` and verify downloaded model files against pinned SHA-256 hashes. Audio is transcribed locally. The resulting goal goes to your vision provider.
 
-### 5. Use Wisp
+| Recognizer | Requirements | Install | Verify |
+| --- | --- | --- | --- |
+| Parakeet-TDT v3 INT8 + Silero VAD | `uv` or Python 3.12/3.13 with venv and pip | `wisp models install-parakeet` | `wisp models verify-parakeet` |
+| Whisper Tiny English + Silero VAD | `whisper-cli` on the daemon’s `PATH` | `wisp models install` | `wisp models verify` |
 
-```sh
-# Tap once to record, again to send. Silence never submits a recording.
-wisp ptt
+Run `wisp stt` to inspect availability. The default `wisp stt auto` prefers Parakeet when its files and Python runtime pass checks, otherwise it tries Whisper. Pin a recognizer with `wisp stt parakeet` or `wisp stt whisper`. Parakeet keeps a local CPU worker warm between turns.
 
-# Speak one command (auto-stops after ~1.1s of silence; tap again to submit or redirect mid-task)
-wisp talk
+Run `wisp mic` to list inputs with `pactl`. Select one with `wisp mic SOURCE` or follow the system input with `wisp mic default`. The change takes effect on the next recording without changing the desktop default.
 
-# Continuous hands-free voice session (say "stop" or press Ctrl-C to exit)
-wisp live
+### Choose how to speak
 
-# Type any goal directly
-wisp "open Firefox and search for Rust"
-
-# Give yourself 3 seconds to switch workspaces first
-wisp --delay 3 "scroll down and open the first link"
-```
-
-### Recommended Niri keybinds
-
-Add to `~/.config/niri/config.kdl`:
-
-```kdl
-Mod+Space repeat=false { spawn "wisp" "ptt"; }
-Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
-F8 { spawn "wisp" "stop"; }
-```
-
----
-
-## Before running a goal
-
-Wisp immediately sends full desktop images and recent task context to your configured provider. It can click, type, submit forms and delete items without prompting. Close private windows, disable notifications and bind `wisp stop` before starting.
-
-## Command Reference
-
-| Command | Description |
+| Command | How it works |
 | --- | --- |
-| `wisp "GOAL"` | Run autonomous desktop control directly for a typed goal |
-| `wisp ptt` | Tap to start or redirect, tap again to send. Stop or the 30-second timeout discards audio. |
-| `wisp talk` | Speak one hands-free command. Silence ends it automatically. |
-| `wisp mic [SOURCE\|default]` | List microphones, select a PipeWire input, or follow the system default |
-| `wisp live` | Continuous hands-free voice loop |
-| `wisp reset` | Clear the 8-turn in-memory session history |
-| `wisp stop` | Cancel active work immediately and release held inputs |
-| `wisp login [--consent]` / `logout` | Sign in or revoke the in-memory ChatGPT session |
-| `wisp model [SLUG]` | List or select available models |
-| `wisp stt [auto\|parakeet\|whisper]` | Show available recognizers or save the local transcription backend |
-| `wisp speech off\|contextual\|always` | Configure local spoken cues / optional `espeak-ng` replies |
-| `wisp watch-control [--json]` | Stream live control / voice / cursor HUD events |
-| `wisp listen` / `wisp release` | Start and submit push-to-talk capture |
-| `wisp status` / `wisp doctor` | Inspect daemon state and local dependencies |
+| `wisp ptt` | Tap once to record, again to send. Noise and silence never submit a command. Stop or the 30-second timeout discards the recording. |
+| `wisp talk` | Speak one command. About 1.1 seconds of quiet ends it, or tap again to send early. |
+| `wisp live` | Listen again after each reply. Say “stop” while listening or press Ctrl-C to exit. |
 
----
+**Redirect mid-task** by triggering `wisp ptt` or `wisp talk` while Wisp is working. The daemon keeps up to eight recent turns in memory for follow-ups. `wisp reset` cancels work and clears that history.
 
-## Development, Testing & Packaging
+Talk and live use a 90 Hz high-pass filter and an adaptive noise floor. A steady-noise escape ends capture when a quieter fan hum would otherwise hold the mic open. Silero voice activity detection filters speech during recognition.
+
+For separate press and release bindings, use `wisp listen` and `wisp release`. Spoken feedback defaults to off. See the [audio guide](docs/m4.md) for `wisp speech`, local model imports and microphone overrides.
+
+## Development and packaging
 
 ```sh
-# Unit & integration tests
 cargo test --workspace
-
-# Full end-to-end nested Niri verification (Wayland capture, virtual input, voice, overlay, cancellation)
-WISP_DRIVE=1 probes/desktop.sh
-
-# Build Arch Linux package (outputs target/arch/wisp-local-*.pkg.tar.zst)
-packaging/arch/build.sh
+WISP_DRIVE=1 probes/desktop.sh  # Disposable nested Niri session, requires a debug build
+packaging/arch/build.sh        # Build the x86-64 Arch package under target/arch/
 ```
 
----
+On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package includes a user service and HUD. Start the packaged overlay with `qs -p /usr/share/wisp/overlay.qml`.
 
-## Documentation
+[Desktop control and limits](docs/drive.md) · [Provider configuration](docs/providers.md) · [Audio and Arch setup](docs/m4.md)
 
-- [Desktop control & voice guide](docs/drive.md) — Recovery loop, live HUD, and safety boundaries
-- [Providers & vision setup](docs/providers.md) — ChatGPT OAuth vs. OpenAI-compatible servers
-- [Local setup & audio](docs/m4.md) — Dependencies, Parakeet and Whisper model verification, spoken replies, and Arch packaging
-- [Product requirements](PRD.md) & [Build plan](build.md) — Scope, design principles, and milestone log
-
----
-
-## Experimental Status & Safety Notes
-
-> [!WARNING]
-> **Wisp is experimental software.** Close private windows and keep secrets out of goals and visible screens.
->
-> - App accessibility (AT-SPI) is best-effort; apps without accessibility trees may prevent Wisp from recognizing sensitive controls automatically.
-> - Always bind `wisp stop` to a reliable Niri shortcut.
-> - Already-dispatched input and uploaded frames cannot be recalled.
-
-*License selection is pending prior to formal public release.*
+*License selection is pending.*
