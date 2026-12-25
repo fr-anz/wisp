@@ -1,0 +1,9 @@
+[Unit]
+Description=Wisp local desktop control
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/wispd
+Restart=on-failure
+UMask=0077
