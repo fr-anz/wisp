@@ -1,6 +1,6 @@
 # Building Wisp
 
-**M1 is implemented.** See [typed control](docs/m1.md) for setup, supported commands and current limitations. The [M0 report](docs/m0.md) tracks compatibility checks. The UI, live voice and provider sections below describe future work.
+**M4 is underway.** [Set up the local build, models and spoken replies](docs/m4.md). [Choose ChatGPT or a compatible model server](docs/providers.md) for assisted tasks and cropped window questions. [Screen mode](docs/screen.md) reads browser articles and navigates to a sequence of headings. See [voice setup and remaining work](docs/m2.md). See [typed control](docs/m1.md) for setup, supported commands and current limitations. The [M0 report](docs/m0.md) tracks compatibility checks. Live voice sessions and the interactive companion are still planned.
 
 ```sh
 cargo build --locked --workspace
