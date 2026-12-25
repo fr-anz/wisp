@@ -1,0 +1,8 @@
+/target/
+/models/
+/recordings/
+/captures/
+.env
+.env.*
+!.env.example
+*.local.toml

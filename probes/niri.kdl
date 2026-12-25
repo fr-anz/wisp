@@ -1,0 +1,4 @@
+animations { off; }
+binds {
+    F8 repeat=false { spawn "sh" "-c" "touch $XDG_RUNTIME_DIR/stop"; }
+}
