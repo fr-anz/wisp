@@ -463,3 +463,46 @@ async fn spoken_stop_and_live_cancellation() {
     );
     assert_eq!(e.desktop.count.load(SeqCst), 0);
 }
+
+#[tokio::test]
+async fn microphone_preference_and_override() {
+    let (dir, mut e) = setup();
+    e.source_override = None;
+    let set = |name: &str| AudioSource {
+        source: Some(name.to_owned()),
+    };
+    assert_eq!(
+        e.handle(set("clear_voice_laptop")).await.unwrap(),
+        "Microphone: clear_voice_laptop"
+    );
+    assert!(e.handle(set("bad name")).await.is_err());
+    e.handle(Speech {
+        mode: SpeechMode::Off,
+    })
+    .await
+    .unwrap();
+    let mut e = Engine::new(Fake::default(), dir.path().join("grants.toml")).unwrap();
+    e.source_override = None;
+    assert!(
+        e.handle(Status)
+            .await
+            .unwrap()
+            .contains("Microphone: clear_voice_laptop")
+    );
+    e.source_override = Some("Micstream".into());
+    assert!(
+        e.handle(set("default"))
+            .await
+            .unwrap()
+            .contains("Microphone: Micstream")
+    );
+    e.source_override = None;
+    assert!(
+        e.handle(Status)
+            .await
+            .unwrap()
+            .contains("Microphone: default")
+    );
+    let saved = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(!saved.contains("audio_source"));
+}

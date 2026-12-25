@@ -61,6 +61,9 @@ pub enum Command {
         slug: Option<String>,
     },
     Permissions,
+    AudioSource {
+        source: Option<String>,
+    },
     Speech {
         mode: SpeechMode,
     },

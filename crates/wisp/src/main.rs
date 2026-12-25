@@ -30,6 +30,7 @@ const HELP: &str = "Wisp · local control
   wisp correct TICKET \"find bobble\"
   wisp listen
   wisp release
+  wisp mic [SOURCE|default]
   wisp watch-mic
   wisp doctor
   wisp models install [DIRECTORY] | verify
@@ -110,6 +111,10 @@ fn parse(args: &[String]) -> Result<Command> {
         ["choose", ticket, option] => Command::Choose {
             ticket: ticket.parse()?,
             option: option.parse()?,
+        },
+        ["mic"] => Command::AudioSource { source: None },
+        ["mic", source] => Command::AudioSource {
+            source: Some(source.to_string()),
         },
         ["watch-mic"] => Command::Mic { after: None },
         ["permissions"] => Command::Permissions,
@@ -192,6 +197,7 @@ async fn main() -> Result<()> {
                 "sha256sum",
                 "qs",
                 "pw-record",
+                "pactl",
                 "pw-play",
                 "whisper-cli",
             ] {
@@ -324,6 +330,17 @@ async fn request(command: Command, delay_secs: u8) -> Result<String> {
 mod tests {
     use super::*;
     use wisp_protocol::ControlMode;
+
+    #[test]
+    fn microphone_commands() {
+        for name in [None, Some("clear_voice_laptop"), Some("default")] {
+            let mut args = vec!["mic".to_string()];
+            args.extend(name.map(str::to_owned));
+            assert!(
+                matches!(parse(&args).unwrap(), Command::AudioSource { source } if source.as_deref() == name)
+            );
+        }
+    }
 
     #[test]
     fn direct_and_voice() {

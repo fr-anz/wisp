@@ -66,23 +66,30 @@ impl Drop for Recording {
 }
 
 impl Recording {
-    pub fn start(active: watch::Sender<usize>) -> Result<Self> {
-        Self::spawn(active, None)
+    pub fn start(active: watch::Sender<usize>, source: Option<&str>) -> Result<Self> {
+        Self::spawn(active, source, None)
     }
     pub fn start_utterance(
         active: watch::Sender<usize>,
+        source: Option<&str>,
         level: impl FnMut(f32) + Send + 'static,
     ) -> Result<(Self, oneshot::Sender<()>)> {
-        let mut recording = Self::spawn(active, Some(Box::new(level)))?;
+        let mut recording = Self::spawn(active, source, Some(Box::new(level)))?;
         let release = recording.release.take().unwrap();
         Ok((recording, release))
     }
     fn spawn(
         active: watch::Sender<usize>,
+        source: Option<&str>,
         level: Option<Box<dyn FnMut(f32) + Send>>,
     ) -> Result<Self> {
         let models = models()?;
-        let mut child = Command::new("pw-record")
+        let mut command = Command::new("pw-record");
+        if let Some(name) = source {
+            validate_source(name)?;
+            command.args(["--target", name]);
+        }
+        let mut child = command
             .args([
                 "--raw",
                 "--rate",
@@ -149,6 +156,7 @@ impl Recording {
             .arg("--vad")
             .arg("-vm")
             .arg(vad)
+            .args(["-sns", "-nf", "-vt", "0.50", "-vp", "120"])
             .args(["-ng", "-t", "4", "-nt", "-f", "-", "-otxt", "-of", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -171,66 +179,285 @@ impl Recording {
         ensure!(output.len() <= 1024, "Transcript too long");
         ensure!(child.wait().await?.success(), "Local transcription failed");
         let text = String::from_utf8(output)?;
-        let text = text.trim().trim_end_matches(['.', '!', '?']).trim();
-        ensure!(!text.is_empty(), "No speech detected");
-        ensure!(
-            !text.chars().any(char::is_control),
-            "Expected one spoken command"
-        );
-        Ok((text.into(), focus))
+        Ok((transcript(&text)?, focus))
     }
 }
 
-// 20 ms frames, including pre-roll. Sample counts bound fast sources too.
+pub fn validate_source(name: &str) -> Result<()> {
+    ensure!(
+        (1..=128).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
+        "Invalid microphone name. Use 1–128 letters, digits or ._:-"
+    );
+    Ok(())
+}
+
+pub fn source_list(output: &str) -> String {
+    let names: Vec<_> = output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?.parse::<u32>().ok()?;
+            let name = fields.next()?;
+            (!name.ends_with(".monitor") && validate_source(name).is_ok()).then_some(name)
+        })
+        .collect();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join("\n")
+    }
+}
+
+fn transcript(raw: &str) -> Result<String> {
+    let mut clean = String::new();
+    let mut rest = raw.trim();
+    ensure!(
+        !rest.chars().any(char::is_control),
+        "Expected one spoken command"
+    );
+    while let Some(i) = rest.find(['[', '(']) {
+        clean.push_str(&rest[..i]);
+        let close = if rest.as_bytes()[i] == b'[' { ']' } else { ')' };
+        let Some((label, tail)) = rest[i + 1..].split_once(close) else {
+            rest = &rest[i..];
+            break;
+        };
+        let label = label.trim().to_ascii_lowercase().replace('_', " ");
+        if matches!(
+            label.as_str(),
+            "blank audio"
+                | "inaudible"
+                | "music"
+                | "clicking"
+                | "keyboard clicking"
+                | "typing"
+                | "silence"
+                | "noise"
+                | "background noise"
+                | "applause"
+                | "laughter"
+                | "breathing"
+                | "unintelligible"
+                | "no speech"
+        ) {
+            clean.push(' ');
+        } else {
+            clean.push_str(&rest[i..rest.len() - tail.len()]);
+        }
+        rest = tail;
+    }
+    clean.push_str(rest);
+    let text = clean
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    ensure!(
+        text.chars().any(char::is_alphanumeric),
+        "No speech detected"
+    );
+    Ok(text)
+}
+
+// 20 ms at 16 kHz, mono signed little-endian PCM.
 const FRAME: usize = BYTES_PER_SEC / 50;
+const PRE_ROLL: usize = 20;
+const ONSET: usize = 8;
+
+#[derive(Default)]
+struct HighPass {
+    z1: f64,
+    z2: f64,
+}
+
+impl HighPass {
+    // 90 Hz Butterworth biquad, transposed direct form II. Keep state across frames.
+    fn apply(&mut self, frame: &mut [u8]) {
+        for sample in frame.as_chunks_mut::<2>().0 {
+            let x = i16::from_le_bytes(*sample) as f64 * 0.9753184320492829;
+            let y = x + self.z1;
+            self.z1 = -2.0 * x + 1.9500275914987848 * y + self.z2;
+            self.z2 = x - 0.951246136698347 * y;
+            *sample = (y.round() as i16).to_le_bytes();
+        }
+    }
+}
+
+fn pcm(bytes: &[u8]) -> impl Iterator<Item = f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b) as f32 / 32768.)
+}
+
+fn rms(frame: &[u8]) -> f32 {
+    (pcm(frame).map(|x| x * x).sum::<f32>() / (frame.len() / 2) as f32).sqrt()
+}
+
+fn normalize(samples: &mut [u8], floor: Option<f32>) {
+    let levels: Vec<_> = samples.chunks(FRAME).map(rms).collect();
+    // Push-to-talk has no ambient lead-in guarantee. Estimate from the quietest
+    // fifth only when there is sufficient contrast to the loudest frames.
+    let floor = floor.unwrap_or_else(|| {
+        let mut sorted = levels.clone();
+        sorted.sort_unstable_by(f32::total_cmp);
+        let low = sorted[sorted.len() / 5];
+        if low * 2.0 < sorted[sorted.len() - 1] {
+            low
+        } else {
+            0.0
+        }
+    });
+    let threshold = (floor * 1.8 + 0.002).max(0.007);
+    let mut energy = 0.;
+    let mut count = 0;
+    for &level in &levels {
+        if level >= threshold {
+            energy += level * level;
+            count += 1;
+        }
+    }
+    let peak = pcm(samples).map(f32::abs).fold(0., f32::max);
+    let gain = if count == 0 {
+        1.
+    } else {
+        (0.12 / (energy / count as f32).sqrt()).min(12.)
+    };
+    // One gain per utterance avoids pumping. Ramp the soft gate between frames.
+    let mut previous = None;
+    for (frame, level) in samples.chunks_mut(FRAME).zip(levels) {
+        let gate = 0.2 + 0.8 * ((level - floor) / (threshold - floor)).clamp(0., 1.);
+        let from = previous.replace(gate).unwrap_or(gate);
+        let n = (frame.len() / 2) as f32;
+        for (i, sample) in frame.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let scale = gain * (from + (gate - from) * (i + 1) as f32 / n);
+            let mut x = i16::from_le_bytes(*sample) as f32 / 32768. * scale;
+            if peak * gain > 0.8 && x.abs() > 0.8 {
+                x = x.signum() * (0.8 + 0.0999 * ((x.abs() - 0.8) * 10.).tanh());
+            }
+            *sample = ((x * 32768.).round() as i16).to_le_bytes();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Endpoint {
+    floor: f32,
+    voiced: usize,
+    quiet: usize,
+    started: bool,
+}
+
+impl Endpoint {
+    fn observe(&mut self, level: f32) {
+        let threshold = if self.started {
+            (self.floor * 1.8 + 0.002).max(0.007)
+        } else {
+            (self.floor * 2.6 + 0.004).max(0.010)
+        };
+        if level >= threshold {
+            self.voiced += 1;
+            self.quiet = 0;
+            self.started |= self.voiced >= ONSET;
+        } else {
+            self.voiced = 0;
+            self.quiet += 1;
+            let rate = if level < self.floor { 0.2 } else { 0.02 };
+            self.floor += rate * (level - self.floor);
+        }
+    }
+}
+
 async fn collect_utterance(
     mut stream: impl AsyncRead + Unpin,
     mut release: oneshot::Receiver<()>,
     mut level: impl FnMut(f32),
 ) -> Result<Vec<u8>> {
     let mut samples = Vec::new();
+    let mut ring: std::collections::VecDeque<[u8; FRAME]> =
+        std::collections::VecDeque::with_capacity(PRE_ROLL + ONSET);
+    let mut filter = HighPass::default();
+    let mut endpoint = Endpoint::default();
+    let mut calibration = [0.0; 10];
     let mut frame = [0; FRAME];
-    let (mut voiced, mut quiet, mut started) = (0, 0, false);
     let start = tokio::time::Instant::now();
     for i in 1..=1000 {
-        let deadline = start + Duration::from_secs(if started { 20 } else { 8 });
+        let deadline = start + Duration::from_secs(if endpoint.started { 20 } else { 8 });
         tokio::select! {
             biased;
             signal=&mut release=>{
                 signal.context("Cancelled")?;
+                for frame in ring.drain(..) {
+                    samples.extend_from_slice(&frame);
+                }
                 ensure!(samples.iter().any(|&b|b!=0),"No speech detected");
                 break;
             }
             _=tokio::time::sleep_until(deadline)=>{
-                ensure!(started,"No speech detected");
+                ensure!(endpoint.started,"No speech detected");
                 break;
             }
             read=stream.read_exact(&mut frame)=>{read.context("PipeWire capture ended unexpectedly")?;}
         }
-        samples.extend_from_slice(&frame);
-        let energy = frame
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| (i16::from_le_bytes(b) as f32 / 32768.).powi(2))
-            .sum::<f32>();
-        let rms = (energy / (FRAME / 2) as f32).sqrt();
-        if i % 4 == 0 {
-            level((rms * 8.).min(1.));
-        }
-        if rms >= 0.012 {
-            voiced += 1;
-            quiet = 0;
-            started |= voiced >= 8;
+        filter.apply(&mut frame);
+        let power = rms(&frame);
+        if endpoint.started {
+            samples.extend_from_slice(&frame);
         } else {
-            voiced = 0;
-            quiet += 1;
+            if ring.len() == PRE_ROLL + ONSET {
+                ring.pop_front();
+            }
+            ring.push_back(frame);
         }
-        ensure!(started || i < 400, "No speech detected");
-        if started && quiet >= 55 {
+        if i <= calibration.len() && !endpoint.started {
+            calibration[i - 1] = power;
+            let mut sorted = calibration;
+            sorted[..i].sort_unstable_by(f32::total_cmp);
+            // Ignore a single startup dropout or pop. Loud input or a changing
+            // speech envelope can mean the speaker started on the first frame.
+            let low = sorted[usize::from(i >= 3)];
+            let high = sorted[i.saturating_sub(2)];
+            // If the louder frames clear the normal onset threshold, retain
+            // the quieter frames as the floor for endpointing after the burst.
+            let immediate =
+                low >= 0.045 || (low >= 0.010 && high > low * 1.7 && high < low * 2.6 + 0.004);
+            endpoint = Endpoint {
+                floor: if immediate { 0. } else { low },
+                ..Endpoint::default()
+            };
+            // Replay in order so onset includes speech during calibration.
+            for &value in &calibration[..i] {
+                endpoint.observe(value);
+            }
+        } else {
+            endpoint.observe(power);
+        }
+        if endpoint.started && !ring.is_empty() {
+            for frame in ring.drain(..) {
+                samples.extend_from_slice(&frame);
+            }
+        }
+        if i % 4 == 0 {
+            level(((power - endpoint.floor * 1.3).max(0.) * 10.).min(1.));
+        }
+        ensure!(endpoint.started || i < 400, "No speech detected");
+        if endpoint.started && endpoint.quiet >= 55 {
             break;
         }
     }
+    if endpoint.started {
+        samples.truncate(
+            samples
+                .len()
+                .saturating_sub(endpoint.quiet.saturating_sub(15) * FRAME),
+        );
+    }
+    normalize(&mut samples, Some(endpoint.floor));
     Ok(samples)
 }
 
@@ -246,6 +473,8 @@ async fn collect(
             signal = &mut release => {
                 signal.context("Cancelled")?;
                 ensure!(samples.len().is_multiple_of(2) && samples.iter().any(|&b| b != 0), "No audio captured");
+                HighPass::default().apply(&mut samples);
+                normalize(&mut samples, None);
                 return Ok(samples);
             }
             read = timeout(Duration::from_secs(2),stream.read(&mut chunk)) => {
@@ -273,16 +502,173 @@ fn wav_header(n: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn tone(hz: f32, amplitude: f32, frames: usize) -> Vec<u8> {
+        (0..frames * FRAME / 2)
+            .flat_map(|i| {
+                let phase = std::f32::consts::TAU * hz * (i % 16000) as f32 / 16000.;
+                ((phase.sin() * amplitude * 32768.) as i16).to_le_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rumble_filter() {
+        let mut dc = 8000i16.to_le_bytes().repeat(FRAME * 3);
+        HighPass::default().apply(&mut dc);
+        assert_eq!(rms(&dc[2 * FRAME..]), 0.);
+        for hz in [50., 60., 400., 1000.] {
+            let mut bytes = tone(hz, 0.25, 10);
+            let before = rms(&bytes[2 * FRAME..]);
+            let mut hp = HighPass::default();
+            for frame in bytes.chunks_mut(FRAME) {
+                hp.apply(frame);
+            }
+            let ratio = rms(&bytes[2 * FRAME..]) / before;
+            if hz < 90. {
+                assert!(ratio < 0.43);
+            } else {
+                assert!((0.99..1.01).contains(&ratio));
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_gain_gate_and_peak_limit() {
+        for amplitude in [0.011, 0.035, 0.4] {
+            let mut audio = tone(500., amplitude, 20);
+            let before = rms(&audio);
+            normalize(&mut audio, None);
+            assert!((rms(&audio) - (before * 12.).min(0.12)).abs() < 0.001);
+        }
+        let mut audio = tone(500., 0.025, 30);
+        audio[4..6].copy_from_slice(&i16::MAX.to_le_bytes());
+        audio.extend(tone(500., 0.004, 5));
+        normalize(&mut audio, Some(0.003));
+        assert!(pcm(&audio).all(|v| v.abs() <= 0.90));
+        assert!(rms(&audio[31 * FRAME..]) < 0.01);
+    }
+
+    #[test]
+    fn clean_artifacts_and_preserve_commands() {
+        for raw in [
+            "[BLANK_AUDIO]",
+            "(keyboard clicking).",
+            "[INAUDIBLE] (music)",
+            "(clicking)",
+            "...",
+        ] {
+            assert_eq!(
+                transcript(raw).unwrap_err().to_string(),
+                "No speech detected"
+            );
+        }
+        assert_eq!(
+            transcript("[music] open (clicking) Firefox!").unwrap(),
+            "open Firefox"
+        );
+        assert_eq!(
+            transcript("find (rust) [docs]").unwrap(),
+            "find (rust) [docs]"
+        );
+        assert!(transcript("open\nclose").is_err());
+    }
+
+    #[test]
+    fn microphone_names_and_listing() {
+        for name in [
+            "clear_voice_laptop",
+            "Micstream",
+            "alsa_input.hw:1-2.3",
+            &"a".repeat(128),
+        ] {
+            validate_source(name).unwrap();
+        }
+        for name in ["", "name\n", "a b", "a/b", "$(cmd)", "é", &"a".repeat(129)] {
+            assert!(validate_source(name).is_err());
+        }
+        assert_eq!(
+            source_list(
+                "1\tsink.monitor\tPipeWire\n2 Micstream PipeWire\n3  alsa_input.hw:1  RUNNING\nmalformed"
+            ),
+            "Micstream\nalsa_input.hw:1"
+        );
+    }
+
+    #[tokio::test]
+    async fn fan_and_burst() {
+        let mut seed = 1u32;
+        let mut data: Vec<u8> = (0..400 * FRAME / 2)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (((seed >> 16) as i16) / 20).to_le_bytes()
+            })
+            .collect();
+        let (_tx, rx) = oneshot::channel();
+        let mut levels = Vec::new();
+        let error = collect_utterance(&data[..], rx, |v| levels.push(v))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "No speech detected");
+        assert!(levels.iter().all(|&v| v < 0.02));
+        data[100 * FRAME..120 * FRAME].copy_from_slice(&tone(500., 0.2, 20));
+        // Above continuation but below onset.
+        data[120 * FRAME..130 * FRAME].copy_from_slice(&tone(500., 0.093, 10));
+        let (_tx, rx) = oneshot::channel();
+        let audio = collect_utterance(&data[..], rx, |_| {}).await.unwrap();
+        assert_eq!(audio.len() / FRAME, 20 + 30 + 15);
+        assert!(rms(&audio[..19 * FRAME]) < 0.012);
+    }
+
+    #[tokio::test]
+    async fn speech_during_fan_calibration() {
+        let mut data = tone(500., 0.04, 5);
+        data.extend(tone(500., 0.2, 15));
+        data.extend(tone(500., 0.04, 60));
+        let (_tx, rx) = oneshot::channel();
+        let audio = collect_utterance(&data[..], rx, |_| {}).await.unwrap();
+        assert_eq!(audio.len() / FRAME, 5 + 15 + 15);
+    }
+
+    #[tokio::test]
+    async fn immediate_quiet_speech_with_changing_amplitude() {
+        let mut data = tone(500., 0.019, 5);
+        data.extend(tone(500., 0.04, 10));
+        data.extend(vec![0; 60 * FRAME]);
+        let (_tx, rx) = oneshot::channel();
+        let audio = collect_utterance(&data[..], rx, |_| {}).await.unwrap();
+        assert_eq!(audio.len() / FRAME, 15 + 15);
+        assert!(rms(&audio[..5 * FRAME]) > 0.05);
+    }
+
+    #[tokio::test]
+    async fn quiet_burst_after_long_lead_in() {
+        let mut data = vec![0; 200 * FRAME];
+        data.extend(tone(500., 0.02, 20));
+        data.extend(vec![0; 60 * FRAME]);
+        let (_tx, rx) = oneshot::channel();
+        let audio = collect_utterance(&data[..], rx, |_| {}).await.unwrap();
+        assert_eq!(audio.len() / FRAME, 20 + 20 + 15);
+        assert_eq!(rms(&audio[..20 * FRAME]), 0.);
+        assert!((rms(&audio[21 * FRAME..40 * FRAME]) - 0.12).abs() < 0.005);
+    }
+
     #[tokio::test]
     async fn endpoint_and_levels() {
-        for (sound, expected) in [(7, None), (8, Some(63)), (1001, Some(1000))] {
-            let mut data = vec![127; sound * FRAME];
+        for (sound, expected) in [(7, None), (8, Some(23)), (1001, Some(1000))] {
+            let mut data = tone(1000., 0.18, sound);
             data.resize(data.len() + 500 * FRAME, 0);
             let (_tx, rx) = oneshot::channel();
             let mut levels = vec![];
             let audio = collect_utterance(data.as_slice(), rx, |v| levels.push(v)).await;
             assert_eq!(audio.ok().map(|a| a.len() / FRAME), expected);
-            assert_eq!(levels.len(), expected.unwrap_or(400) / 4);
+            assert_eq!(
+                levels.len(),
+                match sound {
+                    7 => 400,
+                    8 => 63,
+                    _ => 1000,
+                } / 4
+            );
             assert_eq!(levels[0], 1.);
             if sound == 8 {
                 assert_eq!(levels.last(), Some(&0.));
@@ -299,7 +685,7 @@ mod tests {
     async fn manual_endpoint() {
         let (tx, rx) = oneshot::channel();
         let mut tx = Some(tx);
-        let audio = collect_utterance(vec![1; 10 * FRAME].as_slice(), rx, |_| {
+        let audio = collect_utterance(tone(500., 0.2, 10).as_slice(), rx, |_| {
             tx.take().unwrap().send(()).unwrap()
         })
         .await

@@ -69,9 +69,10 @@ struct Pending {
     decision: Decision,
     expires: Instant,
 }
-#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    audio_source: Option<String>,
     speech: SpeechMode,
     control: ControlMode,
 }
@@ -116,6 +117,7 @@ struct State {
 }
 pub struct Engine<D> {
     desktop: D,
+    source_override: Option<String>,
     provider: tokio::sync::Mutex<Provider>,
     state: Mutex<State>,
     path: PathBuf,
@@ -175,7 +177,20 @@ impl<D: Desktop> Engine<D> {
             settings.control != ControlMode::Session,
             "Session mode is runtime only"
         );
+        if let Some(name) = &settings.audio_source {
+            voice::validate_source(name)?;
+        }
+        let source_override = std::env::var_os("WISP_AUDIO_SOURCE")
+            .map(|name| {
+                let name = name
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Invalid WISP_AUDIO_SOURCE"))?;
+                voice::validate_source(&name)?;
+                Ok::<_, anyhow::Error>(name)
+            })
+            .transpose()?;
         Ok(Self {
+            source_override,
             desktop,
             provider: tokio::sync::Mutex::new(provider),
             path,
@@ -199,6 +214,13 @@ impl<D: Desktop> Engine<D> {
             busy: tokio::sync::Mutex::new(()),
         })
     }
+    fn audio_source<'a>(&'a self, state: &'a State) -> Option<&'a str> {
+        self.source_override
+            .as_deref()
+            .or(state.settings.audio_source.as_deref())
+            .filter(|s| *s != "default")
+    }
+
     fn update(&self, state: &mut State, grant: &str, allow: bool) -> Result<()> {
         let mut set = state.grants.allow.clone();
         if allow {
@@ -286,6 +308,34 @@ impl<D: Desktop> Engine<D> {
             )
             .await;
             return Ok(if *mic.borrow() > 0 { "on" } else { "off" }.into());
+        }
+        if let AudioSource { source } = command {
+            let mut message = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(name) = &source {
+                    voice::validate_source(name)?;
+                    let mut settings = state.settings.clone();
+                    settings.audio_source = (name != "default").then(|| name.clone());
+                    Self::save(&self.path.with_file_name("config.toml"), &settings)?;
+                    state.settings = settings;
+                }
+                let mut message = format!(
+                    "Microphone: {}",
+                    self.audio_source(&state).unwrap_or("default")
+                );
+                if self.source_override.is_some() {
+                    message.push_str(" (WISP_AUDIO_SOURCE)");
+                }
+                message
+            };
+            if source.is_none() {
+                message.push_str("\nAvailable microphones:\n");
+                match crate::linux::query("pactl", &["list", "sources", "short"]).await {
+                    Ok(output) => message.push_str(&voice::source_list(&output)),
+                    Err(e) => message.push_str(&format!("Unavailable ({e})")),
+                }
+            }
+            return Ok(message);
         }
         if matches!(command, Logout) {
             {
@@ -379,7 +429,7 @@ impl<D: Desktop> Engine<D> {
                             state.session = false;
                             let settings = Settings {
                                 control: mode,
-                                ..state.settings
+                                ..state.settings.clone()
                             };
                             Self::save(&self.path.with_file_name("config.toml"), &settings)?;
                             state.settings = settings;
@@ -395,7 +445,7 @@ impl<D: Desktop> Engine<D> {
                     );
                     let settings = Settings {
                         speech: mode,
-                        ..state.settings
+                        ..state.settings.clone()
                     };
                     Self::save(&self.path.with_file_name("config.toml"), &settings)?;
                     state.settings = settings;
@@ -445,12 +495,13 @@ impl<D: Desktop> Engine<D> {
                         })
                         .unwrap_or_else(|| "none".into());
                     return Ok(format!(
-                        "Wisp {mode} · local mode\n{}\n{}\nPush-to-talk: {}\n{}\n{}\nPending: {pending}\nGrants: {}",
+                        "Wisp {mode} · local mode\n{}\n{}\nPush-to-talk: {}\nMicrophone: {}\n{}\n{}\nPending: {pending}\nGrants: {}",
                         self.provider
                             .try_lock()
                             .map_or_else(|_| "Provider busy".into(), |a| a.status()),
                         self.control_status(&state),
                         voice::availability(),
+                        self.audio_source(&state).unwrap_or("default"),
                         state.speech.status(),
                         self.desktop.capabilities(),
                         state
@@ -583,8 +634,10 @@ impl<D: Desktop> Engine<D> {
                     }
                 });
                 let mut seq = self.control.borrow().seq;
-                let (recording, release) =
-                    Recording::start_utterance(self.microphones.clone(), move |level| {
+                let (recording, release) = Recording::start_utterance(
+                    self.microphones.clone(),
+                    self.audio_source(&state),
+                    move |level| {
                         control.send_if_modified(|s| {
                             if s.seq != seq {
                                 return false;
@@ -594,7 +647,8 @@ impl<D: Desktop> Engine<D> {
                             s.level = level;
                             true
                         });
-                    })?;
+                    },
+                )?;
                 state.talk = Some(release);
                 recording
             };
@@ -633,7 +687,10 @@ impl<D: Desktop> Engine<D> {
                         state.recording.as_ref().is_none_or(Recording::finished),
                         "Already listening"
                     );
-                    state.recording = Some(Recording::start(self.microphones.clone())?);
+                    state.recording = Some(Recording::start(
+                        self.microphones.clone(),
+                        self.audio_source(&state),
+                    )?);
                     return Ok("Listening locally for up to 15 seconds. Release to submit or stop to discard.".into());
                 }
                 Command::Release => {

@@ -139,6 +139,7 @@ wisp stop                   # emergency stop at any time
 | --- | --- |
 | `wisp "GOAL"` | Run autonomous desktop control directly for a typed goal |
 | `wisp talk [--mode MODE]` | Start/finish a voice command, or interrupt & redirect an active task |
+| `wisp mic [SOURCE\|default]` | List microphones, select a PipeWire input, or follow the system default |
 | `wisp live [--mode MODE]` | Continuous hands-free voice loop |
 | `wisp mode [MODE]` | Show or change the default permission mode (`manual`, `autonomous`, `session`) |
 | `wisp reset` | Clear the 8-turn in-memory session history |
