@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 pub mod parakeet;
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 const MAX: usize = 16384;
 
 #[derive(Serialize, Deserialize)]
@@ -31,84 +31,19 @@ pub struct Request {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Command {
-    Stt {
-        backend: Option<SttBackend>,
-    },
-    Mode {
-        mode: Option<ControlMode>,
-    },
-    WatchControlJson {
-        after_seq: Option<u64>,
-    },
-    WatchControl {
-        after: Option<bool>,
-    },
-    Drive {
-        goal: String,
-        mode: Option<ControlMode>,
-    },
-    Visual {
-        goal: String,
-        buttons: Vec<String>,
-    },
-    Vision {
-        goal: String,
-    },
-    Screen {
-        goal: Option<String>,
-        targets: Vec<String>,
-    },
-    Login {
-        consent: bool,
-    },
+    Stt { backend: Option<SttBackend> },
+    WatchControlJson { after_seq: Option<u64> },
+    WatchControl { after: Option<bool> },
+    Drive { goal: String },
+    Login { consent: bool },
     Logout,
-    Model {
-        slug: Option<String>,
-    },
-    Permissions,
-    AudioSource {
-        source: Option<String>,
-    },
-    Speech {
-        mode: SpeechMode,
-    },
-    Assist {
-        goal: String,
-        demo: bool,
-    },
-    Correct {
-        ticket: Uuid,
-        goal: String,
-    },
-    Choose {
-        ticket: Uuid,
-        option: u8,
-    },
-    Ask {
-        text: String,
-        preview: bool,
-    },
-    Allow {
-        ticket: Uuid,
-        always: bool,
-    },
-    Deny {
-        ticket: Uuid,
-    },
-    Revoke {
-        grant: String,
-    },
-    Mic {
-        after: Option<bool>,
-    },
-    Talk {
-        mode: Option<ControlMode>,
-    },
+    Model { slug: Option<String> },
+    AudioSource { source: Option<String> },
+    Speech { mode: SpeechMode },
+    Mic { after: Option<bool> },
+    Talk,
     LiveToken,
-    LiveTurn {
-        mode: Option<ControlMode>,
-        token: Uuid,
-    },
+    LiveTurn { token: Uuid },
     Reset,
     Listen,
     Release,
@@ -228,39 +163,9 @@ pub enum SpeechMode {
     Always,
 }
 
-#[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ControlMode {
-    Manual,
-    #[default]
-    Autonomous,
-    Session,
-}
-impl std::str::FromStr for ControlMode {
-    type Err = anyhow::Error;
-    fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "manual" => Ok(Self::Manual),
-            "autonomous" => Ok(Self::Autonomous),
-            "session" => Ok(Self::Session),
-            _ => anyhow::bail!("Choose manual, autonomous or session"),
-        }
-    }
-}
-impl std::fmt::Display for ControlMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Manual => "manual",
-            Self::Autonomous => "autonomous",
-            Self::Session => "session",
-        })
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ControlState {
     pub active: bool,
-    pub mode: Option<ControlMode>,
     pub phase: String,
     pub step: u32,
     pub action: String,
@@ -277,7 +182,6 @@ impl ControlState {
     pub fn idle(seq: u64) -> Self {
         Self {
             active: false,
-            mode: None,
             phase: "idle".into(),
             step: 0,
             action: String::new(),
@@ -294,13 +198,9 @@ impl Command {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(match self {
             Self::Drive { .. } => 600,
-            Self::Talk { .. } | Self::LiveTurn { .. } | Self::Release => 660,
-            Self::Visual { .. } | Self::Login { .. } | Self::Vision { .. } => 300,
-            Self::Screen { .. }
-            | Self::Allow { .. }
-            | Self::Model { .. }
-            | Self::Assist { demo: false, .. }
-            | Self::Logout => 75,
+            Self::Talk | Self::LiveTurn { .. } | Self::Release => 660,
+            Self::Login { .. } => 300,
+            Self::Model { .. } | Self::Logout => 75,
             _ => 10,
         })
     }
@@ -309,6 +209,26 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_commands_have_no_mode() {
+        let drive = Command::Drive {
+            goal: "open files".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&drive).unwrap(),
+            r#"{"drive":{"goal":"open files"}}"#
+        );
+        assert_eq!(serde_json::to_string(&Command::Talk).unwrap(), r#""talk""#);
+        assert!(
+            serde_json::from_str::<Command>(r#"{"drive":{"goal":"go","mode":"manual"}}"#).is_err()
+        );
+        assert!(
+            serde_json::to_value(ControlState::idle(0))
+                .unwrap()
+                .get("mode")
+                .is_none()
+        );
+    }
     #[test]
     fn voice_snapshots() {
         for phase in ["listening", "transcribing", "done", "error"] {

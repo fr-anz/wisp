@@ -1,6 +1,6 @@
 //! Bounded, locally validated desktop control. Only this module accepts pointer proposals.
 mod wayland;
-use super::{Desktop, Engine, Permit};
+use super::{Engine, Permit};
 use crate::{
     linux,
     provider::{Input, Kind, safe},
@@ -15,7 +15,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use wayland::{Frame, Mouse, Stream};
-use wisp_protocol::{ControlMode, ControlState};
+use wisp_protocol::ControlState;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 enum Button {
@@ -217,100 +217,6 @@ struct Control {
     bounds: Option<[u32; 4]>,
 }
 
-fn consequential(label: &str) -> bool {
-    let lower = label.to_lowercase();
-    let words = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>();
-    words.iter().any(|word| {
-        matches!(
-            *word,
-            "send"
-                | "submit"
-                | "post"
-                | "publish"
-                | "delete"
-                | "remove"
-                | "trash"
-                | "erase"
-                | "purchase"
-                | "buy"
-                | "pay"
-                | "checkout"
-                | "order"
-                | "transfer"
-                | "confirm"
-                | "uninstall"
-                | "format"
-                | "logout"
-                | "signout"
-                | "grant"
-                | "allow"
-                | "authorize"
-                | "approve"
-                | "accept"
-                | "overwrite"
-                | "permanently"
-                | "yes"
-                | "ok"
-                | "agree"
-                | "authorise"
-                | "subscribe"
-                | "reset"
-        )
-    }) || words
-        .windows(2)
-        .any(|w| matches!(w, ["sign" | "log", "out"] | ["check", "out"]))
-}
-
-fn sensitive(step: &Step, access: &Access) -> bool {
-    match step {
-        Step::Key(key) if matches!(key.as_str(), "Delete" | "Ctrl+v" | "Ctrl+x") => true,
-        Step::Key(key) if key == "Space" => access
-            .controls
-            .iter()
-            .any(|c| c.focused && consequential(&c.name)),
-        Step::Key(key) if key == "Return" => access.controls.iter().any(|c| consequential(&c.name)),
-        Step::Text(text) => {
-            let lower = text.trim().to_lowercase();
-            let digits = lower.chars().filter(char::is_ascii_digit).count();
-            consequential(&lower)
-                || lower == "y"
-                || [
-                    "password",
-                    "passcode",
-                    "secret",
-                    "token=",
-                    "api_key",
-                    "api key",
-                    "sk-",
-                    "private key",
-                    "otp:",
-                ]
-                .iter()
-                .any(|s| lower.contains(s))
-                || ((digits == 6 || (13..=19).contains(&digits))
-                    && lower
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-')))
-        }
-        Step::Click(..) | Step::Drag(..) => {
-            let points = step.points();
-            access.controls.iter().any(|c| {
-                consequential(&c.name)
-                    && (c.focused
-                        || c.bounds.is_none_or(|[l, t, r, b]| {
-                            points.iter().any(|[x, y]| {
-                                *x + 8 >= l && *x <= r + 8 && *y + 8 >= t && *y <= b + 8
-                            })
-                        }))
-            })
-        }
-        _ => false,
-    }
-}
-
 #[derive(Default)]
 struct Progress {
     history: Vec<Value>,
@@ -335,13 +241,12 @@ impl Progress {
             self.actions += 1;
         }
         match status {
-            "changed" => self.failures = 0,
-            "waited" => (),
+            "changed" | "waited" => self.failures = 0,
             _ => self.failures += 1,
         }
         ensure!(
-            self.failures < 3,
-            "Stopped after three unsuccessful attempts"
+            self.failures < 4,
+            "Stopped after four unsuccessful attempts"
         );
         Ok(())
     }
@@ -525,44 +430,16 @@ fn helper(script: &str) -> Result<tokio::process::Child> {
         .context("Python and PyGObject required")
 }
 
-async fn review(
-    heading: &str,
-    details: &str,
-    accept: &str,
-    png: &[u8],
-    points: Vec<[u32; 2]>,
-) -> Result<()> {
-    let mut child = helper(include_str!("drive/review.py"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let data = json!({"heading":heading,"details":details,"accept":accept,"points":points});
-    stdin.write_all(format!("{data}\n").as_bytes()).await?;
-    stdin.write_all(png).await?;
-    drop(stdin);
-    match child.wait().await?.code() {
-        Some(0) => (),
-        Some(10) => bail!("Desktop task cancelled"),
-        _ => bail!("Cannot display GTK review"),
-    }
-    sleep(Duration::from_millis(800)).await;
-    Ok(())
-}
-
 struct Observation {
     scene: Scene,
     frame: Arc<Frame>,
 }
 impl Observation {
     async fn read(stream: &mut Stream) -> Result<Self> {
-        // A newly opened window can take focus while a frame is in flight.
-        for _ in 0..3 {
-            let scene = Scene::read().await?;
-            let frame = stream.fresh().await?;
-            ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
-            if linux::focus_id().await == scene.id() {
-                return Ok(Self { scene, frame });
-            }
-        }
-        bail!("Focus changed during observation")
+        let scene = Scene::read().await?;
+        let frame = stream.fresh().await?;
+        ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
+        Ok(Self { scene, frame })
     }
     fn same(&self, other: &Self, step: &Step) -> bool {
         self.scene.same_target(&other.scene)
@@ -576,15 +453,6 @@ impl Observation {
                 } else {
                     0.0005
                 },
-            )
-    }
-    fn stale(&self, other: &Self, strict: bool) -> bool {
-        !self.scene.same_target(&other.scene)
-            || self.frame.size != other.frame.size
-            || pixel_change(
-                &self.frame.rgb,
-                &other.frame.rgb,
-                if strict { 0.002 } else { 0.03 },
             )
     }
 }
@@ -614,11 +482,10 @@ impl Drop for Held<'_> {
         }
     }
 }
-impl<D: Desktop> Engine<D> {
+impl Engine {
     async fn dispatch_step(
         &self,
         step: &Step,
-        scene: &Scene,
         epoch: u64,
         pointer: &mut Option<[u32; 2]>,
         launch: Option<&str>,
@@ -665,7 +532,6 @@ impl<D: Desktop> Engine<D> {
                 cmd.kill_on_drop(true)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                ensure!(linux::focus_id().await == scene.id(), "Focus changed");
                 let mut child = permit().dispatch(|| Ok(cmd.spawn()?))?;
                 if let Step::Text(text) = step {
                     child
@@ -693,10 +559,6 @@ impl<D: Desktop> Engine<D> {
                     sleep(Duration::from_millis(13)).await;
                 }
                 sleep(Duration::from_millis(55)).await;
-                ensure!(
-                    linux::focus_id().await == scene.id(),
-                    "Pointer changed focus"
-                );
                 match *step {
                     Step::Scroll(_, _, n) => permit().dispatch(|| mouse.scroll(n))?,
                     Step::Move(..) => (),
@@ -704,9 +566,6 @@ impl<D: Desktop> Engine<D> {
                         for i in 0..=usize::from(button == Button::Double) {
                             if i > 0 {
                                 sleep(Duration::from_millis(65)).await;
-                                if linux::focus_id().await != scene.id() {
-                                    break;
-                                }
                             }
                             permit().dispatch(|| {
                                 mouse.button(button.code(), true)?;
@@ -719,7 +578,6 @@ impl<D: Desktop> Engine<D> {
                         let mut held = Held(Some(&mouse));
                         for i in 1..=20 {
                             sleep(Duration::from_millis(16)).await;
-                            ensure!(linux::focus_id().await == scene.id(), "Drag lost focus");
                             permit().dispatch(|| {
                                 mouse.motion(
                                     (x * (20 - i) + u * i) / 20,
@@ -739,13 +597,7 @@ impl<D: Desktop> Engine<D> {
         Ok(())
     }
 
-    pub(super) async fn drive(
-        &self,
-        goal: &str,
-        mode: Option<ControlMode>,
-        epoch: u64,
-    ) -> Result<String> {
-        self.require_idle_approval()?;
+    pub(super) async fn drive(&self, goal: &str, epoch: u64) -> Result<String> {
         ensure!(safe(goal, 1024), "Expected a plain text goal");
         let mut provider = self.provider.lock().await;
         let initial = Scene::read().await?;
@@ -754,49 +606,10 @@ impl<D: Desktop> Engine<D> {
             ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
             Ok(())
         };
-        let (mode, granted, memory) = {
-            let state = self.state.lock().unwrap();
-            (
-                mode.unwrap_or(state.mode),
-                state.session,
-                state.memory.clone(),
-            )
-        };
-        let manual = mode == ControlMode::Manual;
-        if mode != ControlMode::Session || !granted {
-            let (heading, accept, scope) = match mode {
-                ControlMode::Manual => (
-                    "Start local full-screen capture?",
-                    "Start local capture",
-                    "Each upload and input needs separate approval.",
-                ),
-                ControlMode::Autonomous => (
-                    "Allow desktop control for this task?",
-                    "Allow task",
-                    "Allow repeated full-screen uploads and automatic routine input for this task. Sensitive actions require review.",
-                ),
-                ControlMode::Session => (
-                    "Allow desktop control across tasks?",
-                    "Allow session",
-                    "Allow repeated full-screen uploads and automatic routine input for ALL session-mode tasks until daemon exit or wisp revoke session. Sensitive actions require review.",
-                ),
-            };
-            review(
-                &format!("{heading}\n{scope}\n{model}"),
-                &format!("Capture includes notifications. Uploads include goal, recent session memory, history and app/control context. Up to 10 minutes per task. Stop with wisp stop.\nGoal · {goal}"),
-                accept, &[], vec![],
-            ).await?;
-        }
-        ensure!(
-            Scene::read().await?.same_target(&initial),
-            "Desktop changed before capture"
-        );
+        let memory = self.state.lock().unwrap().memory.clone();
         {
-            let mut state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap();
             ensure!(state.epoch == epoch, "Cancelled");
-            if mode == ControlMode::Session {
-                state.session = true;
-            }
             self.control.send_modify(|s| {
                 *s = ControlState {
                     heard: if s.phase == "thinking" {
@@ -805,7 +618,6 @@ impl<D: Desktop> Engine<D> {
                         String::new()
                     },
                     active: true,
-                    mode: Some(mode),
                     phase: "observing".into(),
                     step: 1,
                     ..ControlState::idle(s.seq + 1)
@@ -819,15 +631,9 @@ impl<D: Desktop> Engine<D> {
         let mut stream =
             Stream::start(initial.outputs["winit"]["logical"]["transform"] == "Flipped180")?;
         let mut current = Observation::read(&mut stream).await?;
-        ensure!(
-            current.scene.same_target(&initial),
-            "Desktop changed before first observation"
-        );
         let mut progress = Progress::default();
-        let mut visited = std::collections::HashSet::new();
-        let limit = if manual { 12 } else { 20 };
+        let limit = 25;
         let mut pointer = None;
-        let mut retries = 0;
         for turn in 0..=limit {
             let number = progress.actions as u32 + 1;
             if let Some(turn) = &mut self.state.lock().unwrap().current {
@@ -839,28 +645,6 @@ impl<D: Desktop> Engine<D> {
                 &memory,
             ))?;
             let png = current.frame.png()?;
-            if manual {
-                indicator.update("confirming", number, None);
-                review(
-                    &format!("Share this full screen and the text below with {model}?"),
-                    &context,
-                    "Share once",
-                    &png,
-                    vec![],
-                )
-                .await?;
-            }
-            let before = Observation::read(&mut stream).await?;
-            if current.stale(&before, manual) {
-                ensure!(
-                    !manual && retries < 2 && turn < limit,
-                    "Desktop changed. Stopped before continuing."
-                );
-                retries += 1;
-                current = before;
-                continue;
-            }
-            // Keep only goals approved for sharing, even in manual mode.
             {
                 let mut state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
@@ -881,18 +665,7 @@ impl<D: Desktop> Engine<D> {
                     check,
                 )
                 .await?;
-            let latest = Observation::read(&mut stream).await?;
-            if current.stale(&latest, manual) {
-                ensure!(
-                    !manual && retries < 2 && turn < limit,
-                    "Desktop changed. Stopped before continuing."
-                );
-                retries += 1;
-                indicator.update("observing", number, None);
-                current = latest;
-                continue;
-            }
-            retries = 0;
+            check()?;
             match reply.kind {
                 Kind::Answer | Kind::Clarify => {
                     let mut state = self.state.lock().unwrap();
@@ -913,11 +686,18 @@ impl<D: Desktop> Engine<D> {
                     ));
                 }
                 Kind::Action => (),
-                Kind::Github => bail!("Unsupported desktop proposal"),
             }
             ensure!(turn < limit, "Stopped after {limit} attempts");
+            // Recheck sensitive fields after inference, without comparing screen pixels.
+            let latest = Scene::read().await?;
             let proposal = Step::parse(&reply.text).and_then(|step| {
-                current.scene.validate(&step)?;
+                latest.validate(&step)?;
+                if matches!(step, Step::Text(_) | Step::Key(_)) {
+                    ensure!(
+                        latest.id() == current.scene.id(),
+                        "Reassess the newly focused window"
+                    );
+                }
                 let launch = match &step {
                     Step::Launch(app) => Some(launch_entry(app)?),
                     _ => None,
@@ -926,41 +706,15 @@ impl<D: Desktop> Engine<D> {
             });
             let (step, launch) = match proposal {
                 Ok(step) => step,
-                Err(error) if !manual => {
+                Err(error) => {
                     progress.record(&reply.text, "rejected", &error.to_string())?;
+                    indicator.update("observing", number, None);
+                    current = Observation::read(&mut stream).await?;
                     continue;
                 }
-                Err(error) => return Err(error),
             };
             progress.attempt(&step)?;
             let target = current.scene.id();
-            use sha2::{Digest, Sha256};
-            if step != Step::Wait {
-                ensure!(
-                    visited.insert((target, Sha256::digest(&png), step.clone())),
-                    "Repeated action on the same screen. Stopped before dispatch."
-                );
-            }
-            if manual
-                || sensitive(&step, &current.scene.access)
-                || sensitive(&step, &latest.scene.access)
-            {
-                indicator.update("confirming", number, Some(&step));
-                let label = current
-                    .scene
-                    .focus()
-                    .map_or_else(|| "None".to_string(), |w| format!("{} #{}", w.app_id, w.id));
-                review(
-                    &format!("Allow one desktop action? Focused app · {label}\nGoal · {goal}"),
-                    &format!("Proposed input · {}\nCheck the target and any side effects before allowing.", json!(reply.text)),
-                    "Allow once", &png, step.points(),
-                ).await?;
-                let reviewed = Observation::read(&mut stream).await?;
-                ensure!(
-                    !latest.stale(&reviewed, true),
-                    "Desktop changed. Stopped before continuing."
-                );
-            }
             indicator.update(
                 if step == Step::Wait {
                     "waiting"
@@ -972,7 +726,6 @@ impl<D: Desktop> Engine<D> {
             );
             self.dispatch_step(
                 &step,
-                &current.scene,
                 epoch,
                 &mut pointer,
                 launch.as_ref().map(|(_, path)| path.as_str()),
@@ -1006,14 +759,15 @@ impl<D: Desktop> Engine<D> {
             };
             let until = tokio::time::Instant::now()
                 + Duration::from_millis(if expected.is_some() { 8000 } else { 1250 });
-            while step != Step::Wait && tokio::time::Instant::now() < until {
-                if verified(&next.scene) && (manual || !current.same(&next, &step)) {
+            while matches!(step, Step::Launch(_) | Step::Focus(_))
+                && tokio::time::Instant::now() < until
+            {
+                if verified(&next.scene) {
                     break;
                 }
                 next = Observation::read(&mut stream).await?;
             }
             if !verified(&next.scene) {
-                ensure!(!manual, "Window switch or launch unverified");
                 progress.record(
                     &reply.text,
                     "no_effect",
@@ -1024,10 +778,6 @@ impl<D: Desktop> Engine<D> {
             } else if !current.same(&next, &step) || matches!(step, Step::Move(..)) {
                 progress.record(&reply.text, "changed", "Verify the visible result")?;
             } else {
-                ensure!(
-                    !manual,
-                    "No visible effect. Stopped without repeating input."
-                );
                 progress.record(
                     &reply.text,
                     "no_effect",
@@ -1139,72 +889,6 @@ mod tests {
     }
 
     #[test]
-    fn accessible_targets_and_confirmations() {
-        let mut access: Access = serde_json::from_value(json!({"editable": false, "controls":[
-            {"name":"Delete file", "role":"button", "bounds":[100,200,300,400], "focused":false},
-            {"name":"Search", "role":"button", "bounds":[500,500,600,600], "focused":false}
-        ]}))
-        .unwrap();
-        for raw in [
-            "click 100 200",
-            "double 305 400",
-            "drag 550 550 200 300",
-            "key Return",
-        ] {
-            assert!(sensitive(&Step::parse(raw).unwrap(), &access), "{raw}");
-        }
-        let search = Step::Click(550, 550, Button::Left);
-        assert!(!sensitive(&search, &access));
-        access.controls[0].focused = true;
-        assert!(sensitive(&search, &access));
-        access.controls[0].focused = false;
-        access.controls[0].bounds = None;
-        assert!(sensitive(&search, &access));
-        access.controls.remove(0);
-        let enter = Step::Key("Return".into());
-        assert!(!sensitive(&enter, &access));
-        access.editable = true;
-        assert!(!sensitive(&enter, &access));
-        for text in [
-            "DELETE",
-            "yes",
-            "confirm payment",
-            "password=foo",
-            "123456",
-            "4111 1111 1111 1111",
-        ] {
-            assert!(sensitive(&Step::Text(text.into()), &access), "{text}");
-        }
-        for text in ["Jupiter", "postcard", "sender", "Wisp"] {
-            assert!(!sensitive(&Step::Text(text.into()), &access), "{text}");
-        }
-        for name in [
-            "Send now",
-            "Submit",
-            "Post",
-            "Publish",
-            "Remove",
-            "Move to Trash",
-            "Erase",
-            "Purchase",
-            "Buy",
-            "Pay",
-            "Checkout",
-            "Place order",
-            "Transfer",
-            "Uninstall",
-            "Format",
-            "Logout",
-            "Sign-out",
-            "Grant",
-            "Allow",
-            "Authorize",
-        ] {
-            assert!(consequential(name), "{name}");
-        }
-    }
-
-    #[test]
     fn best_effort_inspection() {
         assert!(Access::inspect(Some(10), b"").is_err());
         for code in [None, Some(11), Some(0)] {
@@ -1233,7 +917,6 @@ mod tests {
     #[test]
     fn live_control_redacts_text_and_resets_on_drop() {
         let (sender, receiver) = tokio::sync::watch::channel(ControlState {
-            mode: Some(ControlMode::Manual),
             active: true,
             ..ControlState::idle(3)
         });
@@ -1246,7 +929,7 @@ mod tests {
             assert_eq!(receiver.borrow().points, [[1, 2], [3, 4]]);
         }
         let idle = receiver.borrow();
-        assert!(!idle.active && idle.mode.is_none() && idle.points.is_empty());
+        assert!(!idle.active && idle.points.is_empty());
         assert_eq!(idle.phase, "idle");
         assert_eq!(idle.seq, 6);
     }
@@ -1273,6 +956,8 @@ mod tests {
         p.record("focus 0", "rejected", "").unwrap();
         p.record("wait", "waited", "").unwrap();
         p.record("key Up", "no_effect", "").unwrap();
+        p.record("key Down", "no_effect", "").unwrap();
+        p.record("key Left", "no_effect", "").unwrap();
         assert!(p.record("focus 0", "rejected", "").is_err());
     }
 }

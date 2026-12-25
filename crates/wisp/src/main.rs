@@ -9,25 +9,12 @@ use wisp_protocol::{
 
 const HELP: &str = "Wisp · local control
 
-  wisp [--delay 1..5] ask [--preview] \"scroll down\"
-  wisp [--delay 1..5] screen
-  wisp [--delay 1..5] find HEADING [HEADING ...]
-  wisp [--delay 1..5] assist --screen GOAL
+  wisp [--delay 1..5] GOAL
   wisp login [--consent] | logout
   wisp model [SLUG]
-  wisp assist --vision GOAL
-  wisp [--delay 1..5] assist --drive [--mode manual|autonomous|session] GOAL
-  wisp mode [manual|autonomous|session]
   wisp watch-control [--json]
-  wisp [--delay 1..5] assist --visual GOAL BUTTON [BUTTON ...]
-  wisp GOAL | assist GOAL
-  wisp talk [--mode manual|autonomous|session]
-  wisp live [--mode manual|autonomous|session]
+  wisp talk | live
   wisp reset
-  wisp assist --text \"find wisp on GitHub\"
-  wisp assist --demo \"find wisp\"
-  wisp choose TICKET NUMBER
-  wisp correct TICKET \"find bobble\"
   wisp listen
   wisp release
   wisp mic [SOURCE|default]
@@ -37,62 +24,20 @@ const HELP: &str = "Wisp · local control
   wisp doctor
   wisp models install [DIRECTORY] | verify
   wisp speech off | contextual | always
-  wisp permissions
   wisp status
-  wisp [--delay 1..5] allow TICKET [--always]
-  wisp deny TICKET
-  wisp revoke APP:CAPABILITY | session | all
   wisp stop
 
-Drive defaults to autonomous (approve each task). Manual reviews each upload and action.
-Session approval lasts until revoked or daemon exit. Sensitive steps still require review.
-Check mode and live grant with wisp mode. Clear with wisp revoke session.
-An unapproved request prints a ticket valid for 60 seconds.
-Release submits one recording. Spoken goals may use desktop control. Stop discards capture.";
-
+Goals share full desktop images with the configured model and execute actions immediately.
+Use wisp stop to cancel.";
 fn parse(args: &[String]) -> Result<Command> {
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
     Ok(match words.as_slice() {
-        ["screen"] => Command::Screen {
-            goal: None,
-            targets: vec![],
-        },
-        ["find", first, rest @ ..] => Command::Screen {
-            goal: None,
-            targets: std::iter::once(first)
-                .chain(rest)
-                .map(|s| s.to_string())
-                .collect(),
-        },
         ["stt"] => Command::Stt { backend: None },
         ["stt", backend] => Command::Stt {
             backend: Some(backend.parse()?),
         },
-        ["mode"] => Command::Mode { mode: None },
-        ["mode", mode] => Command::Mode {
-            mode: Some(mode.parse()?),
-        },
         ["watch-control", "--json"] => Command::WatchControlJson { after_seq: None },
         ["watch-control"] => Command::WatchControl { after: None },
-        ["assist", "--drive", "--mode", mode, goal] => Command::Drive {
-            goal: goal.to_string(),
-            mode: Some(mode.parse()?),
-        },
-        ["assist", "--drive", goal] if *goal != "--mode" => Command::Drive {
-            mode: None,
-            goal: goal.to_string(),
-        },
-        ["assist", "--visual", goal, buttons @ ..] => Command::Visual {
-            goal: goal.to_string(),
-            buttons: buttons.iter().map(|s| s.to_string()).collect(),
-        },
-        ["assist", "--vision", goal] => Command::Vision {
-            goal: goal.to_string(),
-        },
-        ["assist", "--screen", goal] => Command::Screen {
-            goal: Some(goal.to_string()),
-            targets: vec![],
-        },
         ["login"] | ["login", "--consent"] => Command::Login {
             consent: words.len() == 2,
         },
@@ -101,29 +46,13 @@ fn parse(args: &[String]) -> Result<Command> {
         ["model", slug] => Command::Model {
             slug: Some(slug.to_string()),
         },
-        ["talk" | "live"] => Command::Talk { mode: None },
-        ["talk" | "live", "--mode", mode] => Command::Talk {
-            mode: Some(mode.parse()?),
-        },
+        ["talk" | "live"] => Command::Talk,
         ["reset"] => Command::Reset,
-        ["assist", "--demo" | "--text", goal] => Command::Assist {
-            goal: goal.to_string(),
-            demo: words[1] == "--demo",
-        },
-        ["correct", ticket, goal] => Command::Correct {
-            ticket: ticket.parse()?,
-            goal: goal.to_string(),
-        },
-        ["choose", ticket, option] => Command::Choose {
-            ticket: ticket.parse()?,
-            option: option.parse()?,
-        },
         ["mic"] => Command::AudioSource { source: None },
         ["mic", source] => Command::AudioSource {
             source: Some(source.to_string()),
         },
         ["watch-mic"] => Command::Mic { after: None },
-        ["permissions"] => Command::Permissions,
         ["speech", mode] => Command::Speech {
             mode: match *mode {
                 "off" => SpeechMode::Off,
@@ -134,34 +63,22 @@ fn parse(args: &[String]) -> Result<Command> {
         },
         ["status"] => Command::Status,
         ["stop"] => Command::Stop,
-        ["ask", "--preview", text] => Command::Ask {
-            text: text.to_string(),
-            preview: true,
-        },
-        ["ask", text] if !text.starts_with('-') => Command::Ask {
-            text: text.to_string(),
-            preview: false,
-        },
-        ["allow", ticket] | ["allow", ticket, "--always"] => Command::Allow {
-            ticket: ticket.parse()?,
-            always: words.len() == 3,
-        },
-        ["deny", ticket] => Command::Deny {
-            ticket: ticket.parse()?,
-        },
-        ["revoke", grant] => Command::Revoke {
-            grant: grant.to_string(),
-        },
         ["listen"] => Command::Listen,
         ["release"] => Command::Release,
         [
-            "toggle" | "ask" | "assist" | "allow" | "deny" | "revoke" | "speech" | "models"
-            | "doctor" | "find" | "choose" | "correct" | "help",
+            "talk" | "live" | "login" | "logout" | "model" | "models" | "status" | "doctor"
+            | "speech" | "stt" | "watch-control" | "watch-mic" | "mic" | "stop" | "listen"
+            | "release" | "reset" | "help" | "assist" | "mode" | "allow" | "deny" | "revoke"
+            | "choose" | "correct" | "permissions" | "ask" | "screen",
+            ..,
         ] => bail!("{HELP}"),
-        [goal] | ["assist", goal] if !goal.starts_with('-') && !goal.trim().is_empty() => {
+        [_, ..]
+            if words
+                .iter()
+                .all(|word| !word.starts_with('-') && !word.trim().is_empty()) =>
+        {
             Command::Drive {
-                goal: goal.to_string(),
-                mode: None,
+                goal: words.join(" "),
             }
         }
         _ => bail!("{HELP}"),
@@ -179,14 +96,6 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         print_line(HELP)?;
-        if let Ok(Ok(status)) = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            request(Command::Mode { mode: None }, 0),
-        )
-        .await
-        {
-            print_line(&status)?;
-        }
         return Ok(());
     }
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -204,7 +113,7 @@ async fn main() -> Result<()> {
         }
         ["models", "verify-parakeet"] => return print_line(&models::parakeet(false, None)?),
         ["doctor"] => {
-            print_line("Local setup · no sign-in or microphone required for typed commands")?;
+            print_line("Desktop and voice setup")?;
             for name in [
                 "curl",
                 "sha256sum",
@@ -245,24 +154,17 @@ async fn main() -> Result<()> {
     let command = parse(rest)?;
     if delay_secs > 0 {
         ensure!(
-            matches!(
-                command,
-                Command::Ask { .. }
-                    | Command::Allow { .. }
-                    | Command::Screen { .. }
-                    | Command::Drive { .. }
-                    | Command::Visual { .. }
-            ),
-            "Use --delay with ask, screen, find, assist --screen, assist --visual, assist --drive or allow"
+            matches!(command, Command::Drive { .. }),
+            "Use --delay with a desktop goal"
         );
         eprintln!("Switch to the target window within {delay_secs} seconds.");
     }
-    if let Command::Talk { mode } = command
+    if let Command::Talk = command
         && rest[0] == "live"
     {
         // Dropping the socket cancels this turn without stopping unrelated work.
         return tokio::select! {
-            result=live(mode)=>result,
+            result=live()=>result,
             result=tokio::signal::ctrl_c()=>Ok(result?),
         };
     }
@@ -295,13 +197,13 @@ async fn main() -> Result<()> {
     print_line(&request(command, delay_secs).await?)
 }
 
-async fn live(mode: Option<wisp_protocol::ControlMode>) -> Result<()> {
+async fn live() -> Result<()> {
     let token = request(Command::LiveToken, 0).await?.parse()?;
     loop {
-        match request(Command::LiveTurn { mode, token }, 0).await {
+        match request(Command::LiveTurn { token }, 0).await {
             Ok(message) => {
                 print_line(&message)?;
-                if message.ends_with("\nCancelled") || message.contains("\nApproval required:") {
+                if message.ends_with("\nCancelled") {
                     return Ok(());
                 }
             }
@@ -347,7 +249,6 @@ async fn request(command: Command, delay_secs: u8) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wisp_protocol::ControlMode;
 
     #[test]
     fn microphone_commands() {
@@ -362,66 +263,21 @@ mod tests {
 
     #[test]
     fn direct_and_voice() {
-        let cmd = |a: &[&str]| parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
-        for args in [&["open firefox"][..], &["assist", "open firefox"]] {
-            assert!(matches!(cmd(args),Command::Drive{goal,mode:None} if goal=="open firefox"));
-        }
-        assert!(matches!(
-            cmd(&["assist", "--text", "find wisp"]),
-            Command::Assist { demo: false, .. }
-        ));
-        for name in ["talk", "live"] {
-            assert!(matches!(cmd(&[name]), Command::Talk { mode: None }));
-            assert!(matches!(
-                cmd(&[name, "--mode", "manual"]),
-                Command::Talk {
-                    mode: Some(ControlMode::Manual)
-                }
-            ));
-        }
-        assert!(matches!(cmd(&["reset"]), Command::Reset));
-    }
-    #[test]
-    fn drive_modes() {
-        let command = |s: &str| parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
-        assert!(matches!(
-            command("watch-control --json").unwrap(),
-            Command::WatchControlJson { after_seq: None }
-        ));
-        assert!(matches!(
-            command("watch-control").unwrap(),
-            Command::WatchControl { after: None }
-        ));
-        assert_eq!(ControlMode::default(), ControlMode::Autonomous);
-        assert!(matches!(
-            command("mode").unwrap(),
-            Command::Mode { mode: None }
-        ));
-        assert!(matches!(
-            command("assist --drive test").unwrap(),
-            Command::Drive { mode: None, .. }
-        ));
-        for expected in [
-            ControlMode::Manual,
-            ControlMode::Autonomous,
-            ControlMode::Session,
-        ] {
-            assert!(matches!(command(&format!("mode {expected}")).unwrap(),
-                Command::Mode { mode: Some(mode) } if mode == expected));
+        for args in [vec!["open firefox"], vec!["open", "firefox"]] {
             assert!(
-                matches!(command(&format!("assist --drive --mode {expected} test")).unwrap(),
-                Command::Drive { mode: Some(mode), .. } if mode == expected)
+                matches!(parse(&args.into_iter().map(String::from).collect::<Vec<_>>()),Ok(Command::Drive{goal}) if goal=="open firefox")
             );
         }
-        for bad in [
-            "mode always",
-            "assist --drive --mode",
-            "assist --drive --mode yes test",
+        assert!(matches!(parse(&["talk".into()]), Ok(Command::Talk)));
+        for args in [
+            ["talk", "--mode"],
+            ["assist", "--drive"],
+            ["--foo", "bar"],
+            ["stop", "now"],
         ] {
-            assert!(command(bad).is_err());
+            assert!(parse(&args.map(String::from)).is_err());
         }
     }
-
     #[test]
     fn parse_stt() {
         assert!(matches!(

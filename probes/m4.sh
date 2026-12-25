@@ -31,11 +31,10 @@ fi
 wispd &
 for i in {1..50}; do [[ -S "$runtime/wisp/control.sock" ]] && break; sleep .05; done
 wisp doctor
-wisp permissions | grep 'none'
-if wisp ask unknown; then exit 1; fi
+if wisp unknown; then exit 1; fi
 test ! -e "$runtime/played"
 wisp speech contextual
-if wisp ask unknown; then exit 1; fi
+if wisp unknown; then exit 1; fi
 for i in {1..50}; do cmp -s crates/wispd/prompts/error.pcm "$runtime/played" && break; sleep .03; done
 cmp crates/wispd/prompts/error.pcm "$runtime/played"
 if wisp listen >"$runtime/rejected" 2>&1; then exit 1; fi
@@ -45,7 +44,7 @@ wisp stop
 sleep .6
 touch "$runtime/disconnected"
 wisp speech always
-if wisp ask unknown; then exit 1; fi
+if wisp unknown; then exit 1; fi
 for i in {1..50}; do [[ $(wisp status) == *"playback failed"* ]] && break; sleep .05; done
 wisp status | grep 'playback failed'
 wisp speech off

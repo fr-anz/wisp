@@ -1,81 +1,26 @@
-mod assist;
 mod drive;
-pub(crate) mod screen;
-use crate::provider::{self, Input, Kind, Provider};
-
-use crate::action::{Action, Operation, Plan, parse};
+use crate::provider::Provider;
 use crate::speech::plain;
 use crate::voice::{self, Recording};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
-use wisp_protocol::{Command, ControlMode, ControlState, SpeechMode, SttBackend};
+use wisp_protocol::{Command, ControlState, SpeechMode, SttBackend};
 
-pub trait Desktop {
-    fn capabilities(&self) -> String;
-    async fn resolve(&self, action: &Action) -> Result<Plan>;
-    async fn execute(&self, plan: &Plan, permit: Permit<'_>) -> Result<String>;
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Grants {
-    allow: BTreeSet<String>,
-}
-enum Origin {
-    Typed,
-    Voice { window: Option<u64> },
-}
-enum Decision {
-    Page(Box<screen::Task>),
-    Local {
-        action: Action,
-        plan: Plan,
-    },
-    Share {
-        goal: String,
-        model: String,
-        focus: Option<u64>,
-    },
-    Proposed {
-        action: Action,
-        plan: Plan,
-    },
-    Assisted(Box<assist::Task>),
-}
-fn share_prompt(ticket: Uuid, goal: &str, model: &str) -> String {
-    format!(
-        "Share this text once with {model}? No desktop content.\n{}\nAllow once: wisp allow {ticket}\nDeny: wisp deny {ticket}\nExpires in 60 seconds.",
-        serde_json::to_string(goal).unwrap()
-    )
-}
-fn proposal_prompt(ticket: Uuid, plan: &Plan) -> String {
-    format!(
-        "Approval required: Provider proposes {} [{}]\nAllow once: wisp allow {ticket}\nDeny: wisp deny {ticket}\nExpires in 60 seconds.",
-        plan.description, plan.grant
-    )
-}
-struct Pending {
-    ticket: Uuid,
-    decision: Decision,
-    expires: Instant,
-}
 #[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Settings {
     stt: SttBackend,
     audio_source: Option<String>,
     speech: SpeechMode,
-    control: ControlMode,
 }
 #[derive(Clone, Serialize)]
 struct Turn {
@@ -108,17 +53,12 @@ struct State {
     live_token: Uuid,
     talk: Option<oneshot::Sender<()>>,
     settings: Settings,
-    mode: ControlMode,
-    session: bool,
     speech: crate::speech::Output,
     recording: Option<Recording>,
-    pending: Option<Pending>,
-    grants: Grants,
     epoch: u64,
 }
-pub struct Engine<D> {
+pub struct Engine {
     stt: voice::Stt,
-    desktop: D,
     source_override: Option<String>,
     provider: tokio::sync::Mutex<Provider>,
     state: Mutex<State>,
@@ -129,7 +69,7 @@ pub struct Engine<D> {
     busy: tokio::sync::Mutex<()>,
 }
 
-/// The last cancellation check and process spawn share the stop/revoke lock.
+/// The last cancellation check and process spawn share the stop lock.
 /// No lock is held while waiting for an external process or user.
 pub struct Permit<'a> {
     state: &'a Mutex<State>,
@@ -143,12 +83,12 @@ impl Permit<'_> {
     }
 }
 // A disconnected client drops the request future, including any recording.
-struct Cleanup<'a, D> {
-    engine: &'a Engine<D>,
+struct Cleanup<'a> {
+    engine: &'a Engine,
     epoch: u64,
     armed: bool,
 }
-impl<D> Drop for Cleanup<'_, D> {
+impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut state = self.engine.state.lock().unwrap();
@@ -162,23 +102,14 @@ impl<D> Drop for Cleanup<'_, D> {
         }
     }
 }
-impl<D: Desktop> Engine<D> {
-    pub fn new(desktop: D, path: PathBuf) -> Result<Self> {
-        let grants = match fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s).context("Invalid grants file")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Grants::default(),
-            Err(e) => return Err(e.into()),
-        };
+impl Engine {
+    pub fn new(path: PathBuf) -> Result<Self> {
         let provider = Provider::load(&path.with_file_name("provider.toml"));
-        let settings: Settings = match fs::read_to_string(path.with_file_name("config.toml")) {
+        let settings: Settings = match fs::read_to_string(&path) {
             Ok(s) => toml::from_str(&s)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e.into()),
         };
-        ensure!(
-            settings.control != ControlMode::Session,
-            "Session mode is runtime only"
-        );
         if let Some(name) = &settings.audio_source {
             voice::validate_source(name)?;
         }
@@ -193,22 +124,17 @@ impl<D: Desktop> Engine<D> {
             .transpose()?;
         Ok(Self {
             source_override,
-            desktop,
             stt: voice::Stt::default(),
             provider: tokio::sync::Mutex::new(provider),
             path,
             state: Mutex::new(State {
                 speech: crate::speech::Output::new(settings.speech),
-                mode: settings.control,
                 settings,
-                session: false,
                 memory: Vec::new(),
                 current: None,
                 live_token: Uuid::new_v4(),
                 talk: None,
                 recording: None,
-                pending: None,
-                grants,
                 epoch: 0,
             }),
             cancel: watch::channel(0).0,
@@ -224,20 +150,6 @@ impl<D: Desktop> Engine<D> {
             .filter(|s| *s != "default")
     }
 
-    fn update(&self, state: &mut State, grant: &str, allow: bool) -> Result<()> {
-        let mut set = state.grants.allow.clone();
-        if allow {
-            set.insert(grant.into());
-        } else if grant == "all" {
-            set.clear();
-        } else {
-            ensure!(set.remove(grant), "No such grant");
-        }
-        let next = Grants { allow: set };
-        Self::save(&self.path, &next)?;
-        state.grants = next;
-        Ok(())
-    }
     fn save(path: &Path, value: &impl Serialize) -> Result<()> {
         let dir = path.parent().context("Missing config directory")?;
         fs::create_dir_all(dir)?;
@@ -247,23 +159,10 @@ impl<D: Desktop> Engine<D> {
         file.persist(path)?;
         Ok(())
     }
-    fn control_status(&self, state: &State) -> String {
-        let active = self
-            .control
-            .borrow()
-            .mode
-            .map_or_else(|| "off".into(), |mode| format!("on ({mode})"));
-        format!(
-            "Drive mode: {} · live session grant: {} · controlling desktop: {active}\nChange with wisp mode manual|autonomous|session · clear with wisp revoke session",
-            state.mode,
-            if state.session { "active" } else { "inactive" }
-        )
-    }
     fn invalidate(&self, state: &mut State) {
         state.current = None;
         state.talk = None;
         state.live_token = Uuid::new_v4();
-        state.pending = None;
         state.recording = None;
         state.speech.stop();
         self.control
@@ -277,12 +176,7 @@ impl<D: Desktop> Engine<D> {
     pub async fn handle_delayed(&self, command: Command, delay_secs: u8) -> Result<String> {
         use Command::*;
         ensure!(
-            delay_secs == 0
-                || (delay_secs <= 5
-                    && matches!(
-                        command,
-                        Ask { .. } | Allow { .. } | Screen { .. } | Visual { .. } | Drive { .. }
-                    )),
+            delay_secs == 0 || (delay_secs <= 5 && matches!(command, Drive { .. })),
             "Invalid command delay"
         );
         if let WatchControlJson { after_seq } = command {
@@ -321,7 +215,7 @@ impl<D: Desktop> Engine<D> {
                         stt,
                         ..state.settings.clone()
                     };
-                    Self::save(&self.path.with_file_name("config.toml"), &settings)?;
+                    Self::save(&self.path, &settings)?;
                     state.settings = settings;
                 }
                 state.settings.stt
@@ -338,7 +232,7 @@ impl<D: Desktop> Engine<D> {
                     voice::validate_source(name)?;
                     let mut settings = state.settings.clone();
                     settings.audio_source = (name != "default").then(|| name.clone());
-                    Self::save(&self.path.with_file_name("config.toml"), &settings)?;
+                    Self::save(&self.path, &settings)?;
                     state.settings = settings;
                 }
                 let mut message = format!(
@@ -364,7 +258,6 @@ impl<D: Desktop> Engine<D> {
                 let mut state = self.state.lock().unwrap();
                 self.invalidate(&mut state);
                 state.memory.clear();
-                state.session = false;
             }
             return self.provider.lock().await.logout().await;
         }
@@ -373,8 +266,8 @@ impl<D: Desktop> Engine<D> {
         } else {
             None
         };
-        let command = if let LiveTurn { mode, .. } = command {
-            Talk { mode }
+        let command = if let LiveTurn { .. } = command {
+            Talk
         } else {
             command
         };
@@ -382,13 +275,6 @@ impl<D: Desktop> Engine<D> {
         let epoch;
         {
             let mut state = self.state.lock().unwrap();
-            if state
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.expires <= Instant::now())
-            {
-                state.pending = None;
-            }
             if let Some(token) = live {
                 ensure!(state.live_token == token, "Cancelled");
             }
@@ -399,66 +285,17 @@ impl<D: Desktop> Engine<D> {
                     state.memory.clear();
                     return Ok("Session memory cleared".into());
                 }
-                Release | Talk { .. } if state.talk.is_some() && live.is_none() => {
+                Release | Talk if state.talk.is_some() && live.is_none() => {
                     let _ = state.talk.take().unwrap().send(());
                     return Ok("Finishing recording".into());
                 }
-                Talk { .. } if live.is_none() && self.busy.try_lock().is_err() => {
+                Talk if live.is_none() && self.busy.try_lock().is_err() => {
                     state.remember("redirected", "Redirected by user");
                     self.invalidate(&mut state);
                 }
                 Stop => {
                     self.invalidate(&mut state);
                     return Ok("Stopped. Already dispatched actions cannot be undone.".into());
-                }
-                Revoke { grant } => {
-                    self.invalidate(&mut state);
-                    if matches!(grant.as_str(), "session" | "all") {
-                        state.session = false;
-                    }
-                    if grant != "session" {
-                        self.update(&mut state, &grant, false)?;
-                    }
-                    return Ok(format!("Revoked {grant}"));
-                }
-                Correct { ticket, goal } => {
-                    let replacement = assist::Task::new(&goal)?;
-                    ensure!(
-                        state
-                            .pending
-                            .as_ref()
-                            .is_some_and(|p| p.ticket == ticket
-                                && matches!(p.decision, Decision::Assisted(_))),
-                        "Unknown or expired assisted decision"
-                    );
-                    self.invalidate(&mut state);
-                    let next = state.epoch;
-                    drop(state);
-                    return self.offer(replacement, next);
-                }
-                Deny { ticket } => {
-                    ensure!(
-                        state.pending.as_ref().is_some_and(|p| p.ticket == ticket),
-                        "Unknown or expired approval"
-                    );
-                    self.invalidate(&mut state);
-                    return Ok("Denied".into());
-                }
-                Mode { mode } => {
-                    if let Some(mode) = mode {
-                        self.invalidate(&mut state);
-                        if mode != ControlMode::Session {
-                            state.session = false;
-                            let settings = Settings {
-                                control: mode,
-                                ..state.settings.clone()
-                            };
-                            Self::save(&self.path.with_file_name("config.toml"), &settings)?;
-                            state.settings = settings;
-                        }
-                        state.mode = mode;
-                    }
-                    return Ok(self.control_status(&state));
                 }
                 Speech { mode } => {
                     ensure!(
@@ -469,23 +306,9 @@ impl<D: Desktop> Engine<D> {
                         speech: mode,
                         ..state.settings.clone()
                     };
-                    Self::save(&self.path.with_file_name("config.toml"), &settings)?;
+                    Self::save(&self.path, &settings)?;
                     state.settings = settings;
                     return Ok(state.speech.configure(mode));
-                }
-                Permissions => {
-                    let grants = state
-                        .grants
-                        .allow
-                        .iter()
-                        .map(|g| format!("  {g}   ·   wisp revoke {g}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    return Ok(format!(
-                        "Saved desktop permissions\n{}\nRevoke everything with wisp revoke all. Drive approval covers repeated uploads except in manual mode. Sensitive actions require review.\n{}",
-                        if grants.is_empty() { "  none" } else { &grants },
-                        self.control_status(&state)
-                    ));
                 }
                 Status => {
                     let mode = if state.talk.is_some() {
@@ -501,45 +324,22 @@ impl<D: Desktop> Engine<D> {
                     } else {
                         "idle"
                     };
-                    let pending = state
-                        .pending
-                        .as_ref()
-                        .map(|p| match &p.decision {
-                            Decision::Page(task) => task.prompt(p.ticket),
-                            Decision::Share { goal, model, .. } => {
-                                share_prompt(p.ticket, goal, model)
-                            }
-                            Decision::Proposed { plan, .. } => proposal_prompt(p.ticket, plan),
-                            Decision::Local { plan, .. } => {
-                                format!("{}  {}  [{}]", p.ticket, plan.description, plan.grant)
-                            }
-                            Decision::Assisted(task) => task.prompt(p.ticket),
-                        })
-                        .unwrap_or_else(|| "none".into());
                     return Ok(format!(
-                        "Wisp {mode} · local mode\n{}\n{}\nPush-to-talk: {}\nMicrophone: {}\n{}\n{}\nPending: {pending}\nGrants: {}",
+                        "Wisp {mode}\n{}\n{}\nMicrophone: {}\n{}\n{}",
                         self.provider
                             .try_lock()
                             .map_or_else(|_| "Provider busy".into(), |a| a.status()),
-                        self.control_status(&state),
                         stt_status,
                         self.audio_source(&state).unwrap_or("default"),
                         state.speech.status(),
-                        self.desktop.capabilities(),
-                        state
-                            .grants
-                            .allow
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        crate::linux::capabilities()
                     ));
                 }
                 _ => (),
             }
             epoch = *rx.borrow_and_update();
         }
-        let talk = matches!(command, Talk { .. });
+        let talk = matches!(command, Talk);
         let voice = talk || matches!(command, Release);
         let hud = voice || matches!(command, Drive { .. });
         let _busy = if talk && live.is_none() {
@@ -554,7 +354,6 @@ impl<D: Desktop> Engine<D> {
             epoch,
             armed: hud,
         };
-        let speak = matches!(command, Ask { .. } | Allow { .. });
         let result = tokio::select! {
             biased;
             _=rx.changed()=>bail!("Cancelled"),
@@ -623,33 +422,26 @@ impl<D: Desktop> Engine<D> {
                 && reply != "Error: No speech detected"
             {
                 state.speech.speak_reply(&reply);
-            }
-        } else if speak {
-            let mut state = self.state.lock().unwrap();
-            if state.epoch == epoch && *self.microphones.borrow() == 0 {
+            } else if !voice && *self.microphones.borrow() == 0 {
                 state.speech.play(&result);
             }
         }
         result
     }
     async fn run(&self, command: Command, epoch: u64, delay_secs: u8) -> Result<String> {
-        let recognizer = if matches!(command, Command::Talk { .. } | Command::Listen) {
+        let recognizer = if matches!(command, Command::Talk | Command::Listen) {
             let preference = self.state.lock().unwrap().settings.stt;
             Some(self.stt.resolve(preference).await?)
         } else {
             None
         };
-        if let Command::Talk { mode } = command {
+        if let Command::Talk = command {
             while self.state.lock().unwrap().speech.busy() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let recording = {
                 let mut state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
-                ensure!(
-                    state.pending.is_none(),
-                    "Resolve the pending approval first"
-                );
                 ensure!(
                     state.recording.as_ref().is_none_or(Recording::finished),
                     "Release or stop first"
@@ -681,7 +473,7 @@ impl<D: Desktop> Engine<D> {
                 state.talk = Some(release);
                 recording
             };
-            let (text, focus) = tokio::time::timeout(
+            let (text, _) = tokio::time::timeout(
                 Duration::from_secs(65),
                 recording.transcribe(|| {
                     let mut state = self.state.lock().unwrap();
@@ -697,7 +489,7 @@ impl<D: Desktop> Engine<D> {
             )
             .await
             .context("Transcription timed out")??;
-            return self.spoken(text, focus, mode, epoch).await;
+            return self.spoken(text, epoch).await;
         }
         let recording = {
             let mut state = self.state.lock().unwrap();
@@ -707,10 +499,6 @@ impl<D: Desktop> Engine<D> {
                     ensure!(
                         !state.speech.busy(),
                         "Wait for spoken feedback to finish before listening"
-                    );
-                    ensure!(
-                        state.pending.is_none(),
-                        "Resolve the pending approval first"
                     );
                     ensure!(
                         state.recording.as_ref().is_none_or(Recording::finished),
@@ -744,129 +532,22 @@ impl<D: Desktop> Engine<D> {
             }
         };
         if let Some(recording) = recording {
-            let (text, focus) = tokio::time::timeout(Duration::from_secs(45), recording.finish())
+            let (text, _) = tokio::time::timeout(Duration::from_secs(45), recording.finish())
                 .await
                 .context("Transcription timed out")??;
-            return self.spoken(text, focus, None, epoch).await;
+            return self.spoken(text, epoch).await;
         }
         if delay_secs > 0 {
             tokio::time::sleep(Duration::from_secs(delay_secs.into())).await;
         }
         match command {
-            Command::Drive { goal, mode } => self.drive(&goal, mode, epoch).await,
-            Command::Visual { goal, buttons } => {
-                self.require_idle_approval()?;
-                let mut provider = self.provider.lock().await;
-                crate::vision::run(&mut provider, &goal, &buttons, || {
-                    ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-                    Ok(())
-                })
-                .await
-            }
-            Command::Vision { goal } => {
-                self.require_idle_approval()?;
-                ensure!(
-                    provider::safe(&goal, 1024),
-                    "Expected one plain text question"
-                );
-                let mut provider = self.provider.lock().await;
-                let model = provider.vision_model().await?;
-                let png = crate::vision::review(&model, &goal).await?;
-                let reply = provider
-                    .infer(
-                        Input::Image {
-                            goal: &goal,
-                            png: &png,
-                        },
-                        || {
-                            ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-                            Ok(())
-                        },
-                    )
-                    .await?;
-                ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-                match reply.kind {
-                    Kind::Answer | Kind::Clarify => Ok(format!("{model} · {}", reply.text)),
-                    _ => bail!("Image questions cannot perform actions"),
-                }
-            }
-            Command::Screen { goal, targets } => self.start_page(goal, targets, epoch).await,
-            Command::Login { consent } => {
-                self.require_idle_approval()?;
-                self.provider.lock().await.login(consent).await
-            }
-            Command::Model { slug } => {
-                self.require_idle_approval()?;
-                self.provider.lock().await.select(slug).await
-            }
-            Command::Assist { goal, demo: true } => self.offer(assist::Task::new(&goal)?, epoch),
-            Command::Assist { goal, demo: false } => {
-                self.require_idle_approval()?;
-                ensure!(
-                    provider::safe(&goal, 1024),
-                    "Expected one plain text goal up to 1024 bytes"
-                );
-                let focus = crate::linux::focus_id().await;
-                let model = self.provider.lock().await.model().await?.to_owned();
-                let ticket = Uuid::new_v4();
-                let message = share_prompt(ticket, &goal, &model);
-                self.pending_chat(epoch, ticket, Decision::Share { goal, model, focus })?;
-                Ok(message)
-            }
-            Command::Allow { ticket, .. } | Command::Choose { ticket, option: _ } => {
-                let decision = {
-                    let mut state = self.state.lock().unwrap();
-                    ensure!(state.epoch == epoch, "Cancelled");
-                    let pending = state
-                        .pending
-                        .as_ref()
-                        .filter(|p| p.ticket == ticket && p.expires > Instant::now())
-                        .context("Unknown or expired approval")?;
-                    match &pending.decision {
-                        Decision::Assisted(task) => task.validate_decision(&command)?,
-                        Decision::Page(_) | Decision::Share { .. } | Decision::Proposed { .. } => {
-                            ensure!(
-                                matches!(command, Command::Allow { always: false, .. }),
-                                "This task requires one-time approval"
-                            )
-                        }
-                        Decision::Local { .. } => ensure!(
-                            matches!(command, Command::Allow { .. }),
-                            "Expected allow or deny"
-                        ),
-                    }
-                    state.pending.take().unwrap().decision
-                };
-                match decision {
-                    Decision::Page(task) => self.advance_page(*task, epoch).await,
-                    Decision::Share { goal, focus, .. } => {
-                        self.chat_step(&goal, focus, epoch).await
-                    }
-                    Decision::Proposed { action, plan } => {
-                        self.execute(action, plan, false, epoch).await
-                    }
-                    Decision::Assisted(task) => self.advance(*task, command, epoch).await,
-                    Decision::Local { action, plan } => {
-                        self.execute(
-                            action,
-                            plan,
-                            matches!(command, Command::Allow { always: true, .. }),
-                            epoch,
-                        )
-                        .await
-                    }
-                }
-            }
-            _ => self.submit(command, epoch, Origin::Typed).await,
+            Command::Drive { goal } => self.drive(&goal, epoch).await,
+            Command::Login { consent } => self.provider.lock().await.login(consent).await,
+            Command::Model { slug } => self.provider.lock().await.select(slug).await,
+            _ => unreachable!("handled before running task"),
         }
     }
-    async fn spoken(
-        &self,
-        text: String,
-        focus: Option<u64>,
-        mode: Option<ControlMode>,
-        epoch: u64,
-    ) -> Result<String> {
+    async fn spoken(&self, text: String, epoch: u64) -> Result<String> {
         let heard = format!("Heard: {text}");
         {
             let state = self.state.lock().unwrap();
@@ -890,190 +571,9 @@ impl<D: Desktop> Engine<D> {
         } else {
             text
         };
-        // The local parser also accepts "open <anything>". Only recognized
-        // single applications qualify for the saved-grant shortcut.
-        let action = parse(&text).ok().filter(
-            |a| !matches!(a,Action::Launch(name) if crate::linux::application(name).is_err()),
-        );
-        let granted = if let Some(action) = &action
-            && let Ok(plan) = self.desktop.resolve(action).await
-        {
-            self.state
-                .lock()
-                .unwrap()
-                .grants
-                .allow
-                .contains(&plan.grant)
-        } else {
-            false
-        };
-        let drive = !granted && self.provider.lock().await.vision_model().await.is_ok();
-        let outcome = if drive {
-            self.drive(&text, mode, epoch).await
-        } else {
-            self.submit(
-                Command::Ask {
-                    text,
-                    preview: false,
-                },
-                epoch,
-                Origin::Voice { window: focus },
-            )
-            .await
-        }
-        .context(heard.clone())?;
+        let outcome = self.drive(&text, epoch).await.context(heard.clone())?;
         Ok(format!("{heard}\n{outcome}"))
     }
-    fn require_idle_approval(&self) -> Result<()> {
-        ensure!(
-            self.state.lock().unwrap().pending.is_none(),
-            "Resolve the pending decision or stop first"
-        );
-        Ok(())
-    }
-    fn pending_chat(&self, epoch: u64, ticket: Uuid, decision: Decision) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        ensure!(
-            state.epoch == epoch && state.pending.is_none(),
-            "Cancelled or superseded"
-        );
-        state.pending = Some(Pending {
-            ticket,
-            decision,
-            expires: Instant::now() + Duration::from_secs(60),
-        });
-        Ok(())
-    }
-    async fn chat_step(&self, goal: &str, focus: Option<u64>, epoch: u64) -> Result<String> {
-        let mut provider = self.provider.lock().await;
-        ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-        let step = provider
-            .infer(Input::Goal(goal), || {
-                ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-                Ok(())
-            })
-            .await?;
-        drop(provider);
-        self.review_step(step, goal, focus, epoch).await
-    }
-
-    async fn review_step(
-        &self,
-        step: provider::Proposal,
-        goal: &str,
-        focus: Option<u64>,
-        epoch: u64,
-    ) -> Result<String> {
-        ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-        let action = match step.kind {
-            Kind::Answer => return Ok(format!("Provider · {}", step.text)),
-            Kind::Clarify => {
-                return Ok(format!(
-                    "Provider asks · {}\nSubmit a revised goal with wisp assist --text.",
-                    step.text
-                ));
-            }
-            Kind::Action => parse(&step.text)?,
-            Kind::Github => {
-                let query = step.text;
-                ensure!(
-                    query.len() <= 100
-                        && query
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-                        && goal
-                            .split_whitespace()
-                            .any(|s| s.eq_ignore_ascii_case(&query)),
-                    "Expected a repository name from your goal"
-                );
-                Action::Github(query)
-            }
-        };
-        let plan = self.desktop.resolve(&action).await?;
-        if let Operation::Keys { window, .. } | Operation::Move { window, .. } = plan.operation {
-            ensure!(
-                focus == Some(window),
-                "Focus changed during Provider request"
-            );
-        }
-        let ticket = Uuid::new_v4();
-        let message = proposal_prompt(ticket, &plan);
-        self.pending_chat(epoch, ticket, Decision::Proposed { action, plan })?;
-        Ok(message)
-    }
-    async fn submit(&self, command: Command, epoch: u64, origin: Origin) -> Result<String> {
-        let Command::Ask { text, preview } = command else {
-            unreachable!()
-        };
-        let (action, plan) = {
-            let action = parse(&text)?;
-            let plan = self.desktop.resolve(&action).await?;
-            if let Origin::Voice { window: focus } = origin
-                && let Operation::Keys { window, .. } | Operation::Move { window, .. } =
-                    plan.operation
-            {
-                ensure!(
-                    focus == Some(window),
-                    "Focus changed or unavailable during recording. Try again."
-                );
-            }
-            let mut state = self.state.lock().unwrap();
-            ensure!(state.epoch == epoch, "Cancelled");
-            let summary = format!("{}  [{}]", plan.description, plan.grant);
-            if preview {
-                return Ok(format!("Preview: {summary}"));
-            }
-            ensure!(
-                state.pending.is_none(),
-                "Another approval is pending. See wisp status or wisp stop."
-            );
-            if !state.grants.allow.contains(&plan.grant) {
-                let ticket = Uuid::new_v4();
-                state.pending = Some(Pending {
-                    ticket,
-                    decision: Decision::Local { action, plan },
-                    expires: Instant::now() + Duration::from_secs(60),
-                });
-                return Ok(format!(
-                    "Approval required: {summary}\nAllow once: wisp allow {ticket}\nAlways: wisp allow {ticket} --always\nDeny: wisp deny {ticket}\nExpires in 60 seconds."
-                ));
-            }
-            (action, plan)
-        };
-        self.execute(action, plan, false, epoch).await
-    }
-    async fn execute(
-        &self,
-        action: Action,
-        plan: Plan,
-        always: bool,
-        epoch: u64,
-    ) -> Result<String> {
-        let current = self.desktop.resolve(&action).await?;
-        ensure!(current == plan, "Target changed. Submit a new request.");
-        let outcome = self
-            .desktop
-            .execute(
-                &plan,
-                Permit {
-                    state: &self.state,
-                    epoch,
-                },
-            )
-            .await?;
-        // A failed or cancelled first dispatch must never create a standing grant.
-        if always {
-            let mut state = self.state.lock().unwrap();
-            ensure!(
-                state.epoch == epoch,
-                "Cancelled after dispatch. Check the desktop."
-            );
-            self.update(&mut state, &plan.grant, true)
-                .with_context(|| format!("{outcome}. Could not save permission"))?;
-        }
-        Ok(outcome)
-    }
 }
-
 #[cfg(test)]
 mod tests;

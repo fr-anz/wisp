@@ -28,27 +28,10 @@ fn prompt(mode: SpeechMode, outcome: &Result<String>) -> Option<&'static [u8]> {
     if mode == SpeechMode::Off {
         return None;
     }
-    let Ok(message) = outcome else {
-        return Some(include_bytes!("../prompts/error.pcm"));
-    };
-    let line = message
-        .strip_prefix("Heard: ")
-        .and_then(|s| s.split_once('\n'))
-        .map_or(message.as_str(), |(_, s)| s);
-    if line.starts_with("Approval required:") {
-        return Some(include_bytes!("../prompts/approve.pcm"));
-    }
-    if mode != SpeechMode::Always {
-        return None;
-    }
-    if line.starts_with("Verified:") {
-        Some(include_bytes!("../prompts/done.pcm"))
-    } else if line.starts_with("Dispatched, result unverified:") {
-        Some(include_bytes!("../prompts/check.pcm"))
-    } else if line.starts_with("Preview:") {
-        Some(include_bytes!("../prompts/preview.pcm"))
-    } else {
-        None
+    match outcome {
+        Err(_) => Some(include_bytes!("../prompts/error.pcm")),
+        Ok(_) if mode == SpeechMode::Always => Some(include_bytes!("../prompts/done.pcm")),
+        _ => None,
     }
 }
 
@@ -98,9 +81,7 @@ impl Output {
             return;
         }
         let text = plain(text, 240);
-        let cue = if text.starts_with("Approval required:") {
-            include_bytes!("../prompts/approve.pcm").as_slice()
-        } else if text.starts_with("Error:") {
+        let cue = if text.starts_with("Error:") {
             include_bytes!("../prompts/error.pcm").as_slice()
         } else {
             include_bytes!("../prompts/done.pcm").as_slice()
@@ -294,15 +275,10 @@ mod tests {
         let verified = Ok("Verified: sensitive content".into());
         assert!(prompt(Off, &Err(anyhow::anyhow!("private"))).is_none());
         assert!(prompt(Contextual, &verified).is_none());
-        assert!(prompt(Contextual, &Ok("Approval required: private".into())).is_some());
+        assert!(prompt(Contextual, &Err(anyhow::anyhow!("private"))).is_some());
         assert_eq!(
             prompt(Always, &verified),
-            prompt(Always, &Ok("Heard: secret\nVerified: other".into()))
+            prompt(Always, &Ok("another reply".into()))
         );
-        assert_ne!(
-            prompt(Always, &verified),
-            prompt(Always, &Ok("Dispatched, result unverified: test".into()))
-        );
-        assert!(prompt(Always, &Ok("untrusted arbitrary reply".into())).is_none());
     }
 }

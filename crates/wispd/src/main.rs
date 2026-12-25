@@ -1,15 +1,12 @@
-mod action;
 mod chatgpt;
 mod engine;
 mod linux;
 mod provider;
 mod speech;
-mod vision;
 mod voice;
 
 use anyhow::{Context, Result, ensure};
 use engine::Engine;
-use linux::Linux;
 use std::{
     env, fs,
     os::unix::fs::{FileTypeExt, PermissionsExt},
@@ -26,7 +23,7 @@ use uuid::Uuid;
 use wisp_protocol::{Reply, Request, VERSION, check_peer, read, socket_path, write};
 
 struct Server {
-    engine: Engine<Linux>,
+    engine: Engine,
     session: Uuid,
 }
 
@@ -74,7 +71,7 @@ async fn main() -> Result<()> {
         .context("Missing configuration path")?;
     ensure!(config.is_absolute(), "Expected absolute config directory");
     let server = Arc::new(Server {
-        engine: Engine::new(Linux, config.join("wisp/grants.toml"))?,
+        engine: Engine::new(config.join("wisp/config.toml"))?,
         session: Uuid::new_v4(),
     });
     let listener = UnixListener::bind(&path)?;

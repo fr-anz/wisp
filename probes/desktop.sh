@@ -48,7 +48,7 @@ cat > "$HOME/profile/user.js" <<'PREFS'
 user_pref("accessibility.force_disabled", -1);
 user_pref("zen.welcome-screen.seen", true);
 PREFS
-if [[ ${WISP_ARTICLE:-0} == 1 ]]; then cp article.html "$HOME/site.html"; else cp site.html "$HOME/"; fi
+cp site.html "$HOME/"
 /usr/lib/at-spi2-registryd >"$HOME/reg.log" 2>&1 &
 registry=$!
 sleep .2
@@ -72,11 +72,6 @@ check_overlay() {
 }
 sleep 2
 check_overlay
-if [[ ${WISP_ARTICLE:-0} == 1 ]]; then bash article.sh; exit; fi
-if [[ ${WISP_M1:-0} == 1 ]]; then
-    bash ./m1.sh
-    exit
-fi
 wtype -k Page_Down
 sleep .6
 focused | jq -e '.title | startswith("Wisp scrolled")' >/dev/null

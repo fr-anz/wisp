@@ -1,7 +1,3 @@
-use crate::{
-    action::{Action, Operation, Plan},
-    engine::{Desktop, Permit},
-};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
@@ -11,26 +7,12 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{
-    process::{Child, Command},
-    time::timeout,
-};
+use tokio::{process::Command, time::timeout};
 
-pub struct Linux;
 #[derive(Deserialize, PartialEq)]
 struct Window {
-    pid: Option<u32>,
     id: u64,
-    app_id: Option<String>,
-    workspace_id: u64,
 }
-#[derive(Deserialize)]
-struct Workspace {
-    id: u64,
-    idx: u8,
-    output: Option<String>,
-}
-
 pub fn tool(name: &str) -> bool {
     env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
         p.join(name)
@@ -64,32 +46,6 @@ async fn focused() -> Result<Window> {
     let data = query("niri", &["msg", "-j", "focused-window"]).await?;
     serde_json::from_str::<Option<Window>>(&data)?.context("No focused window")
 }
-pub async fn page() -> Result<crate::engine::screen::Page> {
-    let win = focused().await?;
-    let app = win.app_id.as_deref().context("Missing app identity")?;
-    ensure!(browser(app), "Focus a supported browser page");
-    let pid = win.pid.context("Missing browser process ID")?;
-    let data=query("/usr/bin/python3",&["-I","-c",include_str!("read_page.py"),&pid.to_string()]).await
-        .context("Cannot inspect page. Focus the document outside editable fields and check AT-SPI and python-gobject.")?;
-    ensure!(win == focused().await?, "Focus changed during observation");
-    crate::engine::screen::Page::parse(win.id, pid, app, &data)
-}
-
-async fn destination(from: u64, index: u8) -> Result<u64> {
-    let data = query("niri", &["msg", "-j", "workspaces"]).await?;
-    let workspaces: Vec<Workspace> = serde_json::from_str(&data)?;
-    let current = workspaces
-        .iter()
-        .find(|ws| ws.id == from)
-        .context("Workspace changed")?;
-    let dest = workspaces
-        .iter()
-        .find(|ws| ws.output == current.output && ws.idx == index)
-        .context("No such workspace on the focused output")?;
-    ensure!(dest.id != from, "Already on that workspace");
-    Ok(dest.id)
-}
-
 pub(crate) fn application(name: &str) -> Result<&'static [&'static str]> {
     Ok(match name {
         "calculator" => &[
@@ -166,306 +122,25 @@ pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
         ids.join(", ")
     )
 }
-fn browser(app: &str) -> bool {
-    matches!(
-        app,
-        "zen"
-            | "app.zen_browser.zen"
-            | "zen-browser"
-            | "firefox"
-            | "org.mozilla.firefox"
-            | "brave-browser"
-            | "brave-origin"
-            | "com.brave.Browser"
-            | "chromium"
-            | "google-chrome"
-    )
-}
-pub(crate) fn safe_window(app: &str) -> bool {
-    browser(app)
-        || matches!(
-            app,
-            "org.gnome.Nautilus"
-                | "org.kde.dolphin"
-                | "thunar"
-                | "Thunar"
-                | "org.gnome.Calculator"
-                | "org.kde.kcalc"
-                | "galculator"
-                | "qalculate-gtk"
-                | "spotify"
-                | "Spotify"
-                | "com.spotify.Client"
-        )
-}
-
-async fn launch(action: &Action) -> Result<Plan> {
-    ensure!(tool("gio"), "gio is unavailable");
-    let (id, desktop, directory, description, cap) = match action {
-        Action::Downloads => {
-            let directory = query("xdg-user-dir", &["DOWNLOAD"]).await?;
-            let path = Path::new(&directory);
-            ensure!(
-                path.is_absolute()
-                    && path.is_dir()
-                    && !directory.chars().any(char::is_control)
-                    && env::var_os("HOME").is_none_or(|h| Path::new(&h) != path),
-                "Downloads directory is unavailable or disabled"
-            );
-            let handler = query("xdg-mime", &["query", "default", "inode/directory"]).await?;
-            let id = handler
-                .strip_suffix(".desktop")
-                .context("No file manager configured")?;
-            ensure!(
-                application("files")?.contains(&id),
-                "Unsupported directory handler"
-            );
-            let (id, desktop) = desktop_file(&[id])?;
-            let label = format!("Open {directory} with {id}");
-            (id, desktop, Some(directory), label, "downloads")
-        }
-        Action::Launch(name) => {
-            let (id, desktop) = desktop_file(application(name)?)?;
-            let label = format!("Launch {id}");
-            (id, desktop, None, label, "launch")
-        }
-        _ => unreachable!(),
-    };
-    Ok(Plan {
-        grant: format!("{id}:{cap}"),
-        description,
-        operation: Operation::Launch { desktop, directory },
-    })
-}
-impl Desktop for Linux {
-    fn capabilities(&self) -> String {
-        let missing: Vec<_> = [
-            "niri",
-            "wtype",
-            "gio",
-            "xdg-user-dir",
-            "xdg-mime",
-            "playerctl",
-        ]
+pub fn capabilities() -> String {
+    let missing: Vec<_> = ["niri", "wtype", "gio"]
         .into_iter()
         .filter(|name| !tool(name))
         .collect();
-        format!(
-            "Launch, Downloads, scroll, tabs, workspaces, media\nNiri socket: {} · Missing tools: {}",
-            if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
-                .metadata()
-                .is_ok_and(|m| m.file_type().is_socket()))
-            {
-                "present"
-            } else {
-                "missing"
-            },
-            if missing.is_empty() {
-                "none".into()
-            } else {
-                missing.join(", ")
-            }
-        )
-    }
-    async fn resolve(&self, action: &Action) -> Result<Plan> {
-        match action {
-            Action::Github(name) => {
-                let mut url = reqwest::Url::parse("https://github.com/search")?;
-                url.query_pairs_mut()
-                    .append_pair("type", "repositories")
-                    .append_pair("q", name);
-                return Ok(Plan {
-                    grant: "github.com:search".into(),
-                    description: format!(
-                        "send {name} to GitHub and open {url} in the default browser"
-                    ),
-                    operation: Operation::Github(url.into()),
-                });
-            }
-            Action::Downloads | Action::Launch(_) => return launch(action).await,
-            Action::Media(command) => {
-                let players = query("playerctl", &["-l"])
-                    .await
-                    .context("No available media player")?;
-                let mut lines = players.lines();
-                let player = lines.next().context("No active player")?;
-                ensure!(
-                    lines.next().is_none(),
-                    "Multiple media players. Close unused players first."
-                );
-                ensure!(
-                    player
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                        && !player.starts_with('-'),
-                    "Unsupported player ID"
-                );
-                return Ok(Plan {
-                    grant: format!("{player}:media"),
-                    description: format!("{command} on {player}"),
-                    operation: Operation::Media {
-                        player: player.into(),
-                        command,
-                    },
-                });
-            }
-            _ => (),
+    format!(
+        "Desktop control\nNiri socket: {} · Missing tools: {}",
+        if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
+            .metadata()
+            .is_ok_and(|m| m.file_type().is_socket()))
+        {
+            "present"
+        } else {
+            "missing"
+        },
+        if missing.is_empty() {
+            "none".into()
+        } else {
+            missing.join(", ")
         }
-        let window = focused().await?;
-        let id = window.id;
-        let app = window.app_id.context("Unknown focused application")?;
-        ensure!(
-            safe_window(&app),
-            "Unsupported or protected focused app. Focus a supported browser or desktop app."
-        );
-        let (cap, label, operation) = match *action {
-            Action::Move(index) => {
-                let from = window.workspace_id;
-                let to = destination(from, index).await?;
-                (
-                    "workspace",
-                    format!("Move to workspace {index}"),
-                    Operation::Move {
-                        window: id,
-                        from,
-                        to,
-                        index,
-                    },
-                )
-            }
-            Action::Scroll(down) | Action::Tab(down) => {
-                ensure!(
-                    browser(&app),
-                    "Focus a supported browser for scrolling or tab navigation"
-                );
-                ensure!(tool("wtype"), "wtype is unavailable");
-                let (cap, label, keys) = match action {
-                    Action::Scroll(true) => ("scroll", "Scroll down", vec!["-k", "Page_Down"]),
-                    Action::Scroll(false) => ("scroll", "Scroll up", vec!["-k", "Page_Up"]),
-                    _ if down => (
-                        "tabs",
-                        "Next tab",
-                        vec!["-M", "ctrl", "-k", "Tab", "-m", "ctrl"],
-                    ),
-                    _ => (
-                        "tabs",
-                        "Previous tab",
-                        vec![
-                            "-M", "ctrl", "-M", "shift", "-k", "Tab", "-m", "shift", "-m", "ctrl",
-                        ],
-                    ),
-                };
-                (cap, label.into(), Operation::Keys { window: id, keys })
-            }
-            _ => unreachable!(),
-        };
-        Ok(Plan {
-            grant: format!("{app}:{cap}"),
-            description: format!("{label} in {app} (window {id})"),
-            operation,
-        })
-    }
-
-    async fn execute(&self, plan: &Plan, permit: Permit<'_>) -> Result<String> {
-        let mut cmd = match &plan.operation {
-            Operation::Github(url) => process("xdg-open", &[url]),
-            Operation::Launch { desktop, directory } => {
-                let mut cmd = process("gio", &["launch", desktop]);
-                if let Some(path) = directory {
-                    cmd.arg(path);
-                }
-                cmd
-            }
-            Operation::Keys { keys, .. } => process("wtype", keys),
-            Operation::Move { window, index, .. } => process(
-                "niri",
-                &[
-                    "msg",
-                    "action",
-                    "move-window-to-workspace",
-                    "--window-id",
-                    &window.to_string(),
-                    &index.to_string(),
-                ],
-            ),
-            Operation::Media { player, command } => {
-                process("playerctl", &["--player", player, command])
-            }
-        };
-        cmd.stdout(Stdio::null());
-        if let Operation::Move { window, .. } | Operation::Keys { window, .. } = plan.operation {
-            let last = focused().await?;
-            let app = plan
-                .grant
-                .split_once(':')
-                .context("Missing app identity")?
-                .0;
-            ensure!(
-                last.id == window && last.app_id.as_deref() == Some(app),
-                "Focus changed before dispatch"
-            );
-            if let Operation::Move { from, .. } = plan.operation {
-                ensure!(last.workspace_id == from, "Source workspace changed");
-            }
-        }
-        let mut child: Child = permit.dispatch(|| Ok(cmd.spawn()?))?;
-        let status = timeout(Duration::from_secs(3), child.wait())
-            .await
-            .context("Dispatched, outcome unknown after timeout")??;
-        ensure!(status.success(), "Desktop tool failed. Outcome unverified.");
-        let verified = match &plan.operation {
-            Operation::Move { window, to, .. } => focused()
-                .await
-                .is_ok_and(|w| w.id == *window && w.workspace_id == *to),
-            Operation::Media {
-                player,
-                command: "play" | "pause",
-            } => {
-                let expected = if matches!(
-                    plan.operation,
-                    Operation::Media {
-                        command: "play",
-                        ..
-                    }
-                ) {
-                    "Playing"
-                } else {
-                    "Paused"
-                };
-                query("playerctl", &["--player", player, "status"])
-                    .await
-                    .is_ok_and(|s| s == expected)
-            }
-            _ => false,
-        };
-        Ok(format!(
-            "{}: {}",
-            if verified {
-                "Verified"
-            } else {
-                "Dispatched, result unverified"
-            },
-            plan.description
-        ))
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn allowlists() {
-        for app in [
-            "kitty",
-            "org.gnome.Terminal",
-            "KeePassXC",
-            "zen;sh",
-            "../../bin/sh",
-            "password-manager",
-        ] {
-            assert!(!safe_window(app));
-            assert!(application(app).is_err());
-        }
-        assert!(browser("app.zen_browser.zen"));
-        assert!(!browser("zen.fake"));
-    }
+    )
 }

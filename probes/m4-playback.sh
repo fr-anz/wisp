@@ -18,7 +18,7 @@ test -S "$runtime/pipewire-0"
 pw-record --target 0 --channels 1 --rate 24000 --format s16 --raw -P 'adapter.auto-port-config = { mode = dsp monitor = false position = preserve }' - > "$runtime/output" &
 rec=$!
 wisp speech contextual
-if wisp ask unknown; then exit 1; fi
+if wisp unknown; then exit 1; fi
 sleep .3
 pw-link pw-play:output_MONO pw-record:input_MONO
 if wisp listen >"$runtime/result" 2>&1; then exit 1; fi

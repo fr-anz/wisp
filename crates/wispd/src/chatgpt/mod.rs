@@ -101,7 +101,7 @@ impl Account {
     async fn access(&mut self) -> Result<&str> {
         self.session
             .as_mut()
-            .context("ChatGPT signed out. Run wisp login or use wisp ask for local commands.")?
+            .context("ChatGPT signed out. Run wisp login.")?
             .access()
             .await
     }
@@ -245,13 +245,19 @@ mod tests {
         }
     }
     #[test]
-    fn payload_is_stateless_and_goal_only() {
-        let body = request("selected", Input::Goal("What is 2 + 2?"));
+    fn stateless_desktop_payload() {
+        let body = request(
+            "selected",
+            Input::Drive {
+                goal: "What is 2 + 2?",
+                png: b"abc",
+            },
+        );
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
         assert_eq!(
             body["input"],
-            json!([{"role":"user","content":"What is 2 + 2?"}])
+            json!([{"role":"user","content":[{"type":"input_text","text":"What is 2 + 2?"},{"type":"input_image","image_url":"data:image/png;base64,YWJj"}]}])
         );
         assert!(body.get("tools").is_none());
         assert!(body.get("previous_response_id").is_none());

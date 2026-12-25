@@ -1,27 +1,20 @@
 # Local development package. Run packaging/arch/build.sh from the checkout.
 pkgname=wisp-local
 pkgver=0.1.0
-pkgrel=10
+pkgrel=11
 pkgdesc='Local desktop control for Niri with optional push-to-talk'
 arch=('x86_64')
 license=('LicenseRef-Unlicensed')
 depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
 optdepends=(
-  'at-spi2-core: accessible browser text and visual button actions'
-  'python-gobject: accessibility and window capture'
-  'gtk3: local crop and desktop review'
-  'python-cairo: desktop pointer preview'
-  'gst-plugins-base-libs: video buffer access'
-  'gst-plugin-pipewire: window capture'
-  'xdg-desktop-portal: window selection'
+  'at-spi2-core: desktop accessibility and password detection'
+  'python-gobject: AT-SPI inspection'
   'libsecret: optional provider key storage'
   'niri: focused window and workspace control'
   'wtype: desktop typing and shortcuts'
   'glib2: launch desktop applications'
-  'xdg-user-dirs: locate Downloads'
-  'xdg-utils: browser sign-in, GitHub search and directory handler lookup'
-  'playerctl: media controls'
+  'xdg-utils: browser sign-in'
   'pipewire-audio: record commands and play spoken replies'
   'espeak-ng: synthesize local voice replies'
   'quickshell: passive mic and desktop control indicators'
@@ -46,6 +39,6 @@ package() {
     cd "wisp-$pkgver"
     install -Dm755 target/release/{wisp,wispd} -t "$pkgdir/usr/bin"
     install -Dm644 ui/overlay.qml "$pkgdir/usr/share/wisp/overlay.qml"
-    install -Dm644 docs/m{1,2,3,4}.md docs/screen.md docs/providers.md docs/drive.md -t "$pkgdir/usr/share/doc/wisp"
+    install -Dm644 docs/m4.md docs/providers.md docs/drive.md -t "$pkgdir/usr/share/doc/wisp"
     install -Dm644 packaging/arch/wispd.service "$pkgdir/usr/lib/systemd/user/wispd.service"
 }
