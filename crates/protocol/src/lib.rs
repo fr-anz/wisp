@@ -37,6 +37,8 @@ pub enum Command {
     Drive { goal: String },
     Login { consent: bool },
     Logout,
+    ReloadProvider,
+    Effort { effort: Option<String> },
     Model { slug: Option<String> },
     AudioSource { source: Option<String> },
     Speech { mode: SpeechMode },
@@ -193,6 +195,35 @@ impl ControlState {
             seq,
         }
     }
+}
+
+/// Read a Wisp settings file without following a final symlink or blocking on a FIFO.
+pub fn read_settings(path: &std::path::Path) -> std::io::Result<String> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::{Error, Read};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(Error::other("Expected a regular settings file"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+pub fn validate_effort(value: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            value,
+            "low" | "medium" | "high" | "max" | "xhigh" | "default" | "none"
+        ),
+        "Choose default, low, medium, high, max or xhigh"
+    );
+    Ok(())
 }
 
 impl Command {

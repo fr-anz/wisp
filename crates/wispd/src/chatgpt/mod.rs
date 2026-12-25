@@ -60,6 +60,7 @@ struct Model {
 
 #[derive(Default)]
 pub struct Account {
+    pub(crate) effort: Option<String>,
     session: Option<auth::Session>,
     models: Vec<Model>,
 }
@@ -126,7 +127,20 @@ impl Account {
             .display_name)
     }
     pub async fn select(&mut self, slug: Option<String>) -> Result<String> {
-        self.model().await?;
+        if slug.is_none() {
+            let previous = std::mem::take(&mut self.models);
+            if let Err(error) = self.model().await {
+                self.models = previous;
+                return Err(error);
+            }
+            if let Some(active) = previous.first()
+                && let Some(i) = self.models.iter().position(|m| m.slug == active.slug)
+            {
+                self.models.swap(0, i);
+            }
+        } else {
+            self.model().await?;
+        }
         if let Some(slug) = slug {
             let index = self
                 .models
@@ -159,17 +173,21 @@ impl Account {
         let model = &self.models.first().context("Model selection expired")?.slug;
         let req = client()?
             .post("https://api.openai.com/v1/responses")
-            .json(&request(model, input))
+            .json(&request(model, input, self.effort.as_deref()))
             .bearer_auth(self.access().await?);
         check()?;
         completed(&bytes(req).await?)
     }
 }
-fn request(model: &str, input: Input<'_>) -> Value {
+fn request(model: &str, input: Input<'_>, effort: Option<&str>) -> Value {
     let mut format = input.schema();
     format["type"] = json!("json_schema");
-    json!({"model":model,"store":false,"stream":true,"instructions":input.instructions(),
-        "input":[{"role":"user","content":input.content(true)}],"text":{"format":format}})
+    let mut body = json!({"model":model,"store":false,"stream":true,"instructions":input.instructions(),
+        "input":[{"role":"user","content":input.content(true)}],"text":{"format":format}});
+    if let Some(value) = effort {
+        body["reasoning"] = json!({"effort":value});
+    }
+    body
 }
 
 fn completed(body: &[u8]) -> Result<Proposal> {
@@ -252,6 +270,19 @@ mod tests {
                 goal: "What is 2 + 2?",
                 png: b"abc",
             },
+            None,
+        );
+        assert!(body.get("reasoning").is_none());
+        assert_eq!(
+            request(
+                "selected",
+                Input::Drive {
+                    goal: "test",
+                    png: b""
+                },
+                Some("high")
+            )["reasoning"],
+            json!({"effort":"high"})
         );
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);

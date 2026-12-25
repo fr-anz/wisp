@@ -7,6 +7,22 @@ fn setup() -> (tempfile::TempDir, Engine) {
     (dir, Engine::new(path).unwrap())
 }
 
+#[test]
+fn settings_writes_replace_links_without_touching_their_targets() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("other");
+    fs::write(&target, "original").unwrap();
+    for name in ["provider.toml", "config.toml"] {
+        let path = dir.path().join(name);
+        symlink(&target, &path).unwrap();
+        assert!(wisp_protocol::read_settings(&path).is_err());
+        Engine::save(&path, &Settings::default()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+    }
+}
+
 #[tokio::test]
 async fn legacy_control_ignored_and_speech_preserved() {
     let dir = tempfile::tempdir().unwrap();
@@ -232,4 +248,128 @@ async fn ptt_toggle_release_and_discard() {
             assert!(reply.contains("Heard: Never mind"));
         }
     }
+}
+
+#[tokio::test]
+async fn provider_changes_are_live_private_and_persistent() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, e) = setup();
+    let path = dir.path().join("provider.toml");
+    let effort = |s: &str| Effort {
+        effort: Some(s.into()),
+    };
+    e.handle(effort("high")).await.unwrap();
+    assert!(
+        Engine::new(dir.path().join("config.toml"))
+            .unwrap()
+            .provider
+            .lock()
+            .await
+            .status()
+            .contains("effort high")
+    );
+    fs::write(&path, "endpoint='https://example.org/v1/chat/completions'\nmodel='first'\nkeyring=true\nvision=true\nmax_tokens=99").unwrap();
+    let token = e.handle(LiveToken).await.unwrap();
+    assert!(e.handle(ReloadProvider).await.unwrap().contains("first"));
+    assert_ne!(token, e.handle(LiveToken).await.unwrap());
+    assert_eq!(
+        e.handle(Model {
+            slug: Some("second".into())
+        })
+        .await
+        .unwrap(),
+        "* second"
+    );
+    assert_eq!(e.handle(effort("low")).await.unwrap(), "effort low");
+    assert!(
+        e.provider
+            .lock()
+            .await
+            .status()
+            .contains("second · vision true · effort low")
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    let saved: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(saved["model"].as_str(), Some("second"));
+    assert_eq!(saved["keyring"].as_bool(), Some(true));
+    assert_eq!(saved["max_tokens"].as_integer(), Some(99));
+    assert_eq!(saved["reasoning_effort"].as_str(), Some("low"));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(e.handle(effort("bogus")).await.is_err());
+    assert!(
+        e.handle(Model {
+            slug: Some("\n".into())
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    e.handle(effort("default")).await.unwrap();
+    assert!(
+        !fs::read_to_string(&path)
+            .unwrap()
+            .contains("reasoning_effort")
+    );
+    fs::write(&path, "invalid").unwrap();
+    assert!(e.handle(ReloadProvider).await.is_err());
+    assert!(e.handle(Model { slug: None }).await.is_err());
+    fs::remove_file(path).unwrap();
+    assert!(
+        e.handle(ReloadProvider)
+            .await
+            .unwrap()
+            .contains("effort high")
+    );
+    e.handle(effort("none")).await.unwrap();
+    assert!(
+        !fs::read_to_string(dir.path().join("config.toml"))
+            .unwrap()
+            .contains("reasoning_effort")
+    );
+}
+
+#[tokio::test]
+async fn compatible_catalog_and_offline_fallback() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (dir, e) = setup();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::write(
+        dir.path().join("provider.toml"),
+        format!(
+            "endpoint='http://{}/api/v1/chat/completions'\nmodel='selected'",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    e.handle(ReloadProvider).await.unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert_eq!(request, "GET /api/v1/models HTTP/1.1\r\n");
+        let body = r#"{"data":[{"id":"other"},{"id":"selected"},{"id":"bad\nname"}]}"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    assert_eq!(
+        e.handle(Model { slug: None }).await.unwrap(),
+        "* selected\n  other"
+    );
+    server.await.unwrap();
+    assert_eq!(e.handle(Model { slug: None }).await.unwrap(), "* selected");
 }

@@ -18,6 +18,7 @@ use wisp_protocol::{Command, ControlState, SpeechMode, SttBackend};
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    reasoning_effort: Option<String>,
     stt: SttBackend,
     audio_source: Option<String>,
     speech: SpeechMode,
@@ -104,12 +105,21 @@ impl Drop for Cleanup<'_> {
 }
 impl Engine {
     pub fn new(path: PathBuf) -> Result<Self> {
-        let provider = Provider::load(&path.with_file_name("provider.toml"));
-        let settings: Settings = match fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s)?,
+        let mut provider = Provider::load(&path.with_file_name("provider.toml"));
+        let mut settings: Settings = match wisp_protocol::read_settings(&path) {
+            Ok(s) => toml::from_str(&s).map_err(|_| anyhow::anyhow!("Invalid config.toml"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e.into()),
         };
+        if let Some(value) = &settings.reasoning_effort {
+            wisp_protocol::validate_effort(value)?;
+            if matches!(value.as_str(), "default" | "none") {
+                settings.reasoning_effort = None;
+            }
+        }
+        if let Provider::ChatGpt(account) = &mut provider {
+            account.effort = settings.reasoning_effort.clone();
+        }
         if let Some(name) = &settings.audio_source {
             voice::validate_source(name)?;
         }
@@ -150,9 +160,13 @@ impl Engine {
             .filter(|s| *s != "default")
     }
 
-    fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    pub(crate) fn save(path: &Path, value: &impl Serialize) -> Result<()> {
         let dir = path.parent().context("Missing config directory")?;
-        fs::create_dir_all(dir)?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         file.write_all(toml::to_string(value)?.as_bytes())?;
         file.as_file().sync_all()?;
@@ -252,6 +266,46 @@ impl Engine {
                 }
             }
             return Ok(message);
+        }
+        if matches!(command, ReloadProvider) {
+            {
+                let mut state = self.state.lock().unwrap();
+                self.invalidate(&mut state);
+                state.memory.clear();
+            }
+            let mut provider = self.provider.lock().await;
+            let next = Provider::load(&self.path.with_file_name("provider.toml"));
+            if !matches!(
+                (&*provider, &next),
+                (Provider::ChatGpt(_), Provider::ChatGpt(_))
+            ) {
+                *provider = next;
+                if let Provider::ChatGpt(account) = &mut *provider {
+                    account.effort = self.state.lock().unwrap().settings.reasoning_effort.clone();
+                }
+            }
+            if let Provider::Disabled(reason) = &*provider {
+                bail!("{reason}");
+            }
+            return Ok(provider.status());
+        }
+        if let Effort { effort } = command {
+            let mut provider = self.provider.lock().await;
+            if let Some(value) = effort {
+                wisp_protocol::validate_effort(&value)?;
+                let effort = (!matches!(value.as_str(), "default" | "none")).then_some(value);
+                if matches!(*provider, Provider::ChatGpt(_)) {
+                    let mut state = self.state.lock().unwrap();
+                    let settings = Settings {
+                        reasoning_effort: effort.clone(),
+                        ..state.settings.clone()
+                    };
+                    Self::save(&self.path, &settings)?;
+                    state.settings = settings;
+                }
+                provider.set_effort(&self.path.with_file_name("provider.toml"), effort)?;
+            }
+            return Ok(format!("effort {}", provider.effort().unwrap_or("default")));
         }
         if matches!(command, Logout) {
             {
@@ -367,6 +421,31 @@ impl Engine {
             let mut state = self.state.lock().unwrap();
             ensure!(state.epoch == epoch, "Cancelled");
             state.talk = None;
+            if live.is_some()
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.root_cause().to_string() == "No speech detected")
+            {
+                self.control.send_modify(|s| {
+                    *s = ControlState {
+                        phase: "listening".into(),
+                        ..ControlState::idle(s.seq + 1)
+                    };
+                });
+                let control = self.control.clone();
+                let seq = control.borrow().seq;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    control.send_if_modified(|s| {
+                        if s.seq != seq {
+                            return false;
+                        }
+                        *s = ControlState::idle(seq + 1);
+                        true
+                    });
+                });
+                return result;
+            }
             let (phase, reply) = match &result {
                 Ok(message) => {
                     let answer = if let Some(turn) = &state.current {
@@ -539,7 +618,13 @@ impl Engine {
         match command {
             Command::Drive { goal } => self.drive(&goal, epoch).await,
             Command::Login { consent } => self.provider.lock().await.login(consent).await,
-            Command::Model { slug } => self.provider.lock().await.select(slug).await,
+            Command::Model { slug } => {
+                self.provider
+                    .lock()
+                    .await
+                    .select(&self.path.with_file_name("provider.toml"), slug)
+                    .await
+            }
             _ => unreachable!("handled before running task"),
         }
     }
