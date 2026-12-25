@@ -145,7 +145,7 @@ Scope {
         }
         property real phase: 0
         NumberAnimation on phase {
-            running: cursor.visible && !cursor.reduced && (cursor.alive || root.controlling) && root.state.phase !== "observing"
+            running: cursor.visible && cursor.alive
             loops: Animation.Infinite
             from: 0; to: 2 * Math.PI; duration: 3400
         }
@@ -153,9 +153,8 @@ Scope {
             anchors.fill: parent
             color: "transparent"
             visible: root.controlling
-            border.width: 2
-            border.color: Qt.tint("#2dd4bf", Qt.alpha("#a78bfa", opacity))
-            opacity: 0.32 + 0.12 * Math.sin(cursor.phase)
+            border.width: 1
+            border.color: "#555eead4"
         }
         Canvas {
             id: trail
@@ -184,13 +183,9 @@ Scope {
                     c.beginPath()
                     c.moveTo(...samples[i-1])
                     c.lineTo(...samples[i])
-                    c.strokeStyle = cursor.accent
-                    c.globalAlpha = t * 0.22
-                    c.lineWidth = 11 * t
-                    c.stroke()
                     c.strokeStyle = cursor.light
                     c.globalAlpha = t * t * 0.9
-                    c.lineWidth = 3.5 * t
+                    c.lineWidth = 2.5 * t
                     c.stroke()
                 }
             }
@@ -213,9 +208,6 @@ Scope {
                 c.lineTo(-10,-6)
                 c.moveTo(0,0)
                 c.lineTo(-10,6)
-                c.lineWidth = 7
-                c.strokeStyle = "#405eead4"
-                c.stroke()
                 c.lineWidth = 1.5
                 c.strokeStyle = "#5eead4"
                 c.stroke()
@@ -224,125 +216,63 @@ Scope {
         Rectangle {
             id: ripple
             visible: tap.running
-            width: 72; height: width; radius: width / 2
+            width: 50; height: width; radius: width / 2
             color: "transparent"
             border.width: 2
             border.color: "#fde68a"
-            Repeater {
-                model: 6
-                Item {
-                    required property int index
-                    anchors.centerIn: parent
-                    rotation: index * 60 + 15
-                    Rectangle { y: -46; width: 2; height: 7; radius: 1; color: "#fff4c2" }
-                }
-            }
         }
         Item {
             id: pointer
             x: cursor.tipX
-            y: cursor.tipY + (cursor.alive ? 3.5 * Math.sin(cursor.phase) : 0)
+            y: cursor.tipY + (cursor.alive ? 2 * Math.sin(cursor.phase) : 0)
             rotation: cursor.arc * Math.max(-22, Math.min(22, (cursor.points[0][0]-cursor.startU)/10))
             Canvas {
-                x: -19; y: -19; width: 60; height: 60
+                x: -8; y: -8; width: 48; height: 52
+                transform: Scale { origin.x: 8; origin.y: 8; xScale: 1 + cursor.level * 0.12; yScale: xScale }
                 readonly property color rim: cursor.accent
                 readonly property color core: cursor.light
                 onRimChanged: requestPaint()
                 onCoreChanged: requestPaint()
-                scale: 1 + cursor.level * 0.2
                 onPaint: {
                     const c = getContext("2d")
                     c.reset()
-                    const halo = c.createRadialGradient(30,30,6,30,30,30)
-                    halo.addColorStop(0, rim)
-                    halo.addColorStop(1, Qt.alpha(rim, 0))
-                    c.fillStyle = halo
-                    c.fillRect(0,0,60,60)
-
-                    // A hooked flame curls back around a white-hot heart.
-                    const flame = c.createRadialGradient(29,34,2,29,34,26)
-                    flame.addColorStop(0, "#f8ffff")
-                    flame.addColorStop(0.48, core)
-                    flame.addColorStop(1, rim)
-                    c.fillStyle = flame
-                    c.beginPath()
-                    c.moveTo(41,3)
-                    c.bezierCurveTo(34,17,52,21,48,36)
-                    c.bezierCurveTo(43,57,10,53,11,32)
-                    c.quadraticCurveTo(11,24,18,18)
-                    c.quadraticCurveTo(16,25,22,27)
-                    c.bezierCurveTo(21,15,34,16,41,3)
-                    c.fill()
-                    c.beginPath()
-                    c.moveTo(35,17)
-                    c.bezierCurveTo(34,25,46,28,41,37)
-                    c.quadraticCurveTo(42,30,32,27)
-                    c.closePath()
-                    c.fillStyle = "#adffffff"
-                    c.fill()
-                }
-            }
-            Repeater {
-                model: 3
-                Rectangle {
-                    required property int index
-                    readonly property real angle: index * 2.1 + (cursor.alive ? cursor.phase : 0)
-                    readonly property real orbit: 23 + 3 * index + cursor.level * 6
-                    x: 10 + orbit * Math.cos(angle)
-                    y: 9 + orbit * Math.sin(angle)
-                    width: 3 + cursor.level * 2; height: width; radius: width/2
-                    color: index === 1 ? cursor.accent : cursor.light
-                }
-            }
-            Canvas {
-                x: -2; y: -2; width: 32; height: 34
-                readonly property color edge: cursor.accent
-                onEdgeChanged: requestPaint()
-                onPaint: {
-                    const c = getContext("2d")
-                    c.reset()
-                    c.translate(2,2)
+                    c.translate(8,8)
+                    // The fine leading point is the hotspot. The body curls away from it.
+                    const flame = c.createRadialGradient(11,13,1,12,14,18)
+                    flame.addColorStop(0, "#ffffff")
+                    flame.addColorStop(0.55, rim)
+                    flame.addColorStop(1, core)
                     c.beginPath()
                     c.moveTo(0,0)
-                    c.lineTo(25,13)
-                    c.lineTo(14,16)
-                    c.lineTo(8,27)
+                    c.bezierCurveTo(10,6,24,3,25,19)
+                    c.quadraticCurveTo(22,15,19,15)
+                    c.bezierCurveTo(25,21,22,29,30,32)
+                    c.bezierCurveTo(16,32,5,24,4,15)
+                    c.quadraticCurveTo(3,6,0,0)
                     c.closePath()
-                    c.lineJoin = "round"
-                    c.lineWidth = 1.6
-                    c.strokeStyle = edge
+                    c.shadowColor = rim
+                    c.shadowBlur = 7
+                    c.fillStyle = flame
+                    c.fill()
+                    c.shadowBlur = 0
+                    c.lineWidth = 1
+                    c.strokeStyle = "#660b0f19"
                     c.stroke()
-                    c.fillStyle = "#0b0f19"
-                    c.fill()
-                    c.beginPath()
-                    c.moveTo(3,3)
-                    c.lineTo(21,12.5)
-                    c.lineTo(14,14.5)
-                    c.fillStyle = "#39465b"
-                    c.fill()
                 }
             }
         }
         component Glass: Rectangle {
             color: "#e80d111a"
             border.color: Qt.alpha(cursor.accent, 0.34)
-            Rectangle {
-                z: -1
-                anchors.fill: parent
-                anchors.margins: -1
-                anchors.topMargin: 2
-                anchors.bottomMargin: -4
-                radius: parent.radius
-                color: "#38040913"
-            }
         }
         Glass {
             id: pill
-            height: 38; radius: height / 2
-            width: Math.min(cursor.width - 12, root.recording ? 164 : label.implicitWidth + (root.busy ? 60 : 32))
+            visible: !root.finished || !root.state.reply
+            height: 46; radius: height / 2
+            width: Math.min(cursor.width - 12, label.implicitWidth + (root.busy ? 72 : 32) + (root.recording ? 37 : 0))
             x: Math.round(Math.max(6, Math.min(cursor.width - width - 6, cursor.tipX - width/2)))
             y: Math.round(Math.max(8, Math.min(cursor.height - height - 8,
-                cursor.tipY >= height + 44 ? cursor.tipY - height - 36 : cursor.tipY + 50)))
+                cursor.tipY >= height + 44 ? cursor.tipY - height - 32 : cursor.tipY + 50)))
             Row {
                 anchors.verticalCenter: parent.verticalCenter
                 x: 16; spacing: 10
@@ -350,7 +280,8 @@ Scope {
                     id: label
                     text: root.activity
                     color: "#f1f5f9"
-                    font.pixelSize: 13
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: 14
                     font.weight: Font.DemiBold
                 }
                 Row {
@@ -373,17 +304,19 @@ Scope {
         }
         Rectangle {
             id: stopHitbox
-            width: root.busy ? 28 : 0
+            width: root.busy ? 36 : 0
             height: width; radius: width / 2
             visible: width > 0
             x: pill.x + pill.width - width - 5
             y: pill.y + 5
             color: mouse.containsMouse ? "#fb7185" : "#22ffffff"
             border.color: "#44ffffff"
-            Rectangle {
+            Text {
                 anchors.centerIn: parent
-                width: 10; height: 10; radius: 2
-                color: "white"
+                text: "Stop"
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                color: mouse.containsMouse ? "#0b0f19" : "#f1f5f9"
             }
             MouseArea {
                 id: mouse
@@ -396,11 +329,11 @@ Scope {
         Glass {
             id: toast
             visible: !glide.running && root.finished && !!root.state.reply && dismiss.running
-            width: Math.min(cursor.width - 16, 340, Math.max(150, reply.implicitWidth + 32, heard.implicitWidth + 32))
-            height: message.height + 24
-            radius: 17
+            width: Math.min(cursor.width - 16, 340, Math.max(64, reply.implicitWidth + 32, heard.implicitWidth + 32))
+            height: Math.max(46, message.height + 24)
+            radius: Math.min(23, height / 2)
             x: Math.max(8, Math.min(cursor.width - width - 8, pill.x + (pill.width-width)/2))
-            y: Math.max(8, pill.y - height - 9)
+            y: Math.max(8, pill.y + pill.height - height)
             Column {
                 id: message
                 anchors.centerIn: parent
