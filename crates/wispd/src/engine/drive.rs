@@ -4,7 +4,7 @@ use super::{Engine, Permit};
 use crate::{
     fastpath,
     linux::{self, atspi::AtspiWorker, niri},
-    provider::{Input, Kind, safe},
+    provider::{InferenceError, Input, Kind, Proposal, safe},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -259,6 +259,20 @@ struct Progress {
     actions: usize,
 }
 impl Progress {
+    fn proposal(&mut self, reply: Result<Proposal>) -> Result<Option<Proposal>> {
+        match reply {
+            Ok(proposal) => Ok(Some(proposal)),
+            Err(error) if matches!(error.downcast_ref(), Some(InferenceError::InvalidReply)) => {
+                self.record(
+                    "",
+                    "rejected",
+                    "Invalid reply. Return JSON matching the requested schema.",
+                )?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
     fn attempt(&mut self, step: &Step) -> Result<()> {
         self.waits = if *step == Step::Wait {
             self.waits + 1
@@ -1026,10 +1040,16 @@ impl Engine {
                         image: Some(("image/jpeg", &jpeg)),
                     },
                     check,
+                    self.cancel.subscribe(),
                 )
-                .await?;
+                .await;
             timing.infer_ms = infer.elapsed().as_millis();
             check()?;
+            let Some(reply) = progress.proposal(reply)? else {
+                session.had_error = true;
+                ensure!(turn < limit, "Stopped after {limit} attempts");
+                continue;
+            };
             match reply.kind {
                 Kind::Answer | Kind::Clarify => {
                     if matches!(reply.kind, Kind::Answer)
@@ -1251,6 +1271,35 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_replies_share_the_unsuccessful_attempt_limit() -> Result<()> {
+        let mut progress = Progress::default();
+        let invalid = || Proposal::parse("private invalid JSON");
+        assert!(progress.proposal(invalid())?.is_none());
+        assert_eq!(progress.history[0]["status"], "rejected");
+        assert!(!progress.history[0].to_string().contains("private"));
+        assert!(
+            progress.history[0]["note"]
+                .as_str()
+                .unwrap()
+                .contains("JSON")
+        );
+        let valid = Proposal::parse(r#"{"kind":"action","text":"wait"}"#);
+        assert_eq!(progress.proposal(valid)?.unwrap().steps(), ["wait"]);
+        assert_eq!(progress.actions, 0);
+        for _ in 0..2 {
+            assert!(progress.proposal(invalid())?.is_none());
+        }
+        let error = progress.proposal(invalid()).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Stopped after four unsuccessful attempts"
+        );
+        assert_eq!(progress.history.len(), 4);
+        assert_eq!(progress.actions, 0);
+        Ok(())
+    }
+
     #[test]
     fn batch_validates_every_action_before_dispatch() {
         let mut actions = vec![

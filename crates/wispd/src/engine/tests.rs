@@ -48,6 +48,22 @@ async fn legacy_control_ignored_and_speech_preserved() {
 }
 
 #[tokio::test]
+async fn stop_interrupts_provider_backoff() -> Result<()> {
+    let (_dir, engine) = setup();
+    let mut cancel = engine.cancel.subscribe();
+    let delay = crate::provider::retry_delay(&mut cancel, std::time::Duration::from_secs(60));
+    tokio::pin!(delay);
+    tokio::select! {
+        biased;
+        _ = &mut delay => panic!("delay finished before Stop"),
+        result = engine.handle(Stop) => { result?; }
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), delay).await?;
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    Ok(())
+}
+
+#[tokio::test]
 async fn stop_invalidates_dispatch() {
     let (_dir, e) = setup();
     let permit = Permit {

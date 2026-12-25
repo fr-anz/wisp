@@ -30,6 +30,44 @@ pub enum Kind {
     Action,
 }
 
+#[derive(Debug)]
+pub(crate) enum InferenceError {
+    InvalidReply,
+    Transient(String),
+}
+
+impl std::fmt::Display for InferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidReply => f.write_str("Invalid provider reply"),
+            Self::Transient(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for InferenceError {}
+
+impl InferenceError {
+    pub fn connection(error: reqwest::Error, message: &str) -> anyhow::Error {
+        // A malformed request (e.g. invalid authorization header) cannot recover.
+        if error.is_builder() {
+            anyhow::anyhow!(
+                "Cannot build provider request. Check provider settings and credentials."
+            )
+        } else {
+            Self::Transient(message.into()).into()
+        }
+    }
+
+    pub fn http(status: reqwest::StatusCode, message: String) -> anyhow::Error {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            Self::Transient(message).into()
+        } else {
+            anyhow::anyhow!(message)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum Input<'a> {
     DriveFrame {
         goal: &'a str,
@@ -86,8 +124,7 @@ impl Proposal {
         }
     }
     pub fn parse(raw: &str) -> Result<Self> {
-        let mut step: Self =
-            serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("Invalid provider proposal"))?;
+        let mut step: Self = serde_json::from_str(raw).map_err(|_| InferenceError::InvalidReply)?;
         ensure!(step.actions.len() <= 6, "Too many provider actions");
         if !step.text.is_empty() || step.actions.is_empty() {
             ensure!(safe(&step.text, 4096), "Unsafe or oversized provider text");
@@ -264,21 +301,26 @@ impl Compatible {
         let mut res = req
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("Provider connection failed"))?;
-        ensure!(
-            res.status() == 200,
-            "Provider rejected request (HTTP {})",
-            res.status()
-        );
+            .map_err(|error| InferenceError::connection(error, "Provider connection failed"))?;
+        if res.status() != 200 {
+            return Err(InferenceError::http(
+                res.status(),
+                format!("Provider rejected request (HTTP {})", res.status()),
+            ));
+        }
         let mut body = vec![];
-        while let Some(chunk) = res.chunk().await? {
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|_| InferenceError::Transient("Provider response interrupted".into()))?
+        {
             ensure!(
                 body.len() + chunk.len() <= 2_097_152,
-                "Provider reply too large"
+                InferenceError::InvalidReply
             );
             body.extend_from_slice(&chunk);
         }
-        parse_completion(&body)
+        parse_completion(&body).map_err(|_| InferenceError::InvalidReply.into())
     }
 }
 fn parse_completion(body: &[u8]) -> Result<Proposal> {
@@ -431,13 +473,38 @@ impl Provider {
     pub async fn infer(
         &mut self,
         input: Input<'_>,
-        check: impl FnOnce() -> Result<()>,
+        check: impl Fn() -> Result<()>,
+        mut cancel: tokio::sync::watch::Receiver<u64>,
     ) -> Result<Proposal> {
-        match self {
-            Self::ChatGpt(a) => a.infer(input, check).await,
-            Self::Compatible(c) => c.infer(input, check).await,
-            Self::Disabled(reason) => bail!("{reason}"),
+        // Only repeat inference on the same frame. Desktop dispatch is outside this loop.
+        let mut delays = [250, 500].into_iter();
+        loop {
+            check()?;
+            let result = match self {
+                Self::ChatGpt(a) => a.infer(input, &check).await,
+                Self::Compatible(c) => c.infer(input, &check).await,
+                Self::Disabled(reason) => bail!("{reason}"),
+            };
+            let Err(error) = &result else { return result };
+            if !matches!(error.downcast_ref(), Some(InferenceError::Transient(_))) {
+                return result;
+            }
+            let Some(ms) = delays.next() else {
+                return result;
+            };
+            retry_delay(&mut cancel, Duration::from_millis(ms)).await?;
         }
+    }
+}
+
+pub(crate) async fn retry_delay(
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+    delay: Duration,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => bail!("Cancelled"),
+        _ = tokio::time::sleep(delay) => Ok(()),
     }
 }
 
@@ -519,6 +586,76 @@ mod tests {
             max_tokens: None,
         }
     }
+    // Each status represents one expected request. Zero drops the connection.
+    async fn scripted_inference(statuses: &[u16]) -> Result<Proposal> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut provider = Provider::Compatible(Compatible::new(config(&format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr()?
+        )))?);
+        let server = async {
+            let mut first = None;
+            for status in statuses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut conn = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(conn.read_line(&mut headers).await.unwrap() > 0);
+                }
+                let len = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut request = vec![0; len];
+                conn.read_exact(&mut request).await.unwrap();
+                assert_eq!(first.get_or_insert_with(|| request.clone()), &request);
+                if *status == 0 {
+                    continue;
+                }
+                let body = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"kind\":\"answer\",\"text\":\"done\"}"}}]}"#;
+                let response = format!(
+                    "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let (stop, cancel) = tokio::sync::watch::channel(0);
+        let client = provider.infer(
+            Input::Drive {
+                goal: "test",
+                png: &[],
+            },
+            || Ok(()),
+            cancel,
+        );
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("unexpected number of inference requests");
+        drop(stop);
+        result
+    }
+
+    #[tokio::test]
+    async fn retries_transient_failures_only() {
+        for statuses in [&[429, 503, 200][..], &[0, 200]] {
+            assert_eq!(scripted_inference(statuses).await.unwrap().text, "done");
+        }
+        for statuses in [&[503, 429, 500][..], &[401], &[403], &[400]] {
+            let error = scripted_inference(statuses).await.err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&statuses.last().unwrap().to_string())
+            );
+        }
+    }
+
     #[tokio::test]
     async fn catalog_and_inference_share_connection_and_cached_key() -> Result<()> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};

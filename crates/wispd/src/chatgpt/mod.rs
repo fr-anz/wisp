@@ -1,4 +1,4 @@
-use crate::provider::{Input, Proposal, safe};
+use crate::provider::{InferenceError, Input, Proposal, safe};
 mod auth;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, RequestBuilder, redirect::Policy};
@@ -21,16 +21,22 @@ fn client() -> Result<Client> {
 }
 
 async fn send(req: RequestBuilder) -> Result<reqwest::Response> {
-    let res = req
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("Cannot reach OpenAI. Check your connection."))?;
+    let res = req.send().await.map_err(|error| {
+        InferenceError::connection(error, "Cannot reach OpenAI. Check your connection.")
+    })?;
     match res.status().as_u16() {
         200 => (),
         401 => bail!("ChatGPT session expired or rejected. Run wisp login"),
         403 => bail!("ChatGPT plan or workspace does not permit this request"),
-        429 => bail!("ChatGPT usage limit reached. Try again later."),
-        code => bail!("OpenAI rejected the request (HTTP {code})"),
+        429 => bail!(InferenceError::Transient(
+            "ChatGPT usage limit reached. Try again later.".into()
+        )),
+        code => {
+            return Err(InferenceError::http(
+                res.status(),
+                format!("OpenAI rejected the request (HTTP {code})"),
+            ));
+        }
     }
     Ok(res)
 }
@@ -239,7 +245,7 @@ impl Account {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| anyhow::anyhow!("OpenAI response interrupted"))?
+            .map_err(|_| InferenceError::Transient("OpenAI response interrupted".into()))?
         {
             stream.push(&chunk, &mut on_delta)?;
             if stream.done {
@@ -281,7 +287,7 @@ struct ResponseStream {
 impl ResponseStream {
     fn push(&mut self, chunk: &[u8], on_delta: &mut impl FnMut(&str)) -> Result<()> {
         self.received += chunk.len();
-        ensure!(self.received <= 2_097_152, "OpenAI reply too large");
+        ensure!(self.received <= 2_097_152, InferenceError::InvalidReply);
         for part in chunk.split_inclusive(|b| *b == b'\n') {
             if self.done {
                 break;
@@ -299,12 +305,13 @@ impl ResponseStream {
         if !self.line.is_empty() {
             self.parse_line(on_delta)?;
         }
-        self.output
-            .context("ChatGPT stream ended before completion")
+        self.output.context(InferenceError::Transient(
+            "ChatGPT stream ended before completion".into(),
+        ))
     }
 
     fn parse_line(&mut self, on_delta: &mut impl FnMut(&str)) -> Result<()> {
-        let line = std::str::from_utf8(&self.line)?;
+        let line = std::str::from_utf8(&self.line).map_err(|_| InferenceError::InvalidReply)?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             return Ok(());
         };
@@ -312,47 +319,56 @@ impl ResponseStream {
             self.done = true;
             return Ok(());
         }
-        let event: Value = serde_json::from_str(data).context("Invalid ChatGPT stream")?;
+        let event: Value = serde_json::from_str(data).map_err(|_| InferenceError::InvalidReply)?;
         match event["type"].as_str() {
-            Some("error" | "response.failed" | "response.incomplete") => {
+            Some("error" | "response.failed") => {
                 bail!("ChatGPT did not complete the response")
             }
+            Some("response.incomplete") => bail!(InferenceError::InvalidReply),
             Some("response.output_text.delta") => {
-                ensure!(self.output.is_none(), "Unexpected delta after completion");
-                on_delta(event["delta"].as_str().context("Missing text delta")?);
+                ensure!(self.output.is_none(), InferenceError::InvalidReply);
+                on_delta(
+                    event["delta"]
+                        .as_str()
+                        .context(InferenceError::InvalidReply)?,
+                );
             }
             Some("response.completed") => {
-                let response = &event["response"];
-                ensure!(
-                    self.output.is_none() && response["status"] == "completed",
-                    "Unexpected completion"
+                self.output = Some(
+                    self.completion(&event)
+                        .map_err(|_| InferenceError::InvalidReply)?,
                 );
-                let items = response["output"]
-                    .as_array()
-                    .context("Missing response output")?;
-                let mut messages = items.iter().filter(|i| i["type"] != "reasoning");
-                let msg = messages.next().context("Missing assistant message")?;
-                ensure!(
-                    messages.next().is_none()
-                        && msg["type"] == "message"
-                        && msg["role"] == "assistant",
-                    "Unexpected tool or multiple messages"
-                );
-                let content = msg["content"].as_array().context("Missing response text")?;
-                ensure!(
-                    content.len() == 1 && content[0]["type"] == "output_text",
-                    "ChatGPT declined or returned multiple outputs"
-                );
-                let raw = content[0]["text"].as_str().context("Missing text")?;
-                let id = response["id"]
-                    .as_str()
-                    .filter(|id| safe(id, 256))
-                    .map(str::to_owned);
-                self.output = Some((Proposal::parse(raw)?, id));
             }
             _ => (),
         }
         Ok(())
+    }
+    fn completion(&self, event: &Value) -> Result<(Proposal, Option<String>)> {
+        let response = &event["response"];
+        ensure!(
+            self.output.is_none() && response["status"] == "completed",
+            "Unexpected completion"
+        );
+        let items = response["output"]
+            .as_array()
+            .context("Missing response output")?;
+        let mut messages = items.iter().filter(|i| i["type"] != "reasoning");
+        let msg = messages.next().context("Missing assistant message")?;
+        ensure!(
+            messages.next().is_none() && msg["type"] == "message" && msg["role"] == "assistant",
+            "Unexpected tool or multiple messages"
+        );
+        let content = msg["content"].as_array().context("Missing response text")?;
+        ensure!(
+            content.len() == 1 && content[0]["type"] == "output_text",
+            "ChatGPT declined or returned multiple outputs"
+        );
+        let raw = content[0]["text"].as_str().context("Missing text")?;
+        let id = response["id"]
+            .as_str()
+            .filter(|id| safe(id, 256))
+            .map(str::to_owned);
+        Ok((Proposal::parse(raw)?, id))
     }
 }
 
@@ -403,6 +419,23 @@ mod tests {
         })
         .await??;
         Ok(())
+    }
+
+    #[test]
+    fn malformed_completion_and_dropped_stream_are_distinct() {
+        for data in [event("private invalid text"), "data: {".into()] {
+            let error = completed(data.as_bytes()).err().unwrap();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(InferenceError::InvalidReply)
+            ));
+            assert!(!error.to_string().contains("private"));
+        }
+        let error = completed(b"").err().unwrap();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(InferenceError::Transient(_))
+        ));
     }
 
     #[test]
