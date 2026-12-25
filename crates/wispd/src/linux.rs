@@ -88,6 +88,18 @@ fn data_dirs() -> Vec<PathBuf> {
         .collect();
     dirs
 }
+pub(crate) fn startup_wm_class(path: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut lines = contents.lines().map(str::trim);
+    lines.find(|line| *line == "[Desktop Entry]")?;
+    lines
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "StartupWMClass")
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 pub(crate) fn desktop_named(name: &str) -> Result<(String, String)> {
     for dir in data_dirs() {
         let Ok(entries) = std::fs::read_dir(dir.join("applications")) else {

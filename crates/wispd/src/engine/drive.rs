@@ -67,6 +67,30 @@ fn blocked(app: &str) -> bool {
             | "org.gnome.world.secrets"
     )
 }
+struct LaunchTarget {
+    id: String,
+    wm_class: Option<String>,
+}
+
+impl LaunchTarget {
+    fn from_entry((id, path): (String, String)) -> Self {
+        Self {
+            id,
+            wm_class: linux::startup_wm_class(&path),
+        }
+    }
+
+    fn verified(&self, app: &str, focus: Option<&Window>) -> bool {
+        // Single-instance apps can reuse the window that already has focus.
+        focus.is_some_and(|window| {
+            let matches = |id: &str| id.eq_ignore_ascii_case(&window.app_id);
+            matches(&self.id)
+                || self.wm_class.as_deref().is_some_and(matches)
+                || linux::application(app).is_ok_and(|ids| ids.iter().copied().any(matches))
+        })
+    }
+}
+
 fn launch_entry(app: &str) -> Result<(String, String)> {
     let id = app.strip_suffix(".desktop").unwrap_or(app);
     ensure!(!blocked(id), "Password manager blocked");
@@ -1162,18 +1186,12 @@ impl Engine {
             }
             indicator.update("observing", number, None);
             let observing = Instant::now();
-            let expected = launch.map(|(id, _)| id);
+            let expected = launch.map(LaunchTarget::from_entry);
             let verified = |focus: Option<&Window>| match &step {
                 Step::Focus(id) => focus.is_some_and(|w| w.id == *id),
-                Step::Launch(app) => focus.is_some_and(|w| {
-                    Some(w.id) != target
-                        && (expected
-                            .as_ref()
-                            .is_some_and(|id| id.eq_ignore_ascii_case(&w.app_id))
-                            || linux::application(app).is_ok_and(|ids| {
-                                ids.iter().any(|id| id.eq_ignore_ascii_case(&w.app_id))
-                            }))
-                }),
+                Step::Launch(app) => expected
+                    .as_ref()
+                    .is_some_and(|target| target.verified(app, focus)),
                 _ => true,
             };
             let (next, pixels) = if matches!(step, Step::Launch(_) | Step::Focus(_)) {
@@ -1396,9 +1414,8 @@ mod tests {
         assert_eq!(shown[0]["center"], json!([20, 60]));
         assert!(shown[1]["center"].is_null());
     }
-    #[test]
-    fn input_requires_current_context() {
-        let mut scene = Scene {
+    fn focused_scene() -> Scene {
+        Scene {
             workspace: 1,
             windows: vec![Window {
                 id: 8,
@@ -1411,7 +1428,41 @@ mod tests {
             }],
             access: Access::default(),
             outputs: json!({}),
+        }
+    }
+
+    #[test]
+    fn launch_accepts_already_focused_window_on_first_check() {
+        let scene = focused_scene();
+        let target = LaunchTarget {
+            id: "zen".into(),
+            wm_class: None,
         };
+        assert!(target.verified("zen", scene.focus()));
+        assert!(!target.verified("zen", None));
+    }
+
+    #[test]
+    fn launch_matches_startup_wm_class_from_desktop_entry() {
+        let mut scene = focused_scene();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "[Desktop Entry]\nName=Example\nStartupWMClass=Zen\n[Desktop Action New]\nStartupWMClass=Other\n",
+        )
+        .unwrap();
+        let target = LaunchTarget::from_entry((
+            "org.example.App".into(),
+            file.path().to_str().unwrap().into(),
+        ));
+        assert!(target.verified("Example", scene.focus()));
+        scene.windows[0].app_id = "Other".into();
+        assert!(!target.verified("Example", scene.focus()));
+    }
+
+    #[test]
+    fn input_requires_current_context() {
+        let mut scene = focused_scene();
         assert!(scene.validate(&Step::Focus(8)).is_err());
         assert!(scene.validate(&Step::Focus(7)).is_err());
         assert!(scene.validate(&Step::Text("a".into())).is_ok());
