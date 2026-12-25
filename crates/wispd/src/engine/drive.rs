@@ -2,7 +2,8 @@
 mod wayland;
 use super::{Engine, Permit};
 use crate::{
-    linux,
+    fastpath,
+    linux::{self, atspi::AtspiWorker, niri},
     provider::{Input, Kind, safe},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -12,9 +13,11 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
-    time::{sleep, timeout},
+    sync::Mutex as AsyncMutex,
+    time::{Instant, sleep, timeout, timeout_at},
 };
-use wayland::{Frame, Mouse, Stream};
+pub(super) use wayland::Frame;
+use wayland::{Keyboard, Mouse, Stream};
 use wisp_protocol::ControlState;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
@@ -202,6 +205,22 @@ struct Access {
 }
 
 impl Access {
+    fn from_value(value: Value) -> Result<Self> {
+        ensure!(
+            value.get("sensitive").and_then(Value::as_bool) != Some(true),
+            "Close sensitive fields before desktop control"
+        );
+        let mut access: Self = serde_json::from_value(value).unwrap_or_default();
+        for control in &mut access.controls {
+            control.center = control
+                .bounds
+                .map(|[x, y, u, v]| [x.midpoint(u), y.midpoint(v)]);
+        }
+        access.controls.sort_by_key(|c| c.bounds.is_none());
+        Ok(access)
+    }
+
+    #[cfg(test)]
     fn inspect(code: Option<i32>, data: &[u8]) -> Result<Self> {
         ensure!(
             code != Some(10),
@@ -310,14 +329,66 @@ struct Window {
     layout: Value,
 }
 #[derive(PartialEq)]
-struct Scene {
+pub(super) struct Scene {
     workspace: u64,
     windows: Vec<Window>,
     access: Access,
     outputs: Value,
 }
 impl Scene {
-    async fn read() -> Result<Self> {
+    fn workspace_windows(all: Vec<Value>, workspace: u64) -> Result<Vec<Window>> {
+        let mut windows = all
+            .into_iter()
+            .filter(|v| v["workspace_id"] == workspace)
+            .map(|mut v| {
+                for key in ["app_id", "title"] {
+                    if v[key].is_null() {
+                        v[key] = json!("");
+                    }
+                }
+                if v["pid"].is_null() {
+                    v["pid"] = json!(0);
+                }
+                serde_json::from_value::<Window>(v)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Unidentified workspace window")?;
+        windows.sort_by_key(|w| w.id);
+        ensure!(
+            !windows.iter().any(|w| blocked(&w.app_id)),
+            "Password manager on active workspace"
+        );
+        Ok(windows)
+    }
+
+    async fn active_windows() -> Result<(u64, Vec<Window>)> {
+        let raw = linux::query("niri", &["msg", "-j", "windows"]).await?;
+        let all: Vec<Value> = serde_json::from_str(&raw)?;
+        let workspace = match all
+            .iter()
+            .find(|w| w["is_focused"] == true)
+            .and_then(|w| w["workspace_id"].as_u64())
+        {
+            Some(id) => id,
+            None => {
+                // Empty workspaces have no focused window to identify them.
+                let raw = linux::query("niri", &["msg", "-j", "workspaces"]).await?;
+                serde_json::from_str::<Vec<Value>>(&raw)?
+                    .iter()
+                    .find(|w| w["is_focused"] == true)
+                    .and_then(|w| w["id"].as_u64())
+                    .context("No active workspace")?
+            }
+        };
+        Ok((workspace, Self::workspace_windows(all, workspace)?))
+    }
+
+    async fn quick_check(&self) -> Result<bool> {
+        let (workspace, windows) = Self::active_windows().await?;
+        Ok(workspace == self.workspace && windows == self.windows)
+    }
+
+    async fn read_with(atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
         let (overview, outputs, all, workspaces) = tokio::try_join!(
             linux::query("niri", &["msg", "-j", "overview-state"]),
             linux::query("niri", &["msg", "-j", "outputs"]),
@@ -347,42 +418,15 @@ impl Scene {
             .find(|w| w["is_focused"] == true)
             .and_then(|w| w["id"].as_u64())
             .context("No active workspace")?;
-        let mut windows = all
-            .into_iter()
-            .filter(|v| v["workspace_id"] == workspace)
-            .map(|mut v| {
-                for key in ["app_id", "title"] {
-                    if v[key].is_null() {
-                        v[key] = json!("");
-                    }
-                }
-                if v["pid"].is_null() {
-                    v["pid"] = json!(0);
-                }
-                serde_json::from_value::<Window>(v)
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Unidentified workspace window")?;
-        windows.sort_by_key(|w| w.id);
-        ensure!(
-            !windows.iter().any(|w| blocked(&w.app_id)),
-            "Password manager on active workspace"
-        );
-        let inspect = async {
-            let mut child = helper(include_str!("drive/context.py"))?;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&serde_json::to_vec(
-                    &json!({"windows":windows,"output":active[0]["logical"]}),
-                )?)
-                .await?;
-            Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+        let windows = Self::workspace_windows(all, workspace)?;
+        let query = json!({"windows": windows, "output": active[0]["logical"]});
+        let reply = {
+            let mut worker = atspi.lock().await;
+            worker.query(&query).await
         };
-        let access = match timeout(Duration::from_secs(4), inspect).await {
-            Ok(Ok(out)) => Access::inspect(out.status.code(), &out.stdout)?,
-            _ => Access::default(),
+        let access = match reply {
+            Ok(value) => Access::from_value(value)?,
+            Err(_) => Access::default(),
         };
         Ok(Self {
             workspace,
@@ -438,15 +482,29 @@ impl Scene {
         Ok(())
     }
 }
-fn helper(script: &str) -> Result<tokio::process::Child> {
-    Command::new("/usr/bin/python3")
-        .args(["-I", "-c", script])
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Python and PyGObject required")
+trait FrameSource {
+    fn next_frame(&mut self) -> impl Future<Output = Result<Arc<Frame>>> + Send;
+}
+impl FrameSource for Stream {
+    async fn next_frame(&mut self) -> Result<Arc<Frame>> {
+        self.fresh().await
+    }
+}
+
+pub(super) async fn read_scene_for_live(atspi: &AsyncMutex<AtspiWorker>) -> Result<Scene> {
+    Scene::read_with(atspi).await
+}
+
+pub(super) fn output_flipped(scene: &Scene) -> bool {
+    scene.outputs["winit"]["logical"]["transform"] == "Flipped180"
+}
+
+pub(super) fn start_stream(flip_y: bool) -> Result<Stream> {
+    Stream::start(flip_y)
+}
+
+pub(super) fn frames_differ(a: &Frame, b: &Frame) -> bool {
+    a.size != b.size || pixel_change(&a.rgb, &b.rgb, 0.001)
 }
 
 struct Observation {
@@ -454,21 +512,19 @@ struct Observation {
     frame: Arc<Frame>,
 }
 impl Observation {
-    async fn read(stream: &mut Stream) -> Result<Self> {
-        Self::capture(stream, Scene::read().await?).await
+    async fn read(stream: &mut Stream, atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
+        Self::capture(stream, Scene::read_with(atspi).await?).await
     }
     async fn capture(stream: &mut Stream, scene: Scene) -> Result<Self> {
         let frame = stream.fresh().await?;
         ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
         Ok(Self { scene, frame })
     }
-    fn same(&self, other: &Self, step: &Step) -> bool {
-        self.scene.same_target(&other.scene)
-            && self.scene.access == other.scene.access
-            && self.frame.size == other.frame.size
-            && !pixel_change(
+    fn reacted(&self, frame: &Frame, step: &Step) -> bool {
+        self.frame.size != frame.size
+            || pixel_change(
                 &self.frame.rgb,
-                &other.frame.rgb,
+                &frame.rgb,
                 if matches!(step, Step::Text(_) | Step::Submit(_)) {
                     0.00018
                 } else {
@@ -476,7 +532,76 @@ impl Observation {
                 },
             )
     }
+
+    async fn wait_for_visual_settle(
+        &self,
+        source: &mut impl FrameSource,
+        step: &Step,
+    ) -> Result<Option<(Arc<Frame>, bool)>> {
+        let deadline = Instant::now() + step.settle_budget();
+        let mut last = None;
+        while Instant::now() < deadline {
+            let Ok(frame) = timeout_at(deadline, source.next_frame()).await else {
+                break;
+            };
+            let frame = frame?;
+            ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
+            if self.reacted(&frame, step) {
+                return Ok(Some((frame, true)));
+            }
+            last = Some(frame);
+        }
+        Ok(last.map(|frame| (frame, false)))
+    }
 }
+
+impl Step {
+    fn settle_budget(&self) -> Duration {
+        Duration::from_millis(if matches!(self, Self::Move(..)) {
+            80
+        } else {
+            220
+        })
+    }
+
+    fn batch(actions: &[String]) -> Result<Vec<Self>> {
+        ensure!(
+            (1..=6).contains(&actions.len()),
+            "Expected one to six actions"
+        );
+        actions.iter().map(|raw| Self::parse(raw)).collect()
+    }
+}
+
+#[derive(Default)]
+struct StepTiming {
+    observe_ms: u128,
+    encode_ms: u128,
+    infer_ms: u128,
+    act_ms: u128,
+}
+impl Drop for StepTiming {
+    fn drop(&mut self) {
+        if std::env::var("WISP_PROFILE").as_deref() == Ok("1") {
+            eprintln!(
+                "drive observe_ms={} encode_ms={} infer_ms={} act_ms={}",
+                self.observe_ms, self.encode_ms, self.infer_ms, self.act_ms
+            );
+        }
+    }
+}
+
+struct DriveSession {
+    stream: Stream,
+    current: Observation,
+    pointer: Option<Mouse>,
+    keyboard: Option<Keyboard>,
+    last_point: Option<[u32; 2]>,
+    progress: Progress,
+    executed: Vec<String>,
+    had_error: bool,
+}
+
 fn pixel_change(a: &[u8], b: &[u8], ratio: f64) -> bool {
     if a.len() != b.len() {
         return true;
@@ -510,6 +635,7 @@ impl Engine {
         epoch: u64,
         launch: Option<&str>,
         pointer: &mut Option<Mouse>,
+        keyboard: &mut Option<Keyboard>,
     ) -> Result<()> {
         let permit = || Permit {
             state: &self.state,
@@ -517,55 +643,80 @@ impl Engine {
         };
         match step {
             Step::Wait => sleep(Duration::from_secs(1)).await,
-            Step::Launch(_)
-            | Step::Workspace(_)
-            | Step::Focus(_)
-            | Step::Text(_)
-            | Step::Submit(_)
-            | Step::Key(_) => {
-                let mut cmd = match step {
-                    Step::Launch(_) => {
-                        let mut cmd = Command::new("gio");
-                        cmd.args(["launch", launch.context("Missing desktop file")?]);
-                        cmd
+            Step::Workspace(n) => {
+                permit().dispatch(|| Ok(()))?;
+                niri::focus_workspace(*n).await?;
+            }
+            Step::Focus(id) => {
+                permit().dispatch(|| Ok(()))?;
+                niri::focus_window(*id).await?;
+            }
+            Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
+                let native_ok = permit().dispatch(|| {
+                    if keyboard.is_none() {
+                        *keyboard = Keyboard::open().ok();
                     }
-                    Step::Workspace(n) => {
-                        let mut cmd = Command::new("niri");
-                        cmd.args(["msg", "action", "focus-workspace", &n.to_string()]);
-                        cmd
-                    }
-                    Step::Focus(id) => {
-                        let mut cmd = Command::new("niri");
-                        cmd.args(["msg", "action", "focus-window", "--id", &id.to_string()]);
-                        cmd
-                    }
-                    Step::Text(_) | Step::Submit(_) => {
-                        let mut cmd = Command::new("wtype");
-                        cmd.arg("-").stdin(Stdio::piped());
-                        if matches!(step, Step::Submit(_)) {
-                            cmd.args(["-k", "Return"]);
+                    let Some(kb) = keyboard.as_ref() else {
+                        return Ok(false);
+                    };
+                    let res = match step {
+                        Step::Text(text) => kb.type_text(text),
+                        Step::Submit(text) => {
+                            kb.type_text(text).and_then(|()| kb.key_combo("Return"))
                         }
-                        cmd
+                        Step::Key(key) => kb.key_combo(key),
+                        _ => unreachable!(),
+                    };
+                    if res.is_err() {
+                        *keyboard = None;
+                        return Ok(false);
                     }
-                    Step::Key(key) => {
-                        let mut cmd = Command::new("wtype");
-                        cmd.args(key_args(key));
-                        cmd
+                    Ok(true)
+                })?;
+                if !native_ok {
+                    let mut cmd = match step {
+                        Step::Text(_) | Step::Submit(_) => {
+                            let mut cmd = Command::new("wtype");
+                            cmd.arg("-").stdin(Stdio::piped());
+                            if matches!(step, Step::Submit(_)) {
+                                cmd.args(["-k", "Return"]);
+                            }
+                            cmd
+                        }
+                        Step::Key(key) => {
+                            let mut cmd = Command::new("wtype");
+                            cmd.args(key_args(key));
+                            cmd
+                        }
+                        _ => unreachable!(),
+                    };
+                    cmd.kill_on_drop(true)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let mut child = permit().dispatch(|| Ok(cmd.spawn()?))?;
+                    if let Step::Text(text) | Step::Submit(text) = step {
+                        child
+                            .stdin
+                            .take()
+                            .unwrap()
+                            .write_all(text.as_bytes())
+                            .await?;
                     }
-                    _ => unreachable!(),
-                };
-                cmd.kill_on_drop(true)
+                    ensure!(
+                        timeout(Duration::from_secs(4), child.wait())
+                            .await??
+                            .success(),
+                        "Desktop input failed"
+                    );
+                }
+            }
+            Step::Launch(_) => {
+                let mut cmd = Command::new("gio");
+                cmd.args(["launch", launch.context("Missing desktop file")?])
+                    .kill_on_drop(true)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 let mut child = permit().dispatch(|| Ok(cmd.spawn()?))?;
-                if let Step::Text(text) | Step::Submit(text) = step {
-                    child
-                        .stdin
-                        .take()
-                        .unwrap()
-                        .write_all(text.as_bytes())
-                        .await?;
-                }
                 ensure!(
                     timeout(Duration::from_secs(4), child.wait())
                         .await??
@@ -579,8 +730,6 @@ impl Engine {
                     None => Mouse::open()?,
                 };
                 let [x, y] = step.points()[0];
-                // Let the HUD arrive before moving the virtual pointer once.
-                sleep(Duration::from_millis(180)).await;
                 // Only retry positioning. Replaying a click or scroll could duplicate input.
                 permit().dispatch(|| {
                     if mouse.motion(x, y).is_err() {
@@ -606,14 +755,13 @@ impl Engine {
                     Step::Drag(_, _, u, v) => {
                         permit().dispatch(|| mouse.button(0x110, true))?;
                         let mut held = Held(Some(&mouse));
-                        // Match the brief pickup pause in the overlay.
-                        sleep(Duration::from_millis(65)).await;
-                        for i in 1..=20 {
-                            sleep(Duration::from_millis(16)).await;
+                        sleep(Duration::from_millis(30)).await;
+                        for i in 1..=10 {
+                            sleep(Duration::from_millis(10)).await;
                             permit().dispatch(|| {
                                 mouse.motion(
-                                    (x * (20 - i) + u * i) / 20,
-                                    (y * (20 - i) + v * i) / 20,
+                                    (x * (10 - i) + u * i) / 10,
+                                    (y * (10 - i) + v * i) / 10,
                                 )
                             })?;
                         }
@@ -629,11 +777,37 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) async fn execute_live_tool_step(
+        &self,
+        raw: &str,
+        epoch: u64,
+        pointer: &mut Option<Mouse>,
+        keyboard: &mut Option<Keyboard>,
+    ) -> Result<String> {
+        let scene = Scene::read_with(&self.atspi).await?;
+        let step = Step::parse(raw)?;
+        scene.validate(&step)?;
+        let launch = match &step {
+            Step::Launch(app) => Some(launch_entry(app)?),
+            _ => None,
+        };
+        self.dispatch_step(
+            &step,
+            epoch,
+            launch.as_ref().map(|(_, path)| path.as_str()),
+            pointer,
+            keyboard,
+        )
+        .await?;
+        Ok(format!("Executed {}", step.label()))
+    }
+
     pub(super) async fn drive(&self, goal: &str, epoch: u64) -> Result<String> {
         ensure!(safe(goal, 1024), "Expected a plain text goal");
-        let mut provider = self.provider.lock().await;
-        let initial = Scene::read().await?;
-        let model = provider.vision_model().await?;
+        let started = Instant::now();
+        let initial = Scene::read_with(&self.atspi).await?;
+        let initial_ms = started.elapsed().as_millis();
+        let initial_app = initial.focus().map(|w| w.app_id.clone());
         let check = || {
             ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
             Ok(())
@@ -657,27 +831,181 @@ impl Engine {
             });
         }
         let indicator = Controlling(&self.control);
-        // Let the passive indicator map before taking the reference image.
-        sleep(Duration::from_millis(80)).await;
         check()?;
+
+        // Tier 5: 0-LLM deterministic local fast-path router + fuzzy AT-SPI clicker.
+        let win_info: Vec<fastpath::WindowInfo> = initial
+            .windows
+            .iter()
+            .map(|w| fastpath::WindowInfo {
+                id: w.id,
+                app_id: w.app_id.clone(),
+                title: w.title.clone(),
+                is_focused: w.is_focused,
+            })
+            .collect();
+        let ctrl_info: Vec<fastpath::ControlInfo> = initial
+            .access
+            .controls
+            .iter()
+            .map(|c| fastpath::ControlInfo {
+                name: c.name.clone(),
+                role: c.role.clone(),
+                focused: c.focused,
+                center: c.center,
+            })
+            .collect();
+        if let Some(plan) = fastpath::resolve(goal, &win_info, &ctrl_info) {
+            let mut pointer = None;
+            let mut keyboard = None;
+            let mut executed = 0usize;
+            let mut ok = true;
+            for action in &plan.actions {
+                let raw = action.to_command();
+                let Ok(step) = Step::parse(&raw) else {
+                    ok = false;
+                    break;
+                };
+                if initial.validate(&step).is_err() {
+                    ok = false;
+                    break;
+                }
+                let launch = match &step {
+                    Step::Launch(app) => match launch_entry(app) {
+                        Ok(entry) => Some(entry),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    _ => None,
+                };
+                if executed > 0 && !initial.quick_check().await.unwrap_or(false) {
+                    ok = false;
+                    break;
+                }
+                executed += 1;
+                indicator.update("acting", executed as u32, Some(&step));
+                self.dispatch_step(
+                    &step,
+                    epoch,
+                    launch.as_ref().map(|(_, path)| path.as_str()),
+                    &mut pointer,
+                    &mut keyboard,
+                )
+                .await?;
+            }
+            if ok && executed > 0 {
+                let mut state = self.state.lock().unwrap();
+                ensure!(state.epoch == epoch, "Cancelled");
+                state.current.get_or_insert_with(|| super::Turn {
+                    goal: super::plain(goal, 120),
+                    status: "running",
+                    summary: String::new(),
+                    actions: executed,
+                });
+                if let Some(turn) = state.current.as_mut() {
+                    turn.actions = executed;
+                    turn.summary = super::plain(&plan.summary, 200);
+                }
+                let noun = if executed == 1 { "action" } else { "actions" };
+                return Ok(format!("local · {executed} {noun} · {}", plan.summary));
+            }
+        }
+
+        // Tier 5: Parameterized skill replay cache (verified local replay, falls back to cloud).
+        let cached_skill = self
+            .skills
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|cache| cache.match_goal(goal, initial_app.as_deref()));
+        let started = Instant::now();
         let mut stream =
             Stream::start(initial.outputs["winit"]["logical"]["transform"] == "Flipped180")?;
-        let mut current = Observation::capture(&mut stream, initial).await?;
-        let mut pointer = None;
-        let mut last_point = None;
-        let mut progress = Progress::default();
+        let current = Observation::capture(&mut stream, initial).await?;
+        let mut session = DriveSession {
+            stream,
+            current,
+            pointer: None,
+            keyboard: None,
+            last_point: None,
+            progress: Progress::default(),
+            executed: Vec::new(),
+            had_error: false,
+        };
+        let mut observe_ms = initial_ms + started.elapsed().as_millis();
+        if let Some(skill) = cached_skill {
+            let mut replay_timing = StepTiming {
+                observe_ms,
+                ..Default::default()
+            };
+            observe_ms = 0;
+            let replayed = self
+                .execute_steps(
+                    &skill.steps,
+                    epoch,
+                    &indicator,
+                    &mut session,
+                    &mut replay_timing,
+                )
+                .await;
+            if replayed.is_ok()
+                && !session.had_error
+                && session.progress.actions == skill.steps.len()
+            {
+                if let Some(cache) = self.skills.lock().unwrap().as_mut() {
+                    let _ = cache.record_hit(skill.skill_id);
+                }
+                let mut state = self.state.lock().unwrap();
+                ensure!(state.epoch == epoch, "Cancelled");
+                state.current.get_or_insert_with(|| super::Turn {
+                    goal: super::plain(goal, 120),
+                    status: "running",
+                    summary: super::plain(&skill.summary, 200),
+                    actions: session.progress.actions,
+                });
+                let noun = if session.progress.actions == 1 {
+                    "action"
+                } else {
+                    "actions"
+                };
+                return Ok(format!(
+                    "cached · {} {noun} · {}",
+                    session.progress.actions, skill.summary
+                ));
+            }
+            if let Some(cache) = self.skills.lock().unwrap().as_mut() {
+                let _ = cache.record_failure(skill.skill_id);
+            }
+        }
+
+        let mut provider = self.provider.lock().await;
+        let model = provider.vision_model().await?;
         let limit = 25;
         for turn in 0..=limit {
+            let mut timing = StepTiming {
+                observe_ms,
+                ..Default::default()
+            };
+            observe_ms = 0;
+            let DriveSession {
+                current,
+                progress,
+                last_point,
+                ..
+            } = &mut session;
             let number = progress.actions as u32 + 1;
             if let Some(turn) = &mut self.state.lock().unwrap().current {
                 turn.actions = progress.actions;
             }
+            let encode = Instant::now();
             let context = serde_json::to_string_pretty(&current.scene.context(
                 goal,
                 &progress.history,
                 &memory,
             ))?;
-            let png = current.frame.annotated_png(last_point.take())?;
+            let jpeg = current.frame.annotated_jpeg(last_point.take(), 75)?;
             {
                 let mut state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
@@ -689,18 +1017,28 @@ impl Engine {
                 });
             }
             indicator.update("thinking", number, None);
+            timing.encode_ms = encode.elapsed().as_millis();
+            let infer = Instant::now();
             let reply = provider
                 .infer(
-                    Input::Drive {
+                    Input::DriveFrame {
                         goal: &context,
-                        png: &png,
+                        image: Some(("image/jpeg", &jpeg)),
                     },
                     check,
                 )
                 .await?;
+            timing.infer_ms = infer.elapsed().as_millis();
             check()?;
             match reply.kind {
                 Kind::Answer | Kind::Clarify => {
+                    if matches!(reply.kind, Kind::Answer)
+                        && !session.had_error
+                        && (1..=8).contains(&session.executed.len())
+                        && let Some(cache) = self.skills.lock().unwrap().as_mut()
+                    {
+                        let _ = cache.record(goal, initial_app.as_deref(), &session.executed);
+                    }
                     let mut state = self.state.lock().unwrap();
                     ensure!(state.epoch == epoch, "Cancelled");
                     let turn = state.current.as_mut().context("Missing active task")?;
@@ -708,44 +1046,90 @@ impl Engine {
                     if matches!(reply.kind, Kind::Clarify) {
                         turn.status = "clarify";
                     }
-                    let noun = if progress.actions == 1 {
+                    let noun = if session.progress.actions == 1 {
                         "action"
                     } else {
                         "actions"
                     };
                     return Ok(format!(
                         "{model} · {} {noun} · {}",
-                        progress.actions, reply.text
+                        session.progress.actions, reply.text
                     ));
                 }
                 Kind::Action => (),
             }
             ensure!(turn < limit, "Stopped after {limit} attempts");
-            // Recheck sensitive fields after inference, without comparing screen pixels.
-            let latest = Scene::read().await?;
-            let proposal = Step::parse(&reply.text).and_then(|step| {
-                latest.validate(&step)?;
-                if matches!(step, Step::Text(_) | Step::Submit(_) | Step::Key(_)) {
-                    ensure!(
-                        latest.id() == current.scene.id(),
-                        "Reassess the newly focused window"
-                    );
-                }
+            let actions: Vec<String> = reply.steps().into_iter().map(str::to_owned).collect();
+            self.execute_steps(&actions, epoch, &indicator, &mut session, &mut timing)
+                .await?;
+        }
+        unreachable!()
+    }
+
+    async fn execute_steps(
+        &self,
+        actions: &[String],
+        epoch: u64,
+        indicator: &Controlling<'_>,
+        session: &mut DriveSession,
+        timing: &mut StepTiming,
+    ) -> Result<()> {
+        let DriveSession {
+            stream,
+            current,
+            pointer,
+            keyboard,
+            last_point,
+            progress,
+            executed,
+            had_error,
+        } = session;
+        let steps = match Step::batch(actions) {
+            Ok(steps) => steps,
+            Err(error) => {
+                *had_error = true;
+                progress.record(
+                    actions.first().map_or("", String::as_str),
+                    "rejected",
+                    &error.to_string(),
+                )?;
+                indicator.update("observing", progress.actions as u32 + 1, None);
+                let start = Instant::now();
+                *current = Observation::read(stream, &self.atspi).await?;
+                timing.observe_ms += start.elapsed().as_millis();
+                return Ok(());
+            }
+        };
+        let total = steps.len();
+        for (idx, (raw, step)) in actions.iter().zip(steps).enumerate() {
+            ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
+            ensure!(progress.actions < 25, "Stopped after 25 actions");
+            let number = progress.actions as u32 + 1;
+            let start = Instant::now();
+            let unchanged = current.scene.quick_check().await?;
+            timing.observe_ms += start.elapsed().as_millis();
+            let proposal = (|| -> Result<_> {
+                ensure!(unchanged, "Reassess the changed workspace");
+                current.scene.validate(&step)?;
                 let launch = match &step {
                     Step::Launch(app) => Some(launch_entry(app)?),
                     _ => None,
                 };
                 Ok((step, launch))
-            });
+            })();
             let (step, launch) = match proposal {
                 Ok(step) => step,
                 Err(error) => {
-                    progress.record(&reply.text, "rejected", &error.to_string())?;
+                    *had_error = true;
+                    progress.record(raw, "rejected", &error.to_string())?;
                     indicator.update("observing", number, None);
-                    current = Observation::read(&mut stream).await?;
-                    continue;
+                    let start = Instant::now();
+                    *current = Observation::read(stream, &self.atspi).await?;
+                    timing.observe_ms += start.elapsed().as_millis();
+                    break;
                 }
             };
+            let acting = Instant::now();
             progress.attempt(&step)?;
             let target = current.scene.id();
             indicator.update(
@@ -761,35 +1145,33 @@ impl Engine {
                 &step,
                 epoch,
                 launch.as_ref().map(|(_, path)| path.as_str()),
-                &mut pointer,
+                pointer,
+                keyboard,
             )
             .await?;
             let points = step.points();
             if let [point] = points.as_slice() {
-                last_point = Some(*point);
+                *last_point = Some(*point);
             }
-            if step != Step::Wait {
-                sleep(Duration::from_millis(if points.is_empty() {
-                    120
-                } else {
-                    200
-                }))
-                .await;
+            timing.act_ms += acting.elapsed().as_millis();
+            let has_more = idx + 1 < total;
+            // Between intra-batch deterministic keyboard/move steps, skip full AT-SPI re-walk.
+            if has_more
+                && matches!(
+                    step,
+                    Step::Key(_) | Step::Text(_) | Step::Submit(_) | Step::Move(..)
+                )
+            {
+                executed.push(raw.clone());
+                progress.record(raw, "changed", "Batched step executed")?;
+                continue;
             }
             indicator.update("observing", number, None);
-            // Compare frames with the HUD in the same phase, after the compositor repaints.
-            sleep(Duration::from_millis(50)).await;
-            let mut next = Observation::read(&mut stream).await?;
-            let mut changed = !current.same(&next, &step);
-            if !changed && !matches!(step, Step::Wait | Step::Move(..)) {
-                sleep(Duration::from_millis(280)).await;
-                next = Observation::read(&mut stream).await?;
-                changed = !current.same(&next, &step);
-            }
+            let observing = Instant::now();
             let expected = launch.map(|(id, _)| id);
-            let verified = |scene: &Scene| match &step {
-                Step::Focus(id) => scene.id() == Some(*id),
-                Step::Launch(app) => scene.focus().is_some_and(|w| {
+            let verified = |focus: Option<&Window>| match &step {
+                Step::Focus(id) => focus.is_some_and(|w| w.id == *id),
+                Step::Launch(app) => focus.is_some_and(|w| {
                     Some(w.id) != target
                         && (expected
                             .as_ref()
@@ -800,42 +1182,155 @@ impl Engine {
                 }),
                 _ => true,
             };
-            let until = tokio::time::Instant::now()
-                + Duration::from_millis(if expected.is_some() { 8000 } else { 1250 });
-            while matches!(step, Step::Launch(_) | Step::Focus(_))
-                && tokio::time::Instant::now() < until
-            {
-                if verified(&next.scene) {
-                    break;
+            let (next, pixels) = if matches!(step, Step::Launch(_) | Step::Focus(_)) {
+                let until = Instant::now()
+                    + Duration::from_millis(if expected.is_some() { 8000 } else { 1250 });
+                while Instant::now() < until {
+                    ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
+                    let (_, windows) = Scene::active_windows().await?;
+                    if verified(windows.iter().find(|w| w.is_focused)) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(25)).await;
                 }
-                next = Observation::read(&mut stream).await?;
-            }
-            if !verified(&next.scene) {
+                (Observation::read(stream, &self.atspi).await?, false)
+            } else if step == Step::Wait {
+                (Observation::read(stream, &self.atspi).await?, false)
+            } else {
+                match current.wait_for_visual_settle(stream, &step).await? {
+                    Some((frame, pixels)) => (
+                        Observation {
+                            scene: Scene::read_with(&self.atspi).await?,
+                            frame,
+                        },
+                        pixels,
+                    ),
+                    // A slow capture may miss the polling window. Never reuse a stale frame.
+                    None => {
+                        let next = Observation::read(stream, &self.atspi).await?;
+                        let pixels = current.reacted(&next.frame, &step);
+                        (next, pixels)
+                    }
+                }
+            };
+            timing.observe_ms += observing.elapsed().as_millis();
+            let changed = pixels
+                || !current.scene.same_target(&next.scene)
+                || current.scene.access != next.scene.access;
+            let unexpected_focus =
+                target != next.scene.id() && !matches!(step, Step::Focus(_) | Step::Launch(_));
+            if !verified(next.scene.focus()) {
+                *had_error = true;
                 progress.record(
-                    &reply.text,
+                    raw,
                     "no_effect",
                     "Focus or launch unverified. Check the new screen",
                 )?;
             } else if step == Step::Wait {
-                progress.record(&reply.text, "waited", "Check the latest screen")?;
+                progress.record(raw, "waited", "Check the latest screen")?;
             } else if changed || matches!(step, Step::Move(..) | Step::Focus(_) | Step::Launch(_)) {
-                progress.record(&reply.text, "changed", "Verify the visible result")?;
+                executed.push(raw.clone());
+                progress.record(raw, "changed", "Verify the visible result")?;
             } else {
+                *had_error = true;
                 progress.record(
-                    &reply.text,
+                    raw,
                     "no_effect",
                     "Screen unchanged. Reassess and try another method",
                 )?;
             }
-            current = next;
+            *current = next;
+            if progress.failures > 0 || unexpected_focus {
+                break;
+            }
         }
-        unreachable!()
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_validates_every_action_before_dispatch() {
+        let mut actions = vec![
+            "move 10 20".into(),
+            "click 10 20".into(),
+            "type hello".into(),
+        ];
+        assert_eq!(Step::batch(&actions).unwrap().len(), 3);
+        actions.push("click 1000 0".into());
+        assert!(Step::batch(&actions).is_err());
+        assert!(Step::batch(&[]).is_err());
+        assert_eq!(Step::batch(&vec!["wait".into(); 6]).unwrap().len(), 6);
+        assert!(Step::batch(&vec!["wait".into(); 7]).is_err());
+    }
+
+    #[test]
+    fn quick_guard_checks_unfocused_windows_on_active_workspace() {
+        let blocked =
+            json!({"workspace_id": 1, "id": 9, "app_id": "KeePassXC", "is_focused": false});
+        assert!(Scene::workspace_windows(vec![blocked.clone()], 1).is_err());
+        assert!(
+            Scene::workspace_windows(vec![blocked], 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    impl FrameSource for std::vec::IntoIter<Arc<Frame>> {
+        async fn next_frame(&mut self) -> Result<Arc<Frame>> {
+            match self.next() {
+                Some(frame) => Ok(frame),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_stops_on_first_reaction() {
+        let frame = |v| {
+            Arc::new(Frame {
+                size: (1, 1),
+                rgb: vec![v; 3],
+                started: std::time::Instant::now(),
+            })
+        };
+        let current = Observation {
+            scene: Scene {
+                workspace: 1,
+                windows: vec![],
+                access: Access::default(),
+                outputs: Value::Null,
+            },
+            frame: frame(1),
+        };
+        let mut frames = vec![frame(1), frame(40), frame(90)].into_iter();
+        let step = Step::Move(1, 2);
+        assert_eq!(step.settle_budget(), Duration::from_millis(80));
+        assert_eq!(
+            Step::Text("ok".into()).settle_budget(),
+            Duration::from_millis(220)
+        );
+        let (seen, changed) = current
+            .wait_for_visual_settle(&mut frames, &step)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(changed);
+        assert_eq!(seen.rgb[0], 40);
+        assert_eq!(frames.len(), 1);
+
+        let mut stalled = vec![frame(1)].into_iter();
+        let (last, changed) = current
+            .wait_for_visual_settle(&mut stalled, &step)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(last.rgb[0], 1);
+    }
+
     #[test]
     fn reject_unbounded_or_unrecognized_actions() {
         for bad in [

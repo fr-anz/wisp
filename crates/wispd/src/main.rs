@@ -1,7 +1,10 @@
 mod chatgpt;
 mod engine;
+mod fastpath;
 mod linux;
+mod live;
 mod provider;
+mod skills;
 mod speech;
 mod voice;
 
@@ -74,6 +77,12 @@ async fn main() -> Result<()> {
         engine: Engine::new(config.join("wisp/config.toml"))?,
         session: Uuid::new_v4(),
     });
+    {
+        let server = server.clone();
+        tokio::spawn(async move {
+            server.engine.warm_background().await;
+        });
+    }
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let mut term = signal(SignalKind::terminate())?;

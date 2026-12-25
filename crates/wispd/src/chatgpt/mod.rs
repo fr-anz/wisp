@@ -9,6 +9,10 @@ use std::{path::PathBuf, time::Duration};
 fn client() -> Result<Client> {
     Client::builder()
         .https_only(true)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_while_idle(true)
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(55))
@@ -16,8 +20,8 @@ fn client() -> Result<Client> {
         .context("Cannot initialize HTTPS")
 }
 
-async fn bytes(req: RequestBuilder) -> Result<Vec<u8>> {
-    let mut res = req
+async fn send(req: RequestBuilder) -> Result<reqwest::Response> {
+    let res = req
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("Cannot reach OpenAI. Check your connection."))?;
@@ -28,6 +32,11 @@ async fn bytes(req: RequestBuilder) -> Result<Vec<u8>> {
         429 => bail!("ChatGPT usage limit reached. Try again later."),
         code => bail!("OpenAI rejected the request (HTTP {code})"),
     }
+    Ok(res)
+}
+
+async fn bytes(req: RequestBuilder) -> Result<Vec<u8>> {
+    let mut res = send(req).await?;
     let mut body = Vec::new();
     while let Some(chunk) = res
         .chunk()
@@ -63,9 +72,42 @@ pub struct Account {
     pub(crate) effort: Option<String>,
     session: Option<auth::Session>,
     models: Vec<Model>,
+    http: Option<Client>,
+    store: bool,
+    last_response_id: Option<String>,
 }
 
 impl Account {
+    fn client(&mut self) -> Result<&Client> {
+        if self.http.is_none() {
+            self.http = Some(client()?);
+        }
+        Ok(self.http.as_ref().unwrap())
+    }
+
+    pub async fn warm(&mut self) {
+        if self.session.as_ref().is_some_and(|session| session.direct)
+            && let Ok(http) = self.client()
+        {
+            let _ = http
+                .head("https://api.openai.com/v1/models")
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+        }
+    }
+
+    pub fn set_chaining(&mut self, enabled: bool) {
+        self.store = enabled;
+        if !enabled {
+            self.reset_chain();
+        }
+    }
+
+    pub fn reset_chain(&mut self) {
+        self.last_response_id = None;
+    }
+
     pub fn status(&self) -> String {
         match &self.session {
             None => "ChatGPT signed out · wisp login".into(),
@@ -88,12 +130,14 @@ impl Account {
         ensure!(base.is_absolute(), "Expected absolute state directory");
         let path = base.join("wisp/chatgpt.json");
         let session = auth::Session::login(&path, consent).await?;
+        self.set_chaining(false);
         self.session = Some(session);
         self.models.clear();
         Ok(self.status())
     }
     pub async fn logout(&mut self) -> Result<String> {
         self.models.clear();
+        self.set_chaining(false);
         if let Some(s) = self.session.take() {
             s.revoke().await?;
         }
@@ -108,7 +152,8 @@ impl Account {
     }
     pub async fn model(&mut self) -> Result<&str> {
         if self.models.is_empty() {
-            let request = client()?
+            let request = self
+                .client()?
                 .get("https://api.openai.com/v1/models")
                 .bearer_auth(self.access().await?);
             let catalog: Catalog = read_json(request).await?;
@@ -148,6 +193,7 @@ impl Account {
                 .position(|m| m.slug == slug)
                 .context("Unknown model. Run wisp model")?;
             self.models.swap(0, index);
+            self.reset_chain();
         }
         Ok(self
             .models
@@ -170,44 +216,115 @@ impl Account {
         input: Input<'_>,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<Proposal> {
+        self.infer_streaming(input, check, |_| {}).await
+    }
+
+    /// Deltas are unvalidated previews. Only the completed proposal can be executed.
+    pub async fn infer_streaming(
+        &mut self,
+        input: Input<'_>,
+        check: impl FnOnce() -> Result<()>,
+        mut on_delta: impl FnMut(&str),
+    ) -> Result<Proposal> {
         let model = &self.models.first().context("Model selection expired")?.slug;
-        let req = client()?
+        let body = self.request(model, input, self.effort.as_deref())?;
+        let req = self
+            .client()?
             .post("https://api.openai.com/v1/responses")
-            .json(&request(model, input, self.effort.as_deref()))
+            .json(&body)
             .bearer_auth(self.access().await?);
         check()?;
-        completed(&bytes(req).await?)
+        let mut response = send(req).await?;
+        let mut stream = ResponseStream::default();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("OpenAI response interrupted"))?
+        {
+            stream.push(&chunk, &mut on_delta)?;
+            if stream.done {
+                break;
+            }
+        }
+        let (proposal, id) = stream.finish(&mut on_delta)?;
+        if self.store {
+            self.last_response_id = id;
+        }
+        Ok(proposal)
     }
-}
-fn request(model: &str, input: Input<'_>, effort: Option<&str>) -> Value {
-    let mut format = input.schema();
-    format["type"] = json!("json_schema");
-    let mut body = json!({"model":model,"store":false,"stream":true,"instructions":input.instructions(),
-        "input":[{"role":"user","content":input.content(true)}],"text":{"format":format}});
-    if let Some(value) = effort {
-        body["reasoning"] = json!({"effort":value});
+
+    fn request(&self, model: &str, input: Input<'_>, effort: Option<&str>) -> Result<Value> {
+        let mut format = input.schema();
+        format["type"] = json!("json_schema");
+        let mut body = json!({"model":model,"store":self.store,"stream":true,"instructions":input.instructions(),
+        "input":[{"role":"user","content":input.content(true)?}],"text":{"format":format}});
+        if let Some(value) = effort {
+            body["reasoning"] = json!({"effort":value});
+        }
+        if self.store
+            && let Some(id) = &self.last_response_id
+        {
+            body["previous_response_id"] = json!(id);
+        }
+        Ok(body)
     }
-    body
 }
 
-fn completed(body: &[u8]) -> Result<Proposal> {
-    let mut output = None;
-    for line in std::str::from_utf8(body)?.lines() {
+#[derive(Default)]
+struct ResponseStream {
+    line: Vec<u8>,
+    received: usize,
+    output: Option<(Proposal, Option<String>)>,
+    done: bool,
+}
+
+impl ResponseStream {
+    fn push(&mut self, chunk: &[u8], on_delta: &mut impl FnMut(&str)) -> Result<()> {
+        self.received += chunk.len();
+        ensure!(self.received <= 2_097_152, "OpenAI reply too large");
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            if self.done {
+                break;
+            }
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.parse_line(on_delta)?;
+                self.line.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, on_delta: &mut impl FnMut(&str)) -> Result<(Proposal, Option<String>)> {
+        if !self.line.is_empty() {
+            self.parse_line(on_delta)?;
+        }
+        self.output
+            .context("ChatGPT stream ended before completion")
+    }
+
+    fn parse_line(&mut self, on_delta: &mut impl FnMut(&str)) -> Result<()> {
+        let line = std::str::from_utf8(&self.line)?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-            continue;
+            return Ok(());
         };
         if data == "[DONE]" {
-            break;
+            self.done = true;
+            return Ok(());
         }
         let event: Value = serde_json::from_str(data).context("Invalid ChatGPT stream")?;
         match event["type"].as_str() {
             Some("error" | "response.failed" | "response.incomplete") => {
                 bail!("ChatGPT did not complete the response")
             }
+            Some("response.output_text.delta") => {
+                ensure!(self.output.is_none(), "Unexpected delta after completion");
+                on_delta(event["delta"].as_str().context("Missing text delta")?);
+            }
             Some("response.completed") => {
                 let response = &event["response"];
                 ensure!(
-                    output.is_none() && response["status"] == "completed",
+                    self.output.is_none() && response["status"] == "completed",
                     "Unexpected completion"
                 );
                 let items = response["output"]
@@ -227,22 +344,117 @@ fn completed(body: &[u8]) -> Result<Proposal> {
                     "ChatGPT declined or returned multiple outputs"
                 );
                 let raw = content[0]["text"].as_str().context("Missing text")?;
-                output = Some(Proposal::parse(raw)?);
+                let id = response["id"]
+                    .as_str()
+                    .filter(|id| safe(id, 256))
+                    .map(str::to_owned);
+                self.output = Some((Proposal::parse(raw)?, id));
             }
             _ => (),
         }
+        Ok(())
     }
-    output.context("ChatGPT stream ended before completion")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn completed(bytes: &[u8]) -> Result<Proposal> {
+        let mut stream = ResponseStream::default();
+        stream.push(bytes, &mut |_| {})?;
+        Ok(stream.finish(&mut |_| {})?.0)
+    }
+
     fn event(text: &str) -> String {
         let item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
-        let event = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning"},item]}});
+        let event = json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning"},item]}});
         format!("event: response.completed\r\ndata: {event}\r\n\r\n")
     }
+    #[tokio::test]
+    async fn account_reuses_one_connection() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = async {
+            let (socket, _) = listener.accept().await?;
+            let mut conn = BufReader::new(socket);
+            for _ in 0..2 {
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    ensure!(conn.read_line(&mut headers).await? > 0, "connection closed");
+                }
+                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            let mut account = Account {
+                http: Some(Client::builder().no_proxy().build()?),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                bytes(account.client()?.get(&url)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_deltas_precede_validated_completion() -> Result<()> {
+        let mut stream = ResponseStream::default();
+        let mut preview = String::new();
+        for byte in
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"café\"}\r\n\r\n".as_bytes()
+        {
+            stream.push(&[*byte], &mut |s| preview.push_str(s))?;
+        }
+        assert_eq!(preview, "café");
+        assert!(stream.output.is_none());
+        let end = event(r#"{"kind":"answer","text":"café"}"#);
+        for chunk in end.trim_end().as_bytes().chunks(3) {
+            stream.push(chunk, &mut |_| panic!())?;
+        }
+        let (proposal, id) = stream.finish(&mut |_| panic!())?;
+        assert_eq!(proposal.text, "café");
+        assert_eq!(id.as_deref(), Some("resp_1"));
+        assert!(
+            completed(format!("{end}data: {{\"type\":\"response.failed\"}}\n").as_bytes()).is_err()
+        );
+        assert!(completed(&vec![b'x'; 2_097_153]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn chaining_is_opt_in_and_resettable() -> Result<()> {
+        let mut account = Account::default();
+        let payload = |a: &Account| {
+            a.request(
+                "model",
+                Input::DriveFrame {
+                    goal: "go",
+                    image: None,
+                },
+                None,
+            )
+        };
+        account.set_chaining(true);
+        assert_eq!(payload(&account)?["store"], true);
+        assert!(payload(&account)?.get("previous_response_id").is_none());
+        account.last_response_id = Some("resp_1".into());
+        assert_eq!(payload(&account)?["previous_response_id"], "resp_1");
+        account.reset_chain();
+        assert!(payload(&account)?.get("previous_response_id").is_none());
+        account.set_chaining(false);
+        assert_eq!(payload(&account)?["store"], false);
+        Ok(())
+    }
+
     #[test]
     fn only_complete_structured_responses() {
         let delta =
@@ -264,24 +476,28 @@ mod tests {
     }
     #[test]
     fn stateless_desktop_payload() {
-        let body = request(
-            "selected",
-            Input::Drive {
-                goal: "What is 2 + 2?",
-                png: b"abc",
-            },
-            None,
-        );
-        assert!(body.get("reasoning").is_none());
-        assert_eq!(
-            request(
+        let body = Account::default()
+            .request(
                 "selected",
                 Input::Drive {
-                    goal: "test",
-                    png: b""
+                    goal: "What is 2 + 2?",
+                    png: b"abc",
                 },
-                Some("high")
-            )["reasoning"],
+                None,
+            )
+            .unwrap();
+        assert!(body.get("reasoning").is_none());
+        assert_eq!(
+            Account::default()
+                .request(
+                    "selected",
+                    Input::Drive {
+                        goal: "test",
+                        png: b""
+                    },
+                    Some("high")
+                )
+                .unwrap()["reasoning"],
             json!({"effort":"high"})
         );
         assert_eq!(body["store"], false);

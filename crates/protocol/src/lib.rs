@@ -47,6 +47,7 @@ pub enum Command {
     Ptt,
     LiveToken,
     LiveTurn { token: Uuid },
+    LiveDuplex,
     Reset,
     Listen,
     Release,
@@ -231,6 +232,7 @@ impl Command {
         Duration::from_secs(match self {
             Self::Drive { .. } => 600,
             Self::Talk | Self::Ptt | Self::LiveTurn { .. } | Self::Release => 660,
+            Self::LiveDuplex => 3600,
             Self::Login { .. } => 300,
             Self::Model { .. } | Self::Logout => 75,
             _ => 10,

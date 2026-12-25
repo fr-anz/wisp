@@ -100,7 +100,7 @@ pub struct Frame {
     pub started: Instant,
 }
 impl Frame {
-    pub fn annotated_png(&self, last_point: Option<[u32; 2]>) -> Result<Vec<u8>> {
+    fn annotated_rgb(&self, last_point: Option<[u32; 2]>) -> Vec<u8> {
         let mut rgb = self.rgb.clone();
         let (width, height) = self.size;
         let mut paint = |x: i32, y: i32, color: [u8; 3], alpha: u16| {
@@ -181,6 +181,38 @@ impl Frame {
                 }
             }
         }
+        rgb
+    }
+
+    pub fn annotated_jpeg(&self, last_point: Option<[u32; 2]>, quality: u8) -> Result<Vec<u8>> {
+        jpeg(&self.annotated_rgb(last_point), self.size, quality)
+    }
+
+    /// Inclusive [left, top, right, bottom] in thousandths, before annotations.
+    #[allow(dead_code)]
+    pub fn crop_jpeg(&self, [left, top, right, bottom]: [u32; 4], quality: u8) -> Result<Vec<u8>> {
+        ensure!(
+            left <= right && top <= bottom && right < 1000 && bottom < 1000,
+            "Invalid crop bounds"
+        );
+        let (w, h) = self.size;
+        let x = left * w / 1000;
+        let y = top * h / 1000;
+        let end_x = ((right + 1) * w).div_ceil(1000);
+        let end_y = ((bottom + 1) * h).div_ceil(1000);
+        let size = (end_x - x, end_y - y);
+        let mut rgb = Vec::with_capacity((size.0 * size.1 * 3) as usize);
+        for row in y..end_y {
+            rgb.extend_from_slice(
+                &self.rgb[((row * w + x) * 3) as usize..((row * w + end_x) * 3) as usize],
+            );
+        }
+        jpeg(&rgb, size, quality)
+    }
+
+    #[allow(dead_code)]
+    pub fn annotated_png(&self, last_point: Option<[u32; 2]>) -> Result<Vec<u8>> {
+        let rgb = self.annotated_rgb(last_point);
         let mut bytes = Vec::new();
         let (w, h) = self.size;
         let mut enc = png::Encoder::new(&mut bytes, w, h);
@@ -192,6 +224,19 @@ impl Frame {
         Ok(bytes)
     }
 }
+fn jpeg(rgb: &[u8], (w, h): (u32, u32), quality: u8) -> Result<Vec<u8>> {
+    ensure!((1..=100).contains(&quality), "Invalid JPEG quality");
+    let mut bytes = Vec::new();
+    jpeg_encoder::Encoder::new(&mut bytes, quality).encode(
+        rgb,
+        w.try_into()?,
+        h.try_into()?,
+        jpeg_encoder::ColorType::Rgb,
+    )?;
+    ensure!(bytes.len() <= 4_194_304, "Screen image too large");
+    Ok(bytes)
+}
+
 type Slot = Option<Result<Arc<Frame>, String>>;
 pub struct Stream {
     frames: watch::Receiver<Slot>,
@@ -215,6 +260,43 @@ impl Stream {
         });
         Ok(Self { frames: rx, socket })
     }
+    pub fn latest(&self) -> Option<Arc<Frame>> {
+        self.frames.borrow().as_ref()?.as_ref().ok().cloned()
+    }
+
+    #[allow(dead_code)]
+    pub async fn wait_for_change(
+        &mut self,
+        baseline: &Frame,
+        min_ratio: f64,
+        max_wait: Duration,
+    ) -> Result<(Arc<Frame>, bool)> {
+        ensure!(
+            (0.0..=1.0).contains(&min_ratio),
+            "Invalid pixel change ratio"
+        );
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            // Drop the watch guard before scanning pixels so capture can continue.
+            let current = self.frames.borrow_and_update().clone();
+            let frame = current.transpose().map_err(anyhow::Error::msg)?;
+            if let Some(f) = &frame
+                && f.started > baseline.started
+                && (f.size != baseline.size
+                    || super::pixel_change(&baseline.rgb, &f.rgb, min_ratio))
+            {
+                return Ok((f.clone(), true));
+            }
+            if tokio::time::Instant::now() < deadline
+                && let Ok(result) = tokio::time::timeout_at(deadline, self.frames.changed()).await
+            {
+                result.context("Capture closed")?;
+                continue;
+            }
+            return Ok((frame.context("No desktop frame")?, false));
+        }
+    }
+
     pub async fn fresh(&mut self) -> Result<Arc<Frame>> {
         let after = Instant::now();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -354,6 +436,125 @@ fn produce(conn: Connection, tx: &watch::Sender<Slot>, flip_y: bool) -> Result<(
     Ok(())
 }
 
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 as KeyboardManager,
+    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1 as VirtualKeyboard,
+};
+delegate_noop!(State: ignore WlSeat);
+delegate_noop!(State: ignore KeyboardManager);
+delegate_noop!(State: ignore VirtualKeyboard);
+
+pub struct Keyboard {
+    device: VirtualKeyboard,
+    conn: Connection,
+}
+
+impl Keyboard {
+    pub fn open() -> Result<Self> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, queue) = registry_queue_init::<State>(&conn)?;
+        let q = &queue.handle();
+        let manager: KeyboardManager = globals
+            .bind(q, 1..=1, ())
+            .context("Compositor lacks zwp_virtual_keyboard_manager_v1")?;
+        let seat: WlSeat = globals.bind(q, 1..=1, ()).context("No Wayland seat")?;
+        let device = manager.create_virtual_keyboard(&seat, q, ());
+        conn.roundtrip()
+            .context("Compositor rejected virtual keyboard")?;
+        Ok(Self { device, conn })
+    }
+
+    pub fn type_text(&self, text: &str) -> Result<()> {
+        ensure!(
+            !text.chars().any(char::is_control),
+            "Control character in text"
+        );
+        let mut chars = text.chars().peekable();
+        while chars.peek().is_some() {
+            // XKB codes 9..=255 correspond to evdev keys 1..=247.
+            let mut symbols = Vec::new();
+            let mut keys = Vec::new();
+            let mut codes = std::collections::HashMap::new();
+            while let Some(&ch) = chars.peek() {
+                if codes.len() == 247 && !codes.contains_key(&ch) {
+                    break;
+                }
+                let code = codes.entry(ch).or_insert_with(|| {
+                    symbols.push(format!("U{:04X}", ch as u32));
+                    symbols.len() as u32
+                });
+                keys.push(*code);
+                chars.next();
+            }
+            self.send(&symbols, &keys, 0)?;
+        }
+        Ok(())
+    }
+
+    pub fn key_combo(&self, combo: &str) -> Result<()> {
+        let (symbol, mask) = combo_symbol(combo)?;
+        self.send(&[symbol.to_owned()], &[1], mask)
+    }
+
+    fn send(&self, symbols: &[String], keys: &[u32], mask: u32) -> Result<()> {
+        let mut map = String::from("xkb_keymap { xkb_keycodes \"wisp\" { minimum=8; maximum=255;");
+        for i in 0..symbols.len() {
+            map.push_str(&format!("<K{i}>={};", i + 9));
+        }
+        map.push_str(
+            r#"};
+            xkb_types "wisp" { type "ONE_LEVEL" { modifiers=None; map[None]=Level1; }; };
+            xkb_compatibility "wisp" {};
+            xkb_symbols "wisp" {"#,
+        );
+        for (i, symbol) in symbols.iter().enumerate() {
+            map.push_str(&format!("key <K{i}> {{ [ {symbol} ] }};"));
+        }
+        map.push_str("}; };\0");
+        let file = File::from(memfd_create("wisp-keymap", MemfdFlags::CLOEXEC)?);
+        file.write_all_at(map.as_bytes(), 0)?;
+        self.device.keymap(1, file.as_fd(), map.len() as u32);
+        self.device.modifiers(mask, 0, 0, 0);
+        for &code in keys {
+            let time = Mouse::time();
+            self.device.key(time, code, 1);
+            self.device.key(time, code, 0);
+        }
+        self.device.modifiers(0, 0, 0, 0);
+        self.conn
+            .roundtrip()
+            .context("Virtual keyboard dispatch failed")?;
+        Ok(())
+    }
+}
+
+// Only emit known XKB names into the keymap. Modifier bits follow XKB core order.
+fn combo_symbol(combo: &str) -> Result<(&str, u32)> {
+    let mut parts = combo.rsplit('+');
+    let key = parts.next().unwrap();
+    let mut mask = 0;
+    for modifier in parts {
+        mask |= match modifier {
+            "Shift" => 1,
+            "Ctrl" | "Control" => 4,
+            "Alt" => 8,
+            "Super" => 64,
+            _ => bail!("Unsupported modifier"),
+        };
+    }
+    let symbol = match key {
+        "Space" => "space",
+        "Tab" if mask & 1 != 0 => "ISO_Left_Tab",
+        "Return" | "Escape" | "Tab" | "BackSpace" | "Delete" | "Up" | "Down" | "Left" | "Right"
+        | "Page_Up" | "Page_Down" | "Home" | "End" | "F1" | "F2" | "F3" | "F4" | "F5" | "F6"
+        | "F7" | "F8" | "F9" | "F10" | "F11" | "F12" => key,
+        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => key,
+        _ => bail!("Unsupported virtual key"),
+    };
+    Ok((symbol, mask))
+}
+
 pub struct Mouse {
     pointer: Pointer,
     conn: Connection,
@@ -416,6 +617,90 @@ impl Mouse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keyboard_symbols_and_modifiers() {
+        assert_eq!(combo_symbol("Ctrl+Shift+z").unwrap(), ("z", 5));
+        assert_eq!(combo_symbol("Shift+Tab").unwrap(), ("ISO_Left_Tab", 1));
+        assert_eq!(combo_symbol("Alt+Left").unwrap(), ("Left", 8));
+        assert!(combo_symbol("Ctrl+]").is_err());
+    }
+
+    #[test]
+    fn jpeg_compresses_and_crops_unannotated_pixels() {
+        let mut seed = 1u32;
+        let frame = Frame {
+            size: (320, 200),
+            rgb: (0..320 * 200 * 3)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect(),
+            started: Instant::now(),
+        };
+        let annotated = frame.annotated_jpeg(Some([500, 500]), 75).unwrap();
+        assert!(annotated.starts_with(&[0xff, 0xd8]) && annotated.ends_with(&[0xff, 0xd9]));
+        assert!(annotated.len() < frame.annotated_png(Some([500, 500])).unwrap().len() / 2);
+        assert_eq!(
+            frame.crop_jpeg([0, 0, 999, 999], 75).unwrap(),
+            jpeg(&frame.rgb, frame.size, 75).unwrap()
+        );
+        let expected: Vec<_> = frame
+            .rgb
+            .as_chunks::<{ 320 * 3 }>()
+            .0
+            .iter()
+            .skip(100)
+            .flat_map(|row| row[160 * 3..].iter().copied())
+            .collect();
+        assert_eq!(
+            frame.crop_jpeg([500, 500, 999, 999], 75).unwrap(),
+            jpeg(&expected, (160, 100), 75).unwrap()
+        );
+        assert!(frame.crop_jpeg([0, 0, 1000, 0], 75).is_err());
+        assert!(frame.crop_jpeg([10, 0, 9, 999], 75).is_err());
+    }
+
+    #[tokio::test]
+    async fn change_wait_observes_latest_frame_and_timeout() {
+        let make = |rgb| {
+            Arc::new(Frame {
+                size: (2, 1),
+                rgb,
+                started: Instant::now(),
+            })
+        };
+        let baseline = make(vec![0; 6]);
+        let (tx, frames) = watch::channel(Some(Ok(baseline.clone())));
+        let mut stream = Stream {
+            frames,
+            socket: std::os::unix::net::UnixStream::pair().unwrap().0,
+        };
+        assert!(Arc::ptr_eq(&stream.latest().unwrap(), &baseline));
+        let next = make(vec![17, 0, 0, 0, 0, 0]);
+        let update = async {
+            tokio::task::yield_now().await;
+            tx.send_replace(Some(Ok(next.clone())));
+        };
+        let (result, _) = tokio::join!(
+            stream.wait_for_change(&baseline, 0.5, Duration::from_secs(1)),
+            update
+        );
+        let (frame, changed) = result.unwrap();
+        assert!(changed && Arc::ptr_eq(&frame, &next));
+        let (frame, changed) = stream
+            .wait_for_change(&baseline, 0.6, Duration::from_millis(5))
+            .await
+            .unwrap();
+        assert!(!changed && Arc::ptr_eq(&frame, &next));
+        tx.send_replace(Some(Err("Disconnected".into())));
+        assert!(
+            stream
+                .wait_for_change(&baseline, 0.5, Duration::ZERO)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn fractional_box_preserves_thin_lines_and_orientation() {

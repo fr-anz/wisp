@@ -1,3 +1,6 @@
+pub mod atspi;
+pub mod niri;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
@@ -29,6 +32,16 @@ fn process(program: &str, args: &[&str]) -> Command {
     cmd
 }
 pub(crate) async fn query(program: &str, args: &[&str]) -> Result<String> {
+    if program == "niri"
+        && let ["msg", "-j", command] = args
+        && let Ok(data) = niri::read(command).await
+    {
+        return Ok(data);
+    }
+    query_process(program, args).await
+}
+
+async fn query_process(program: &str, args: &[&str]) -> Result<String> {
     let out = timeout(Duration::from_secs(2), process(program, args).output())
         .await
         .with_context(|| format!("{program} timed out"))?
