@@ -19,9 +19,9 @@ Speak naturally or type a goal — Wisp observes your screen, moves the cursor, 
 
 - **Skydive-style voice workflow** — Press one shortcut (`wisp talk`) to speak with automatic silence detection, or run `wisp live` for continuous hands-free turns. Tap `wisp talk` mid-task to interrupt and redirect Wisp while keeping up to 8 turns of session memory.
 - **Autonomous desktop control** — Continuous Wayland screencopy, smooth virtual pointer motion (left/double/right/middle click, hover, drag, scroll), keyboard shortcuts, workspace switching, dynamic `.desktop` app launching, UI settling, and bounded recovery when a step fails or has no effect.
-- **Live click-through Wayland HUD** — Built with [Quickshell](ui/overlay.qml): reactive microphone waveform bars while speaking, glowing screen border while controlling, animated cursor target rings, expanding click ripples, drag trajectories, and auto-fading reply toasts — without ever stealing window focus.
+- **Live click-through Wayland HUD** — The [Quickshell overlay](ui/overlay.qml) shows your voice waveform, transcript and current step. Wisp acts immediately, tracing clicks and drags on screen while keeping your app focused. A brief toast shows the result.
 - **Model-agnostic brain** — Connects via official **Sign in with ChatGPT** open-source OAuth (no API key required) or any **OpenAI-compatible multimodal endpoint** via `provider.toml` (local VLMs, self-hosted servers, or cloud providers).
-- **Local-first safety net** — Three permission modes (`autonomous`, `manual`, `session`), local confirmation before consequential actions (delete, send, buy, submit, sign out), password-manager & AT-SPI password-field blocking, local Parakeet or Whisper transcription, and an instant `wisp stop` kill switch.
+- **Local-first safety net** — Password-manager & AT-SPI password-field blocking, local Parakeet or Whisper transcription, and an instant `wisp stop` kill switch.
 
 ---
 
@@ -124,56 +124,37 @@ F8 { spawn "wisp" "stop"; }
 
 ---
 
-## Permission Modes
+## Before running a goal
 
-| Mode | Capture & Uploads | Routine Input | Consequential Actions |
-| --- | --- | --- | --- |
-| **`autonomous`** *(default)* | Approved once per task | Automatic with verification & recovery | Always confirmed with target preview |
-| **`manual`** | Reviewed on every frame | Reviewed on every step | Always confirmed with target preview |
-| **`session`** | Approved once per daemon session | Automatic across tasks until revoked or restart | Always confirmed with target preview |
-
-```sh
-wisp mode                   # inspect current mode & live session grant
-wisp mode autonomous        # default: approve once per task
-wisp mode session           # opt-in multi-task session approval (memory only)
-wisp mode manual            # step-by-step review
-wisp revoke session         # immediately clear session approval
-wisp stop                   # emergency stop at any time
-```
-
----
+Wisp immediately sends full desktop images and recent task context to your configured provider. It can click, type, submit forms and delete items without prompting. Close private windows, disable notifications and bind `wisp stop` before starting.
 
 ## Command Reference
 
 | Command | Description |
 | --- | --- |
 | `wisp "GOAL"` | Run autonomous desktop control directly for a typed goal |
-| `wisp talk [--mode MODE]` | Start/finish a voice command, or interrupt & redirect an active task |
+| `wisp talk` | Start/finish a voice command, or interrupt & redirect an active task |
 | `wisp mic [SOURCE\|default]` | List microphones, select a PipeWire input, or follow the system default |
-| `wisp live [--mode MODE]` | Continuous hands-free voice loop |
-| `wisp mode [MODE]` | Show or change the default permission mode (`manual`, `autonomous`, `session`) |
+| `wisp live` | Continuous hands-free voice loop |
 | `wisp reset` | Clear the 8-turn in-memory session history |
 | `wisp stop` | Cancel active work immediately and release held inputs |
 | `wisp login [--consent]` / `logout` | Sign in or revoke the in-memory ChatGPT session |
 | `wisp model [SLUG]` | List or select available models |
 | `wisp stt [auto\|parakeet\|whisper]` | Show available recognizers or save the local transcription backend |
 | `wisp speech off\|contextual\|always` | Configure local spoken cues / optional `espeak-ng` replies |
-| `wisp ask "CMD"` | Run fast, strictly offline local commands (media, tabs, workspaces, Downloads) |
-| `wisp assist --text "GOAL"` | Text-only non-visual assistance with explicit ticket approval |
-| `wisp assist --screen "GOAL"` | AT-SPI browser document reading and heading navigation |
-| `wisp assist --vision "GOAL"` | Single cropped window question via desktop portal |
 | `wisp watch-control [--json]` | Stream live control / voice / cursor HUD events |
-| `wisp permissions` / `status` / `doctor` | Inspect saved grants, daemon state, and local dependencies |
+| `wisp listen` / `wisp release` | Start and submit push-to-talk capture |
+| `wisp status` / `wisp doctor` | Inspect daemon state and local dependencies |
 
 ---
 
 ## Development, Testing & Packaging
 
 ```sh
-# Unit & integration tests (50 tests across workspace)
+# Unit & integration tests
 cargo test --workspace
 
-# Full end-to-end nested Niri verification (Wayland capture, virtual input, voice, overlay, modes)
+# Full end-to-end nested Niri verification (Wayland capture, virtual input, voice, overlay, cancellation)
 WISP_DRIVE=1 probes/desktop.sh
 
 # Build Arch Linux package (outputs target/arch/wisp-local-*.pkg.tar.zst)
@@ -184,12 +165,9 @@ packaging/arch/build.sh
 
 ## Documentation
 
-- [Desktop control & voice guide](docs/drive.md) — Permission modes, recovery loop, live HUD, and safety boundaries
-- [Providers & vision setup](docs/providers.md) — ChatGPT OAuth vs. OpenAI-compatible servers and window crops
+- [Desktop control & voice guide](docs/drive.md) — Recovery loop, live HUD, and safety boundaries
+- [Providers & vision setup](docs/providers.md) — ChatGPT OAuth vs. OpenAI-compatible servers
 - [Local setup & audio](docs/m4.md) — Dependencies, Parakeet and Whisper model verification, spoken replies, and Arch packaging
-- [Screen mode](docs/screen.md) — Accessible browser document reading and heading navigation
-- [Assisted text mode](docs/m3.md) — Offline demo and ChatGPT SIWC architecture
-- [Push-to-talk](docs/m2.md) & [Typed local control](docs/m1.md) — Offline local command foundations
 - [Product requirements](PRD.md) & [Build plan](build.md) — Scope, design principles, and milestone log
 
 ---
@@ -200,7 +178,7 @@ packaging/arch/build.sh
 > **Wisp is experimental software.** Close private windows and keep secrets out of goals and visible screens.
 >
 > - App accessibility (AT-SPI) is best-effort; apps without accessibility trees may prevent Wisp from recognizing sensitive controls automatically.
-> - Always bind `wisp stop` to a reliable Niri shortcut and use `wisp mode manual` when operating on sensitive workflows.
+> - Always bind `wisp stop` to a reliable Niri shortcut.
 > - Already-dispatched input and uploaded frames cannot be recalled.
 
 *License selection is pending prior to formal public release.*

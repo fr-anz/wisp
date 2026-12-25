@@ -29,15 +29,17 @@ Scope {
     readonly property bool controlling: state.active
     readonly property bool recording: state.phase === "listening" || listening
     readonly property bool finished: state.phase === "done" || state.phase === "error"
+    readonly property bool acting: state.phase === "acting"
+    readonly property color accent: recording ? "#78faff" : acting ? "#76ffd8"
+                                    : state.phase === "error" ? "#ff9aaa" : "#b7a1ff"
     property bool showReply: false
     Timer {
         id: dismiss
-        interval: 4800
+        interval: 5500
         onTriggered: root.showReply = false
     }
     readonly property string activity: {
         switch (state.phase) {
-        case "confirming": return "Waiting for confirmation"
         case "thinking": return "Thinking…"
         case "observing": return "Observing…"
         default: return state.action || "Waiting…"
@@ -84,83 +86,192 @@ Scope {
         mask: Region {}
         color: "transparent"
 
-        property var points: []
+        property real prevX: -1
+        property real prevY: -1
+        property real tx: 0
+        property real ty: 0
+        property real endX: 0
+        property real endY: 0
+        property bool dragging: false
         property string action: ""
+        property real glide: 1
+        property real travel: 0
+        property real wave: 0
+
         function clearAction() {
-            fade.stop()
+            sweep.stop()
             trail.opacity = 0
-            points = []
+            prevX = -1
         }
         function showAction(event) {
-            points = event.points
+            sweep.stop()
+            if (prevX >= 0) {
+                prevX = endX
+                prevY = endY
+            }
+            const first = event.points[0]
+            const last = event.points[event.points.length - 1]
+            tx = first[0] * width / 1000
+            ty = first[1] * height / 1000
+            endX = last[0] * width / 1000
+            endY = last[1] * height / 1000
+            if (prevX < 0) {
+                prevX = tx
+                prevY = ty
+            }
             action = event.action
-            trail.requestPaint()
-            ripple.restart()
-            fade.restart()
+            dragging = event.points.length === 2
+            travel = 0
+            wave = 0
+            trail.opacity = 1
+            sweep.start()
         }
 
-        Repeater {
-            model: 5
-            Rectangle {
-                required property int index
+        // Keep the idle variation below the screen-change detector's pixel threshold.
+        Item {
+            anchors.fill: parent
+            opacity: root.acting ? 1 : 0.76
+            Behavior on opacity { NumberAnimation { duration: 100 } }
+            Item {
                 anchors.fill: parent
-                anchors.margins: index * 2
-                color: "transparent"
-                border.width: 2
-                border.color: index === 0 ? "#87e8ff" : "#a28bff"
-                opacity: index === 0 ? 0.85 : 0.38 / index
+                SequentialAnimation on opacity {
+                    running: root.controlling
+                    loops: Animation.Infinite
+                    NumberAnimation { from: 0.84; to: 0.96; duration: 1650; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 0.84; duration: 1650; easing.type: Easing.InOutSine }
+                }
+                Repeater {
+                    model: 9
+                    Rectangle {
+                        required property int index
+                        anchors.fill: parent
+                        anchors.margins: index * 2
+                        radius: Math.max(0, 16 - index * 2)
+                        color: "transparent"
+                        border.width: 2
+                        border.color: Qt.rgba(0.35 + index * 0.055, 0.96 - index * 0.065, 1, 1)
+                        opacity: index === 0 ? 0.55 : 0.26 * Math.exp(-0.42 * (index - 1))
+                    }
+                }
             }
         }
-        Canvas {
+        ParallelAnimation {
+            id: sweep
+            SequentialAnimation {
+                NumberAnimation { target: cursor; property: "glide"; from: 0; to: 1; duration: 180; easing.type: Easing.OutCubic }
+                NumberAnimation { target: cursor; property: "travel"; to: 1; duration: 290; easing.type: Easing.InOutCubic }
+            }
+            SequentialAnimation {
+                PauseAnimation { duration: 150 }
+                NumberAnimation { target: cursor; property: "wave"; to: 1.25; duration: 620 }
+            }
+            SequentialAnimation {
+                PauseAnimation { duration: 500 }
+                NumberAnimation { target: trail; property: "opacity"; to: 0; duration: 300; easing.type: Easing.InOutSine }
+            }
+        }
+        Item {
             id: trail
             anchors.fill: parent
             opacity: 0
-            readonly property real tx: cursor.points.length ? cursor.points[0][0] * width / 1000 : 0
-            readonly property real ty: cursor.points.length ? cursor.points[0][1] * height / 1000 : 0
-            onPaint: {
-                const ctx = getContext("2d")
-                ctx.clearRect(0, 0, width, height)
-                if (!cursor.points.length) return
-                ctx.shadowColor = "#8262ff"
-                ctx.shadowBlur = 10
-                ctx.lineWidth = 3
-                ctx.strokeStyle = "#88faff"
-                if (cursor.points.length === 2) {
-                    ctx.beginPath()
-                    ctx.moveTo(tx, ty)
-                    ctx.lineTo(cursor.points[1][0] * width / 1000, cursor.points[1][1] * height / 1000)
-                    ctx.stroke()
+            readonly property real dx: cursor.endX - cursor.tx
+            readonly property real dy: cursor.endY - cursor.ty
+            readonly property real headX: cursor.prevX + (cursor.tx - cursor.prevX) * cursor.glide + dx * cursor.travel
+            readonly property real headY: cursor.prevY + (cursor.ty - cursor.prevY) * cursor.glide + dy * cursor.travel
+
+            Item {
+                visible: cursor.dragging
+                x: cursor.tx
+                y: cursor.ty
+                width: Math.sqrt(trail.dx * trail.dx + trail.dy * trail.dy)
+                rotation: Math.atan2(trail.dy, trail.dx) * 180 / Math.PI
+                transformOrigin: Item.Left
+                Repeater {
+                    model: 3
+                    Rectangle {
+                        required property int index
+                        width: parent.width
+                        height: 12 - index * 5
+                        y: -height / 2
+                        radius: height / 2
+                        color: index === 2 ? "#b9ffff" : "#927aff"
+                        opacity: [0.18, 0.42, 1][index]
+                    }
                 }
-                for (const p of cursor.points) {
-                    ctx.beginPath()
-                    ctx.arc(p[0] * width / 1000, p[1] * height / 1000, 13, 0, 2 * Math.PI)
-                    ctx.stroke()
+                Repeater {
+                    model: 2
+                    Rectangle {
+                        required property int index
+                        x: parent.width - width
+                        y: -height / 2
+                        width: 14
+                        height: 3
+                        radius: 2
+                        color: "#b9ffff"
+                        transformOrigin: Item.Right
+                        rotation: index ? 34 : -34
+                    }
+                }
+            }
+            Repeater {
+                model: 9
+                Rectangle {
+                    required property int index
+                    readonly property real lag: (index + 1) / 10
+                    readonly property real tail: lag * cursor.glide * (1 - cursor.glide)
+                    x: trail.headX - (cursor.tx - cursor.prevX) * tail - width / 2
+                    y: trail.headY - (cursor.ty - cursor.prevY) * tail - height / 2
+                    width: 15 - index
+                    height: width
+                    radius: width / 2
+                    color: index < 4 ? "#71faff" : "#ab91ff"
+                    opacity: (1 - lag) * (1 - cursor.glide)
+                }
+            }
+            Repeater {
+                model: 2
+                Rectangle {
+                    required property int index
+                    readonly property real progress: cursor.wave - index * 0.25
+                    x: cursor.tx - width / 2
+                    y: cursor.ty - height / 2
+                    width: 24
+                    height: width
+                    radius: width / 2
+                    color: "transparent"
+                    border.color: index ? "#c1a8ff" : "#94ffff"
+                    border.width: 2 / scale
+                    scale: 1 + 2.5 * Math.max(0, progress)
+                    opacity: progress > 0 ? Math.max(0, 1 - progress) : 0
+                }
+            }
+            Item {
+                x: trail.headX
+                y: trail.headY
+                Repeater {
+                    model: 5
+                    Rectangle {
+                        required property int index
+                        anchors.centerIn: parent
+                        width: [46, 34, 23, 15, 8][index]
+                        height: width
+                        radius: width / 2
+                        color: ["#259472ff", "#48756bff", "#803ce9ff", "#61f5ff", "#ffffff"][index]
+                        border.color: index === 2 ? "#b6ffff" : "transparent"
+                    }
                 }
             }
             Rectangle {
-                id: pulse
-                x: trail.tx - width / 2
-                y: trail.ty - height / 2
-                width: 30
-                height: width
-                radius: width / 2
-                color: "transparent"
-                border.width: 2
-                border.color: "#dfcaff"
-                ParallelAnimation {
-                    id: ripple
-                    NumberAnimation { target: pulse; property: "scale"; from: 1; to: 3; duration: 650; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: pulse; property: "opacity"; from: 1; to: 0; duration: 650 }
-                }
-            }
-            Rectangle {
-                x: Math.max(5, Math.min(trail.width - width - 5, trail.tx + 19))
-                y: trail.ty < 52 ? trail.ty + 20 : trail.ty - 46
-                width: badge.implicitWidth + 22
-                height: 27
+                x: Math.max(6, Math.min(trail.width - width - 6, trail.headX + 20))
+                y: trail.headY < 55 ? trail.headY + 21 : trail.headY - 49
+                width: badge.implicitWidth + 24
+                height: 29
                 radius: 14
-                color: "#ed19182f"
-                border.color: "#af9aff"
+                gradient: Gradient {
+                    GradientStop { position: 0; color: "#ed353455" }
+                    GradientStop { position: 1; color: "#e5131222" }
+                }
+                border.color: "#b29cdfff"
                 Text {
                     id: badge
                     anchors.centerIn: parent
@@ -170,25 +281,19 @@ Scope {
                     font.weight: Font.DemiBold
                 }
             }
-            SequentialAnimation {
-                id: fade
-                PropertyAction { target: trail; property: "opacity"; value: 1 }
-                PauseAnimation { duration: cursor.points.length === 2 ? 550 : 350 }
-                NumberAnimation { target: trail; property: "opacity"; to: 0; duration: 350 }
-            }
         }
     }
 
     PanelWindow {
         visible: root.recording || root.controlling || root.state.phase === "transcribing"
-                 || root.state.phase === "thinking" || toast.opacity > 0
+                 || root.state.phase === "thinking" || root.showReply || toast.opacity > 0
         WlrLayershell.namespace: "wisp-mic"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
         WlrLayershell.layer: WlrLayer.Overlay
         anchors.bottom: true
         margins.bottom: 20
         implicitWidth: 600
-        implicitHeight: 180
+        implicitHeight: 210
         exclusiveZone: -1
         color: "transparent"
         mask: Region {}
@@ -196,12 +301,13 @@ Scope {
         Rectangle {
             id: toast
             anchors.bottom: pill.top
-            anchors.bottomMargin: 10
+            anchors.bottomMargin: root.showReply ? 12 : -2
+            Behavior on anchors.bottomMargin { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 520
+            width: Math.min(540, Math.max(160, answer.implicitWidth + 40))
             height: answer.implicitHeight + 32
             radius: 18
-            color: "#f219192c"
+            color: "#f2131222"
             border.color: root.state.phase === "error" ? "#fb939b" : "#7caccd"
             opacity: root.showReply ? 1 : 0
             Behavior on opacity { NumberAnimation { duration: 190 } }
@@ -213,6 +319,7 @@ Scope {
                 text: root.state.reply || ""
                 color: "#f3f7ff"
                 font.pixelSize: 15
+                horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
                 maximumLineCount: 4
                 elide: Text.ElideRight
@@ -223,72 +330,90 @@ Scope {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 6
             anchors.horizontalCenter: parent.horizontalCenter
-            width: root.controlling ? 580 : root.recording ? 300 : root.state.heard ? 510 : 230
-            height: 48
-            radius: 24
-            color: "#181527"
-            border.color: root.recording ? "#85faff" : "#ad9af5"
-            Repeater {
-                model: root.recording ? 3 : 0
-                Rectangle {
-                    required property int index
-                    anchors.fill: parent
-                    anchors.margins: -2 * (index + 1)
-                    radius: height / 2
-                    color: "transparent"
-                    border.width: 2
-                    border.color: "#68f5ff"
-                    opacity: 0.24 / (index + 1)
+            width: root.recording ? 260 : root.controlling ? (root.state.heard ? 570 : 355)
+                   : root.state.heard ? 485 : 215
+            Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+            height: 50
+            radius: 25
+            color: "#eb131222"
+            border.color: root.recording || root.acting ? "#9e81faff" : "#adab99ff"
+
+            Item {
+                x: 27
+                anchors.verticalCenter: parent.verticalCenter
+                SequentialAnimation on scale {
+                    running: root.controlling || root.recording || root.state.phase === "thinking"
+                    loops: Animation.Infinite
+                    NumberAnimation { from: 0.88; to: 1.12; duration: root.acting ? 270 : 900; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 0.88; duration: root.acting ? 270 : 900; easing.type: Easing.InOutSine }
+                }
+                Repeater {
+                    model: 4
+                    Rectangle {
+                        required property int index
+                        anchors.centerIn: parent
+                        width: 32 - index * 8
+                        height: width
+                        radius: width / 2
+                        color: index === 3 && (root.controlling || root.recording) ? "#adffff" : root.accent
+                        opacity: [0.09, 0.2, 0.65, 1][index]
+                    }
                 }
             }
             Row {
                 visible: root.recording
-                x: 22
-                height: 30
+                x: 51
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 3
                 Repeater {
-                    model: 10
+                    model: 12
                     Rectangle {
                         required property int index
                         anchors.verticalCenter: parent.verticalCenter
                         width: 3
                         radius: 2
-                        color: "#83f5ef"
-                        height: 5 + (root.state.level || 0) * (16 + 9 * Math.sin(index * 1.8 + root.state.seq))
-                        Behavior on height { NumberAnimation { duration: 85 } }
+                        color: Qt.rgba(0.42 + index * 0.02, 1 - index * 0.02, 1, 1)
+                        height: 4 + (root.state.level || 0) * (18 + 10 * Math.sin(index * 1.2 + root.state.seq * 0.65))
+                        Behavior on height { NumberAnimation { duration: 95; easing.type: Easing.OutSine } }
                     }
                 }
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                x: root.recording ? 94 : 22
-                width: parent.width - x - (root.controlling ? 148 : 20)
+                x: root.recording ? 137 : 49
+                width: Math.max(0, parent.width - x - (stopBadge.visible ? 120 : 18))
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
                 text: {
-                    if (root.recording) return "Listening… speak now"
+                    if (root.recording) return "Listening…"
                     if (root.state.phase === "transcribing") return "Transcribing…"
                     const heard = root.state.heard ? "  ·  “" + root.state.heard + "”" : ""
-                    if (root.controlling) return "Wisp · " + root.state.mode + " · Step " + root.state.step + " · " + root.activity + heard
+                    if (root.controlling) return "Step " + root.state.step + " · " + root.activity + heard
                     if (root.finished) return (root.state.phase === "error" ? "Wisp · Error" : "Wisp · Done") + heard
                     return root.activity + heard
                 }
                 font.pixelSize: 15
-                // Keep glyph antialiasing stable between desktop verification frames.
                 renderType: Text.CurveRendering
                 font.features: ({ "tnum": 1 })
                 font.weight: Font.DemiBold
-                color: "#ffffff"
+                color: "#f8f8ff"
             }
-            Text {
-                visible: root.controlling
+            Rectangle {
+                id: stopBadge
+                visible: root.controlling && !root.recording
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.right: parent.right
-                anchors.rightMargin: 20
-                text: "Stop: wisp stop"
-                color: "#b2e8ff"
-                font.pixelSize: 14
+                anchors.rightMargin: 14
+                width: 88
+                height: 24
+                radius: 12
+                color: "#16b8cbff"
+                Text {
+                    anchors.centerIn: parent
+                    text: "wisp stop"
+                    color: "#b9c1d8"
+                    font.pixelSize: 12
+                }
             }
         }
     }
