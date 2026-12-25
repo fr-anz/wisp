@@ -213,19 +213,22 @@ print(Path(os.environ['HOME'],'utterance').read_text())
         stream = subprocess.Popen([bin_dir/"wisp", "watch-control","--json"], stdout=state_log)
         # Nested 1280x800 output. A click through the label reaches GTK, while
         # only the circle at the right of the listening pill cancels capture.
+        # Span the output so the corner pill has a GTK event target beneath it.
+        subprocess.run(["niri", "msg", "action", "maximize-column"], check=True)
         assert "Listening" in wisp("ptt")
         time.sleep(1.8)
         passive_mic()
         assert "Wisp listening" in wisp("status")
-        for x in (620, 703):
-            subprocess.run(["xdotool", "mousemove", str(x), "681", "sleep", ".2", "click", "1"], check=True)
+        for x in (1150, 1241):
+            subprocess.run(["xdotool", "mousemove", str(x), "669", "sleep", ".2", "click", "1"], check=True)
             time.sleep(.2)
-            if x == 620:
+            if x == 1150:
                 assert "Wisp listening" in wisp("status")
                 passive_mic()
         assert "Wisp idle" in wisp("status")
         assert '"phase":"transcribing"' not in (home/"states").read_text()
         assert json.loads(subprocess.check_output(["niri","msg","-j","focused-window"]))["id"] == target["id"]
+        subprocess.run(["niri", "msg", "action", "maximize-column"], check=True)
         print("PASS  PTT held through silence, click-through label and Stop without focus change")
         actions = ["focus 999999", "key Escape", "wait", "type Wisp", "key Ctrl+a",
                    "key Ctrl+Shift+z", "move 200 400", "right 210 450", "middle 220 470",

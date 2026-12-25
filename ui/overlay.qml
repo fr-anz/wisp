@@ -46,12 +46,15 @@ Scope {
             onRead: data => {
                 const event = JSON.parse(data)
                 if (event.seq === root.state.seq) return
-                if ((root.finished || root.state.phase === "idle") && !["idle","done","error"].includes(event.phase))
-                    cursor.rest()
                 root.state = event
-                if (root.finished) dismiss.restart()
-                if (event.phase === "acting" && event.points.length) cursor.showAction(event)
-                else cursor.clearAction()
+                if (root.finished) {
+                    dismiss.restart()
+                    cursor.fly([[cursor.restU, cursor.restV]], false)
+                } else if (event.phase === "acting" && event.points.length) {
+                    cursor.fly(event.points, event.action !== "Move")
+                } else if (event.phase === "idle" || event.phase === "listening") {
+                    cursor.rest()
+                }
             }
         }
         onExited: {
@@ -73,177 +76,256 @@ Scope {
         mask: Region { item: stopHitbox; shape: RegionShape.Ellipse }
         color: "transparent"
 
-        // Keep positions normalized even while the layer is unmapped.
-        property real u: 500
-        property real v: 760
-        readonly property real tipX: u * width / 1000
-        readonly property real tipY: v * height / 1000
-        property real lean: 0
-        property real breath: 0
+        readonly property real restU: 920
+        readonly property real restV: 905
+        readonly property bool reduced: Quickshell.env("WISP_REDUCED_MOTION") === "1"
+        readonly property bool alive: !reduced && !glide.running && (root.recording || root.state.phase === "thinking")
+        readonly property color accent: root.recording ? "#2dd4bf" : root.state.phase === "error" ? "#fb7185"
+            : root.thinking ? "#a78bfa" : "#5eead4"
+        readonly property color light: root.recording ? "#67e8f9" : root.state.phase === "error" ? "#fecaca"
+            : root.thinking ? "#38bdf8" : "#fde68a"
         property real level: root.recording ? root.state.level || 0 : 0
         Behavior on level { NumberAnimation { duration: 85 } }
-        property var points: []
-        function clearAction() {
+
+        // Snapshot each flight so later observation events cannot retarget it.
+        property real startU: restU
+        property real startV: restV
+        property var points: [[restU, restV]]
+        property bool press: false
+        property real travel: 1
+        property real drag: 0
+        readonly property real u: startU + (points[0][0] - startU) * travel
+            + (points.length === 2 ? (points[1][0] - points[0][0]) * drag : 0)
+        readonly property real v: startV + (points[0][1] - startV) * travel
+            + (points.length === 2 ? (points[1][1] - points[0][1]) * drag : 0)
+        readonly property real arc: reduced ? 0 : 4 * travel * (1 - travel)
+        readonly property real tipX: u * width / 1000
+        readonly property real tipY: v * height / 1000 - arc * Math.min(48, Math.abs(points[0][0] - startU) / 10, v * height / 1000)
+        function rest() {
             glide.stop()
             tap.stop()
             pointer.scale = 1
-            lean = 0
-            points = []
+            points = [[restU, restV]]
+            travel = 1
+            drag = 0
         }
-        function rest() {
-            clearAction()
-            u = 500
-            v = 760
-        }
-        function showAction(event) {
-            clearAction()
-            points = event.points
-            lean = Math.max(-14, Math.min(14, (points[0][0] - u) / 12))
+        function fly(targets, click) {
+            const x = u, y = height ? tipY * 1000 / height : v
+            glide.stop()
+            startU = x
+            startV = y
+            points = targets
+            press = click
+            travel = reduced ? 1 : 0
+            drag = 0
+            trail.samples = []
             glide.start()
         }
         SequentialAnimation {
             id: glide
-            ParallelAnimation {
-                NumberAnimation { target: cursor; property: "u"; to: cursor.points[0]?.[0] ?? 500; duration: 200; easing.type: Easing.OutCubic }
-                NumberAnimation { target: cursor; property: "v"; to: cursor.points[0]?.[1] ?? 760; duration: 200; easing.type: Easing.OutCubic }
-                NumberAnimation { target: cursor; property: "lean"; to: 0; duration: 200 }
+            NumberAnimation { target: cursor; property: "travel"; to: 1; duration: 310; easing.type: Easing.OutCubic }
+            ScriptAction {
+                script: if (cursor.press) {
+                    ripple.x = cursor.tipX - ripple.radius
+                    ripple.y = cursor.tipY - ripple.radius
+                    tap.restart()
+                }
             }
-            ScriptAction { script: if (root.state.action !== "Move") tap.restart() }
-            ParallelAnimation {
-                NumberAnimation { target: cursor; property: "u"; to: cursor.points[1]?.[0] ?? cursor.points[0]?.[0] ?? 500; duration: cursor.points.length === 2 ? 320 : 0 }
-                NumberAnimation { target: cursor; property: "v"; to: cursor.points[1]?.[1] ?? cursor.points[0]?.[1] ?? 760; duration: cursor.points.length === 2 ? 320 : 0 }
+            PauseAnimation { duration: cursor.points.length === 2 ? 65 : 0 }
+            NumberAnimation { target: cursor; property: "drag"; to: 1; duration: cursor.points.length === 2 ? 320 : 0 }
+        }
+        ParallelAnimation {
+            id: tap
+            NumberAnimation { target: ripple; property: "scale"; from: 0.15; to: 1; duration: 400; easing.type: Easing.OutCubic }
+            NumberAnimation { target: ripple; property: "opacity"; from: 1; to: 0; duration: 400 }
+            SequentialAnimation {
+                NumberAnimation { target: pointer; property: "scale"; to: 0.82; duration: 70 }
+                NumberAnimation { target: pointer; property: "scale"; to: 1; duration: 210; easing.type: Easing.OutBack }
             }
         }
-        SequentialAnimation {
-            id: tap
-            ParallelAnimation {
-                NumberAnimation { target: ripple; property: "scale"; from: 0.15; to: 1; duration: 470; easing.type: Easing.OutCubic }
-                NumberAnimation { target: ripple; property: "opacity"; from: 1; to: 0; duration: 470 }
-                SequentialAnimation {
-                    NumberAnimation { target: pointer; property: "scale"; to: 0.82; duration: 70 }
-                    NumberAnimation { target: pointer; property: "scale"; to: 1; duration: 210; easing.type: Easing.OutBack }
+        property real phase: 0
+        NumberAnimation on phase {
+            running: cursor.visible && !cursor.reduced && (cursor.alive || root.controlling) && root.state.phase !== "observing"
+            loops: Animation.Infinite
+            from: 0; to: 2 * Math.PI; duration: 3400
+        }
+        Rectangle {
+            anchors.fill: parent
+            color: "transparent"
+            visible: root.controlling
+            border.width: 2
+            border.color: Qt.tint("#2dd4bf", Qt.alpha("#a78bfa", opacity))
+            opacity: 0.32 + 0.12 * Math.sin(cursor.phase)
+        }
+        Canvas {
+            id: trail
+            // Half-resolution bloom keeps texture uploads small on large outputs.
+            width: cursor.width / 2; height: cursor.height / 2
+            transformOrigin: Item.TopLeft
+            scale: 2
+            visible: glide.running && !cursor.reduced
+            property var samples: []
+            Timer {
+                running: trail.visible
+                interval: 16; repeat: true; triggeredOnStart: true
+                onTriggered: {
+                    trail.samples.push([cursor.tipX, cursor.tipY])
+                    if (trail.samples.length > 14) trail.samples.shift()
+                    trail.requestPaint()
+                }
+            }
+            onPaint: {
+                const c = getContext("2d")
+                c.reset()
+                c.scale(0.5, 0.5)
+                c.lineCap = "round"
+                for (let i = 1; i < samples.length; ++i) {
+                    const t = (14 - samples.length + i) / 13
+                    c.beginPath()
+                    c.moveTo(...samples[i-1])
+                    c.lineTo(...samples[i])
+                    c.strokeStyle = cursor.accent
+                    c.globalAlpha = t * 0.22
+                    c.lineWidth = 11 * t
+                    c.stroke()
+                    c.strokeStyle = cursor.light
+                    c.globalAlpha = t * t * 0.9
+                    c.lineWidth = 3.5 * t
+                    c.stroke()
                 }
             }
         }
-        SequentialAnimation on breath {
-            running: cursor.visible
-            loops: Animation.Infinite
-            NumberAnimation { to: 1; duration: 1550; easing.type: Easing.InOutSine }
-            NumberAnimation { to: 0; duration: 1550; easing.type: Easing.InOutSine }
-        }
-        Repeater {
-            model: 5
-            Rectangle {
-                required property int index
-                anchors.fill: parent
-                color: "transparent"
-                visible: root.controlling
-                border.width: 2 + index * 3
-                border.color: "#38bdf8"
-                opacity: (0.10 + cursor.breath * 0.016) / (index + 1)
-            }
-        }
         Canvas {
-            id: path
             anchors.fill: parent
-            visible: cursor.points.length === 2
+            visible: glide.running && cursor.points.length === 2 && cursor.travel === 1
             onVisibleChanged: if (visible) requestPaint()
             onPaint: {
                 if (!visible) return
-                const ctx = getContext("2d")
-                ctx.reset()
-                const a = cursor.points[0], b = cursor.points[1]
-                const dx = (b[0] - a[0]) * width / 1000, dy = (b[1] - a[1]) * height / 1000
-                ctx.translate(b[0] * width / 1000, b[1] * height / 1000)
-                ctx.rotate(Math.atan2(dy, dx))
-                ctx.lineCap = "round"
-                ctx.lineJoin = "round"
-                ctx.beginPath()
-                ctx.moveTo(-Math.hypot(dx, dy), 0)
-                ctx.lineTo(0, 0)
-                ctx.lineTo(-11, -7)
-                ctx.moveTo(0, 0)
-                ctx.lineTo(-11, 7)
-                ctx.lineWidth = 9
-                ctx.strokeStyle = "#527dd3fc"
-                ctx.stroke()
-                ctx.lineWidth = 3
-                ctx.strokeStyle = "#38bdf8"
-                ctx.stroke()
+                const c = getContext("2d")
+                c.reset()
+                const [a,b] = cursor.points
+                const dx = (b[0]-a[0])*width/1000, dy = (b[1]-a[1])*height/1000
+                c.translate(b[0]*width/1000, b[1]*height/1000)
+                c.rotate(Math.atan2(dy,dx))
+                c.beginPath()
+                c.moveTo(-Math.hypot(dx,dy),0)
+                c.lineTo(0,0)
+                c.lineTo(-10,-6)
+                c.moveTo(0,0)
+                c.lineTo(-10,6)
+                c.lineWidth = 7
+                c.strokeStyle = "#405eead4"
+                c.stroke()
+                c.lineWidth = 1.5
+                c.strokeStyle = "#5eead4"
+                c.stroke()
             }
         }
         Rectangle {
             id: ripple
             visible: tap.running
-            width: 76; height: width; radius: width / 2
-            x: (cursor.points[0]?.[0] ?? 0) * cursor.width / 1000 - radius
-            y: (cursor.points[0]?.[1] ?? 0) * cursor.height / 1000 - radius
+            width: 72; height: width; radius: width / 2
             color: "transparent"
             border.width: 2
-            border.color: "#38bdf8"
+            border.color: "#fde68a"
+            Repeater {
+                model: 6
+                Item {
+                    required property int index
+                    anchors.centerIn: parent
+                    rotation: index * 60 + 15
+                    Rectangle { y: -46; width: 2; height: 7; radius: 1; color: "#fff4c2" }
+                }
+            }
         }
         Item {
             id: pointer
             x: cursor.tipX
-            y: cursor.tipY
-            rotation: cursor.lean
+            y: cursor.tipY + (cursor.alive ? 3.5 * Math.sin(cursor.phase) : 0)
+            rotation: cursor.arc * Math.max(-22, Math.min(22, (cursor.points[0][0]-cursor.startU)/10))
             Canvas {
-                x: -40; y: -38; width: 100; height: 100
-                // Keep the sampled observing phase stable for desktop change detection.
-                readonly property bool sampling: root.state.phase === "observing"
-                scale: 1 + (sampling ? 0.005 : 0.045) * cursor.breath + cursor.level * 0.24
-                rotation: sampling ? cursor.breath * 1.5 : 0
-                RotationAnimation on rotation {
-                    running: cursor.visible && root.state.phase === "thinking"
-                    loops: Animation.Infinite
-                    from: 0; to: 360; duration: 27000
-                }
+                x: -19; y: -19; width: 60; height: 60
+                readonly property color rim: cursor.accent
+                readonly property color core: cursor.light
+                onRimChanged: requestPaint()
+                onCoreChanged: requestPaint()
+                scale: 1 + cursor.level * 0.2
                 onPaint: {
                     const c = getContext("2d")
-                    const glow = c.createRadialGradient(50,50,16,50,50,50)
-                    glow.addColorStop(0,"#907dd3fc")
-                    glow.addColorStop(1,"#0038bdf8")
-                    c.fillStyle = glow
-                    c.fillRect(0,0,100,100)
-                    const cloud = c.createRadialGradient(45,41,3,50,50,36)
-                    cloud.addColorStop(0,"#f0f4fcff")
-                    cloud.addColorStop(0.65,"#ddbceaff")
-                    cloud.addColorStop(1,"#aa38bdf8")
-                    c.fillStyle = cloud
+                    c.reset()
+                    const halo = c.createRadialGradient(30,30,6,30,30,30)
+                    halo.addColorStop(0, rim)
+                    halo.addColorStop(1, Qt.alpha(rim, 0))
+                    c.fillStyle = halo
+                    c.fillRect(0,0,60,60)
+
+                    // A hooked flame curls back around a white-hot heart.
+                    const flame = c.createRadialGradient(29,34,2,29,34,26)
+                    flame.addColorStop(0, "#f8ffff")
+                    flame.addColorStop(0.48, core)
+                    flame.addColorStop(1, rim)
+                    c.fillStyle = flame
                     c.beginPath()
-                    for (const [x,y,r] of [[49,37,19],[65,43,15],[66,58,14],[52,64,18],[34,58,15],[34,42,14]]) {
-                        c.moveTo(x+r,y)
-                        c.arc(x,y,r,0,2*Math.PI)
-                    }
+                    c.moveTo(41,3)
+                    c.bezierCurveTo(34,17,52,21,48,36)
+                    c.bezierCurveTo(43,57,10,53,11,32)
+                    c.quadraticCurveTo(11,24,18,18)
+                    c.quadraticCurveTo(16,25,22,27)
+                    c.bezierCurveTo(21,15,34,16,41,3)
+                    c.fill()
+                    c.beginPath()
+                    c.moveTo(35,17)
+                    c.bezierCurveTo(34,25,46,28,41,37)
+                    c.quadraticCurveTo(42,30,32,27)
+                    c.closePath()
+                    c.fillStyle = "#adffffff"
                     c.fill()
                 }
             }
+            Repeater {
+                model: 3
+                Rectangle {
+                    required property int index
+                    readonly property real angle: index * 2.1 + (cursor.alive ? cursor.phase : 0)
+                    readonly property real orbit: 23 + 3 * index + cursor.level * 6
+                    x: 10 + orbit * Math.cos(angle)
+                    y: 9 + orbit * Math.sin(angle)
+                    width: 3 + cursor.level * 2; height: width; radius: width/2
+                    color: index === 1 ? cursor.accent : cursor.light
+                }
+            }
             Canvas {
-                x: -4; y: -4; width: 35; height: 38
+                x: -2; y: -2; width: 32; height: 34
+                readonly property color edge: cursor.accent
+                onEdgeChanged: requestPaint()
                 onPaint: {
                     const c = getContext("2d")
-                    c.translate(4,4)
+                    c.reset()
+                    c.translate(2,2)
                     c.beginPath()
-                    c.moveTo(0,2)
-                    c.quadraticCurveTo(-0.6,-1,2,0)
-                    c.lineTo(24,12)
-                    c.quadraticCurveTo(27,14,24,15)
-                    c.lineTo(15,17)
-                    c.lineTo(10,26)
-                    c.quadraticCurveTo(8,29,7,25)
+                    c.moveTo(0,0)
+                    c.lineTo(25,13)
+                    c.lineTo(14,16)
+                    c.lineTo(8,27)
                     c.closePath()
                     c.lineJoin = "round"
-                    c.lineWidth = 3
-                    c.strokeStyle = "#f4f9ff"
+                    c.lineWidth = 1.6
+                    c.strokeStyle = edge
                     c.stroke()
-                    c.fillStyle = "#0c2d48"
+                    c.fillStyle = "#0b0f19"
+                    c.fill()
+                    c.beginPath()
+                    c.moveTo(3,3)
+                    c.lineTo(21,12.5)
+                    c.lineTo(14,14.5)
+                    c.fillStyle = "#39465b"
                     c.fill()
                 }
             }
         }
-        component Frost: Rectangle {
-            color: "#f7f4f9ff"
-            border.color: "#c2e4fa"
+        component Glass: Rectangle {
+            color: "#e80d111a"
+            border.color: Qt.alpha(cursor.accent, 0.34)
             Rectangle {
                 z: -1
                 anchors.fill: parent
@@ -251,23 +333,24 @@ Scope {
                 anchors.topMargin: 2
                 anchors.bottomMargin: -4
                 radius: parent.radius
-                color: "#240c2d48"
+                color: "#38040913"
             }
         }
-        Frost {
+        Glass {
             id: pill
             height: 38; radius: height / 2
             width: Math.min(cursor.width - 12, root.recording ? 164 : label.implicitWidth + (root.busy ? 60 : 32))
             x: Math.round(Math.max(6, Math.min(cursor.width - width - 6, cursor.tipX - width/2)))
-            y: Math.round(cursor.tipY + 54 + height < cursor.height - 8 ? cursor.tipY + 54 : Math.max(6, cursor.tipY - height - 36))
+            y: Math.round(Math.max(8, Math.min(cursor.height - height - 8,
+                cursor.tipY >= height + 44 ? cursor.tipY - height - 36 : cursor.tipY + 50)))
             Row {
                 anchors.verticalCenter: parent.verticalCenter
                 x: 16; spacing: 10
                 Text {
                     id: label
                     text: root.activity
-                    color: "#20394f"
-                    font.pixelSize: 14
+                    color: "#f1f5f9"
+                    font.pixelSize: 13
                     font.weight: Font.DemiBold
                 }
                 Row {
@@ -282,7 +365,7 @@ Scope {
                             width: 3; radius: 1.5
                             height: 4 + cursor.level * [7,13,17,10,6][index]
                             anchors.verticalCenter: parent.verticalCenter
-                            color: "#149ddd"
+                            color: index % 2 ? cursor.light : cursor.accent
                         }
                     }
                 }
@@ -295,7 +378,8 @@ Scope {
             visible: width > 0
             x: pill.x + pill.width - width - 5
             y: pill.y + 5
-            color: mouse.pressed ? "#38546b" : "#111318"
+            color: mouse.containsMouse ? "#fb7185" : "#22ffffff"
+            border.color: "#44ffffff"
             Rectangle {
                 anchors.centerIn: parent
                 width: 10; height: 10; radius: 2
@@ -303,20 +387,20 @@ Scope {
             }
             MouseArea {
                 id: mouse
+                hoverEnabled: true
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 onClicked: stop.running = true
             }
         }
-        Frost {
+        Glass {
             id: toast
-            visible: root.finished && !!root.state.reply && dismiss.running
+            visible: !glide.running && root.finished && !!root.state.reply && dismiss.running
             width: Math.min(cursor.width - 16, 340, Math.max(150, reply.implicitWidth + 32, heard.implicitWidth + 32))
             height: message.height + 24
             radius: 17
             x: Math.max(8, Math.min(cursor.width - width - 8, pill.x + (pill.width-width)/2))
-            y: pill.y + pill.height + height + 18 < cursor.height ? pill.y + pill.height + 9
-                : Math.max(8, Math.min(pill.y - 9, cursor.tipY - 36) - height)
+            y: Math.max(8, pill.y - height - 9)
             Column {
                 id: message
                 anchors.centerIn: parent
@@ -329,7 +413,7 @@ Scope {
                     text: visible ? "“" + root.state.heard + "”" : ""
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
-                    color: "#537086"; font.pixelSize: 13
+                    color: "#a8b6cc"; font.pixelSize: 13
                 }
                 Text {
                     id: reply
@@ -339,7 +423,7 @@ Scope {
                     wrapMode: Text.Wrap
                     maximumLineCount: 5
                     elide: Text.ElideRight
-                    color: "#20394f"; font.pixelSize: 14
+                    color: "#f1f5f9"; font.pixelSize: 14
                 }
             }
         }

@@ -546,7 +546,7 @@ impl Engine {
                 let mouse = Mouse::open()?;
                 let [x, y] = step.points()[0];
                 // Let the HUD arrive before moving the virtual pointer once.
-                sleep(Duration::from_millis(200)).await;
+                sleep(Duration::from_millis(310)).await;
                 permit().dispatch(|| mouse.motion(x, y))?;
                 match *step {
                     Step::Scroll(_, _, n) => permit().dispatch(|| mouse.scroll(n))?,
@@ -565,6 +565,8 @@ impl Engine {
                     Step::Drag(_, _, u, v) => {
                         permit().dispatch(|| mouse.button(0x110, true))?;
                         let mut held = Held(Some(&mouse));
+                        // Match the brief pickup pause in the overlay.
+                        sleep(Duration::from_millis(65)).await;
                         for i in 1..=20 {
                             sleep(Duration::from_millis(16)).await;
                             permit().dispatch(|| {
