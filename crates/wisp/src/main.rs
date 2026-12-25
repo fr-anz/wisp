@@ -257,22 +257,46 @@ fn has_live_config() -> bool {
     base.is_some_and(|dir| dir.join("wisp/live.toml").is_file())
 }
 
+#[derive(Debug, PartialEq)]
+enum LiveTurn {
+    Reply(String),
+    TaskError(String),
+    Silence,
+    Stop,
+}
+
+fn live_turn(result: Result<String>) -> Result<LiveTurn> {
+    match result {
+        Ok(message) if message.ends_with("\nCancelled") => {
+            print_line(&message)?;
+            Ok(LiveTurn::Stop)
+        }
+        Ok(message) => Ok(LiveTurn::Reply(message)),
+        Err(error) => {
+            let message = error.to_string();
+            // Engine::spoken adds the heard transcript as context only around drive().
+            // Capture, transcription and IPC failures must not start a retry loop.
+            match message.as_str() {
+                "Cancelled" => Ok(LiveTurn::Stop),
+                "No speech detected" => Ok(LiveTurn::Silence),
+                s if s.starts_with("Heard: ") => Ok(LiveTurn::TaskError(message)),
+                _ => Err(error),
+            }
+        }
+    }
+}
+
 async fn live() -> Result<()> {
     let token = request(Command::LiveToken, 0).await?.parse()?;
     eprintln!("Listening live. Say \"stop\" or press Ctrl-C to end.");
     loop {
-        match request(Command::LiveTurn { token }, 0).await {
-            Ok(message) => {
-                print_line(&message)?;
-                if message.ends_with("\nCancelled") {
-                    return Ok(());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            Err(e) if e.to_string() == "Cancelled" => return Ok(()),
-            Err(e) if e.to_string() == "No speech detected" => (),
-            Err(e) => return Err(e),
+        match live_turn(request(Command::LiveTurn { token }, 0).await)? {
+            LiveTurn::Reply(message) => print_line(&message)?,
+            LiveTurn::TaskError(message) => eprintln!("Error: {message}"),
+            LiveTurn::Silence => continue,
+            LiveTurn::Stop => return Ok(()),
         }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
@@ -310,6 +334,52 @@ async fn request(command: Command, delay_secs: u8) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_continues_after_task_errors_and_silence() {
+        let failure = "Heard: open calendar: window not found";
+        assert_eq!(
+            live_turn(Err(anyhow::anyhow!(failure))).unwrap(),
+            LiveTurn::TaskError(failure.into())
+        );
+        assert_eq!(
+            live_turn(Err(anyhow::anyhow!("No speech detected"))).unwrap(),
+            LiveTurn::Silence
+        );
+        assert_eq!(
+            live_turn(Ok("Heard: hello\nHi".into())).unwrap(),
+            LiveTurn::Reply("Heard: hello\nHi".into())
+        );
+    }
+
+    #[test]
+    fn live_stops_on_cancellation_or_spoken_stop() {
+        assert_eq!(
+            live_turn(Err(anyhow::anyhow!("Cancelled"))).unwrap(),
+            LiveTurn::Stop
+        );
+        assert_eq!(
+            live_turn(Ok("Heard: stop\nCancelled".into())).unwrap(),
+            LiveTurn::Stop
+        );
+    }
+
+    #[test]
+    fn live_propagates_capture_and_connection_failures() {
+        for failure in [
+            "No microphone available",
+            "Cannot reach wispd. Start it in the same user session.",
+            "Unexpected daemon response",
+            "Transcription timed out",
+        ] {
+            assert_eq!(
+                live_turn(Err(anyhow::anyhow!(failure)))
+                    .unwrap_err()
+                    .to_string(),
+                failure
+            );
+        }
+    }
 
     #[test]
     fn app_and_provider_commands() {
