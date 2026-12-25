@@ -85,8 +85,7 @@ fn parse(args: &[String]) -> Result<Command> {
             "app" | "setup" | "settings" | "onboarding" | "effort" | "reload-provider" | "ptt"
             | "talk" | "live" | "login" | "logout" | "model" | "models" | "status" | "doctor"
             | "speech" | "stt" | "watch-control" | "watch-mic" | "mic" | "stop" | "listen"
-            | "release" | "reset" | "help" | "assist" | "mode" | "allow" | "deny" | "revoke"
-            | "choose" | "correct" | "permissions" | "ask" | "screen",
+            | "release" | "reset" | "help",
             ..,
         ] => bail!("{HELP}"),
         [_, ..]
@@ -347,6 +346,37 @@ mod tests {
     }
 
     #[test]
+    fn former_commands_can_start_unquoted_goals() {
+        for expected in [
+            "choose the first result",
+            "assist with editing",
+            "mode settings",
+            "allow notifications",
+            "deny access",
+            "revoke access",
+            "correct the spelling",
+            "permissions for this file",
+            "ask for feedback",
+            "screen sharing settings",
+        ] {
+            let args = expected
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(parse(&args), Ok(Command::Drive { goal }) if goal == expected),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_with_extra_arguments_shows_help() {
+        let error = parse(&["stop".into(), "now".into()]).unwrap_err();
+        assert_eq!(error.to_string(), HELP);
+    }
+
+    #[test]
     fn direct_and_voice() {
         for args in [vec!["open firefox"], vec!["open", "firefox"]] {
             assert!(
@@ -363,12 +393,7 @@ mod tests {
             parse(&["live".into(), "--local".into()]),
             Ok(Command::Talk)
         ));
-        for args in [
-            ["talk", "--mode"],
-            ["assist", "--drive"],
-            ["--foo", "bar"],
-            ["stop", "now"],
-        ] {
+        for args in [["talk", "--mode"], ["assist", "--drive"], ["--foo", "bar"]] {
             assert!(parse(&args.map(String::from)).is_err());
         }
     }
