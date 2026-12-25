@@ -198,19 +198,34 @@ impl Step {
 
 #[derive(Default, Deserialize, PartialEq)]
 struct Access {
-    #[serde(default)]
     accessible: bool,
     editable: bool,
     controls: Vec<Control>,
 }
 
 impl Access {
+    async fn check(atspi: &AsyncMutex<AtspiWorker>, query: &Value) -> Result<Self> {
+        let value = atspi
+            .lock()
+            .await
+            .query(query)
+            .await
+            .context(Self::FAILED)?;
+        Self::from_value(value)
+    }
+
+    const FAILED: &'static str =
+        "AT-SPI password-field check failed. Run wisp doctor before retrying desktop control.";
+
     fn from_value(value: Value) -> Result<Self> {
         ensure!(
             value.get("sensitive").and_then(Value::as_bool) != Some(true),
             "Close sensitive fields before desktop control"
         );
-        let mut access: Self = serde_json::from_value(value).unwrap_or_default();
+        ensure!(value.get("sensitive").is_none(), Self::FAILED);
+        // Serde errors can quote untrusted accessibility labels in the IPC reply.
+        let mut access: Self =
+            serde_json::from_value(value).map_err(|_| anyhow::anyhow!(Self::FAILED))?;
         for control in &mut access.controls {
             control.center = control
                 .bounds
@@ -218,26 +233,6 @@ impl Access {
         }
         access.controls.sort_by_key(|c| c.bounds.is_none());
         Ok(access)
-    }
-
-    #[cfg(test)]
-    fn inspect(code: Option<i32>, data: &[u8]) -> Result<Self> {
-        ensure!(
-            code != Some(10),
-            "Close sensitive fields before desktop control"
-        );
-        Ok(if code == Some(0) {
-            let mut access: Self = serde_json::from_slice(data).unwrap_or_default();
-            for control in &mut access.controls {
-                control.center = control
-                    .bounds
-                    .map(|[x, y, u, v]| [x.midpoint(u), y.midpoint(v)]);
-            }
-            access.controls.sort_by_key(|c| c.bounds.is_none());
-            access
-        } else {
-            Self::default()
-        })
     }
 }
 
@@ -383,9 +378,9 @@ impl Scene {
         Ok((workspace, Self::workspace_windows(all, workspace)?))
     }
 
-    async fn quick_check(&self) -> Result<bool> {
-        let (workspace, windows) = Self::active_windows().await?;
-        Ok(workspace == self.workspace && windows == self.windows)
+    async fn recheck(&self, atspi: &AsyncMutex<AtspiWorker>) -> Result<bool> {
+        let current = Self::read_with(atspi).await?;
+        Ok(self.same_target(&current) && self.windows == current.windows)
     }
 
     async fn read_with(atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
@@ -420,14 +415,7 @@ impl Scene {
             .context("No active workspace")?;
         let windows = Self::workspace_windows(all, workspace)?;
         let query = json!({"windows": windows, "output": active[0]["logical"]});
-        let reply = {
-            let mut worker = atspi.lock().await;
-            worker.query(&query).await
-        };
-        let access = match reply {
-            Ok(value) => Access::from_value(value)?,
-            Err(_) => Access::default(),
-        };
+        let access = Access::check(atspi, &query).await?;
         Ok(Self {
             workspace,
             windows,
@@ -779,12 +767,12 @@ impl Engine {
 
     pub(super) async fn execute_live_tool_step(
         &self,
+        scene: &Scene,
         raw: &str,
         epoch: u64,
         pointer: &mut Option<Mouse>,
         keyboard: &mut Option<Keyboard>,
     ) -> Result<String> {
-        let scene = Scene::read_with(&self.atspi).await?;
         let step = Step::parse(raw)?;
         scene.validate(&step)?;
         let launch = match &step {
@@ -805,7 +793,7 @@ impl Engine {
     pub(super) async fn drive(&self, goal: &str, epoch: u64) -> Result<String> {
         ensure!(safe(goal, 1024), "Expected a plain text goal");
         let started = Instant::now();
-        let initial = Scene::read_with(&self.atspi).await?;
+        let mut initial = Scene::read_with(&self.atspi).await?;
         let initial_ms = started.elapsed().as_millis();
         let initial_app = initial.focus().map(|w| w.app_id.clone());
         let check = || {
@@ -880,7 +868,7 @@ impl Engine {
                     },
                     _ => None,
                 };
-                if executed > 0 && !initial.quick_check().await.unwrap_or(false) {
+                if executed > 0 && !initial.recheck(&self.atspi).await? {
                     ok = false;
                     break;
                 }
@@ -910,6 +898,9 @@ impl Engine {
                 }
                 let noun = if executed == 1 { "action" } else { "actions" };
                 return Ok(format!("local · {executed} {noun} · {}", plan.summary));
+            }
+            if executed > 0 {
+                initial = Scene::read_with(&self.atspi).await?;
             }
         }
 
@@ -978,6 +969,9 @@ impl Engine {
             if let Some(cache) = self.skills.lock().unwrap().as_mut() {
                 let _ = cache.record_failure(skill.skill_id);
             }
+            // A failed observation leaves the previous frame in the session.
+            // Only fall back to the model after a completed replay attempt.
+            replayed?;
         }
 
         let mut provider = self.provider.lock().await;
@@ -1106,7 +1100,7 @@ impl Engine {
             ensure!(progress.actions < 25, "Stopped after 25 actions");
             let number = progress.actions as u32 + 1;
             let start = Instant::now();
-            let unchanged = current.scene.quick_check().await?;
+            let unchanged = current.scene.recheck(&self.atspi).await?;
             timing.observe_ms += start.elapsed().as_millis();
             let proposal = (|| -> Result<_> {
                 ensure!(unchanged, "Reassess the changed workspace");
@@ -1155,7 +1149,7 @@ impl Engine {
             }
             timing.act_ms += acting.elapsed().as_millis();
             let has_more = idx + 1 < total;
-            // Between intra-batch deterministic keyboard/move steps, skip full AT-SPI re-walk.
+            // Between intra-batch deterministic keyboard/move steps, defer capture until the batch ends.
             if has_more
                 && matches!(
                     step,
@@ -1389,12 +1383,12 @@ mod tests {
             vec![json!({"name":"label","role":"link","focused":false,"bounds":null}); 40];
         controls
             .push(json!({"name":"target","role":"entry","focused":true,"bounds":[10,21,31,99]}));
-        let data = json!({"editable":true,"controls":controls}).to_string();
+        let data = json!({"accessible":true,"editable":true,"controls":controls});
         let scene = Scene {
             workspace: 1,
             windows: vec![],
             outputs: Value::Null,
-            access: Access::inspect(Some(0), data.as_bytes()).unwrap(),
+            access: Access::from_value(data).unwrap(),
         };
         let context = scene.context("goal", &[], &[]);
         let shown = context["accessibility"]["controls"].as_array().unwrap();
@@ -1463,12 +1457,36 @@ mod tests {
         assert!(Step::parse("wait 60").is_err());
     }
 
-    #[test]
-    fn best_effort_inspection() {
-        assert!(Access::inspect(Some(10), b"").is_err());
-        for code in [None, Some(11), Some(0)] {
-            assert!(!Access::inspect(code, b"").unwrap().accessible);
+    #[tokio::test]
+    async fn password_check_stops_on_worker_failure() {
+        for (script, cause) in [
+            (
+                "import sys; sys.stdin.readline(); sys.exit(1)",
+                "worker exited",
+            ),
+            ("import time; time.sleep(30)", "timed out"),
+        ] {
+            let worker = AsyncMutex::new(AtspiWorker::with_script(script));
+            let error = Access::check(&worker, &json!({})).await.err().unwrap();
+            assert_eq!(error.to_string(), Access::FAILED);
+            assert!(format!("{error:#}").contains(cause));
         }
+    }
+
+    #[test]
+    fn password_check_requires_a_complete_observation() {
+        assert!(Access::from_value(json!({"sensitive":true})).is_err());
+        assert!(Access::from_value(json!({})).is_err());
+        let malformed = json!({"accessible":false,"editable":"private label","controls":[]});
+        let error = Access::from_value(malformed).err().unwrap();
+        assert_eq!(format!("{error:#}"), Access::FAILED);
+        assert!(
+            Access::from_value(json!({"accessible":false,"editable":false,"controls":[]})).is_ok()
+        );
+    }
+
+    #[test]
+    fn password_managers_and_key_args() {
         assert!(blocked("ORG.keepassXC.KeepassXC") && blocked("Bitwarden") && !blocked("Discord"));
         assert_eq!(
             key_args("Ctrl+Shift+z"),

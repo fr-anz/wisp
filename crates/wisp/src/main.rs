@@ -116,6 +116,22 @@ fn app_args(words: &[&str]) -> bool {
     )
 }
 
+async fn check_atspi(script: &str) -> Result<()> {
+    let mut helper = tokio::process::Command::new("/usr/bin/python3");
+    helper
+        .args(["-I", "-c", script, "--doctor"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(std::time::Duration::from_millis(1500), helper.status())
+        .await
+        .context("helper timed out")?
+        .context("cannot start /usr/bin/python3")?;
+    ensure!(status.success(), "helper exited unsuccessfully");
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -152,6 +168,13 @@ async fn main() -> Result<()> {
         ["models", "verify-parakeet"] => return print_line(&models::parakeet(false, None)?),
         ["doctor"] => {
             print_line("Desktop and voice setup")?;
+            let helper = include_str!("../../wispd/src/engine/drive/context.py");
+            match check_atspi(helper).await {
+                Ok(()) => print_line("AT-SPI password-field check (PyGObject): working")?,
+                Err(error) => print_line(&format!(
+                    "AT-SPI password-field check (PyGObject): failed ({error}). Install python-gobject and at-spi2-core and check your desktop accessibility bus."
+                ))?,
+            }
             for name in [
                 "curl",
                 "sha256sum",
@@ -309,6 +332,14 @@ async fn request(command: Command, delay_secs: u8) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn doctor_checks_isolated_helper_exit_status() {
+        check_atspi("import sys; assert sys.flags.isolated and sys.argv[1:] == ['--doctor']")
+            .await
+            .unwrap();
+        assert!(check_atspi("raise ImportError('gi')").await.is_err());
+    }
 
     #[test]
     fn app_and_provider_commands() {

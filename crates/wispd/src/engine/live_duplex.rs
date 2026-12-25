@@ -135,17 +135,17 @@ impl Engine {
 
         let mut stream = drive::start_stream(flip_y)?;
         let period = Duration::from_secs_f32((1.0 / cfg.fps).clamp(0.25, 5.0));
-        let video_task = tokio::spawn(async move {
+        let video_task = async move {
+            // Video and tool calls can overlap. Give video its own worker so a
+            // pending frame check cannot hold the tool call's lock.
+            let atspi = tokio::sync::Mutex::new(super::AtspiWorker::new());
             let mut ticker = interval(period);
             let mut last_sent: Option<(std::sync::Arc<drive::Frame>, Instant)> = None;
             loop {
                 ticker.tick().await;
                 let frame = match stream.latest() {
                     Some(frame) => frame,
-                    None => match stream.fresh().await {
-                        Ok(frame) => frame,
-                        Err(_) => break,
-                    },
+                    None => stream.fresh().await?,
                 };
                 let changed = match &last_sent {
                     None => true,
@@ -156,14 +156,14 @@ impl Engine {
                 if !changed {
                     continue;
                 }
+                drive::read_scene_for_live(&atspi).await?;
                 if let Ok(jpeg) = frame.annotated_jpeg(None, 65) {
-                    if video_sender.send_video_jpeg(&jpeg).await.is_err() {
-                        break;
-                    }
+                    video_sender.send_video_jpeg(&jpeg).await?;
                     last_sent = Some((frame, Instant::now()));
                 }
             }
-        });
+        };
+        tokio::pin!(video_task);
 
         let mut player = Player::new();
         let mut pointer = None;
@@ -179,6 +179,7 @@ impl Engine {
                 _ = cancel_rx.changed() => {
                     break Ok(format!("Live duplex ended · {actions} actions"));
                 }
+                result = &mut video_task => break result,
                 event = session.recv() => {
                     let Some(event) = event else {
                         break Ok(format!("Live duplex closed · {actions} actions"));
@@ -224,8 +225,13 @@ impl Engine {
                                 s.step = actions as u32;
                                 s.action = call.name.clone();
                             });
+                            let scene = match drive::read_scene_for_live(&self.atspi).await {
+                                Ok(scene) => scene,
+                                Err(error) => break Err(error),
+                            };
                             let result = self
                                 .execute_live_tool_step(
+                                    &scene,
                                     &call.step_command,
                                     epoch,
                                     &mut pointer,
@@ -258,7 +264,6 @@ impl Engine {
 
         player.stop();
         audio_task.abort();
-        video_task.abort();
         let _ = session.close().await;
         self.control
             .send_modify(|s| *s = ControlState::idle(s.seq + 1));

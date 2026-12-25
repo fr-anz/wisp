@@ -102,7 +102,9 @@ def observe(scene):
     return dict(controls=controls, editable=editable, accessible=accessible)
 
 
-if "--loop" in sys.argv:
+if "--doctor" in sys.argv:
+    observe({"output": {}, "windows": []})
+elif "--loop" in sys.argv:
     for line in sys.stdin:
         try:
             reply = observe(json.loads(line))

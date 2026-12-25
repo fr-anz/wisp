@@ -25,6 +25,6 @@ Wisp observes the desktop, requests one step, validates the proposal, executes i
 
 The loop allows 25 proposals, four unsuccessful attempts and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
 
-Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. Install python-gobject and at-spi2-core for this inspection. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
+Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. Install python-gobject and at-spi2-core for this inspection. If the AT-SPI helper fails, Wisp stops desktop control. Run `wisp doctor` to check PyGObject and access to the accessibility bus. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
 
 Use `wisp watch-control --json` for activity events, `wisp watch-control` for on/off state and `wisp watch-mic` for microphone activity.

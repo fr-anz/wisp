@@ -41,6 +41,14 @@ impl AtspiWorker {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_script(script: &'static str) -> Self {
+        Self {
+            session: None,
+            script,
+        }
+    }
+
     /// A sensitive response must block desktop control, just like one-shot exit 10.
     pub async fn query(&mut self, scene: &Value) -> Result<Value> {
         timeout(Duration::from_millis(1500), self.exchange(scene))
@@ -119,6 +127,15 @@ sys.modules["gi.repository"] = types.SimpleNamespace(
     Atspi=Atspi, GLib=types.SimpleNamespace(Error=RuntimeError))
 "#,
             include_str!("../engine/drive/context.py")
+        );
+        assert!(
+            Command::new("/usr/bin/python3")
+                .args(["-I", "-c", script, "--doctor"])
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .unwrap()
+                .success()
         );
         let scene = json!({"output":{}, "windows":[{"pid":1,"title":"test","is_focused":true}]});
         let mut child = Command::new("/usr/bin/python3")
