@@ -18,7 +18,7 @@ const HELP: &str = "Wisp · local control
   wisp watch-control [--json]
   wisp ptt      Tap to record, tap again to send. Stop discards.
   wisp talk     Hands-free command, auto-stop on silence
-  wisp live     Continuous hands-free conversation
+  wisp live [--duplex|--local]  Continuous hands-free conversation (auto-duplex when live.toml exists)
   wisp reset
   wisp listen
   wisp release
@@ -61,6 +61,8 @@ fn parse(args: &[String]) -> Result<Command> {
         },
         ["ptt"] => Command::Ptt,
         ["talk" | "live"] => Command::Talk,
+        ["live", "--duplex"] => Command::LiveDuplex,
+        ["live", "--local"] => Command::Talk,
         ["reset"] => Command::Reset,
         ["mic"] => Command::AudioSource { source: None },
         ["mic", source] => Command::AudioSource {
@@ -196,9 +198,22 @@ async fn main() -> Result<()> {
         );
         eprintln!("Switch to the target window within {delay_secs} seconds.");
     }
+    if let Command::LiveDuplex = command {
+        return tokio::select! {
+            result = request(Command::LiveDuplex, 0) => print_line(&result?),
+            result = tokio::signal::ctrl_c() => Ok(result?),
+        };
+    }
     if let Command::Talk = command
         && rest[0] == "live"
     {
+        if rest.len() == 1 && has_live_config() {
+            eprintln!("Live duplex active (live.toml). Press Ctrl-C or run wisp stop to end.");
+            return tokio::select! {
+                result = request(Command::LiveDuplex, 0) => print_line(&result?),
+                result = tokio::signal::ctrl_c() => Ok(result?),
+            };
+        }
         // Dropping the socket cancels this turn without stopping unrelated work.
         return tokio::select! {
             result=live()=>result,
@@ -232,6 +247,14 @@ async fn main() -> Result<()> {
         }
     }
     print_line(&request(command, delay_secs).await?)
+}
+
+fn has_live_config() -> bool {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    base.is_some_and(|dir| dir.join("wisp/live.toml").is_file())
 }
 
 async fn live() -> Result<()> {
@@ -332,6 +355,14 @@ mod tests {
         }
         assert!(matches!(parse(&["ptt".into()]), Ok(Command::Ptt)));
         assert!(matches!(parse(&["talk".into()]), Ok(Command::Talk)));
+        assert!(matches!(
+            parse(&["live".into(), "--duplex".into()]),
+            Ok(Command::LiveDuplex)
+        ));
+        assert!(matches!(
+            parse(&["live".into(), "--local".into()]),
+            Ok(Command::Talk)
+        ));
         for args in [
             ["talk", "--mode"],
             ["assist", "--drive"],

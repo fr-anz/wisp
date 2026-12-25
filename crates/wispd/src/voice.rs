@@ -57,6 +57,15 @@ fn select(preference: SttBackend, available: bool) -> SttBackend {
 }
 
 impl Stt {
+    /// Best-effort preflight. Transcription retries if startup fails.
+    pub async fn warm(&self, preference: SttBackend) {
+        if preference != SttBackend::Whisper
+            && let Ok(runtime) = self.0.get().await
+        {
+            let _ = runtime.warm().await;
+        }
+    }
+
     pub async fn resolve(&self, preference: SttBackend) -> Result<Recognizer> {
         if preference != SttBackend::Whisper {
             let runtime = self.0.get().await;
@@ -104,6 +113,7 @@ impl Drop for Mic {
 }
 
 pub struct Recording {
+    onset: Option<oneshot::Receiver<()>>,
     release: Option<oneshot::Sender<()>>,
     worker: JoinHandle<Result<(Vec<u8>, Option<u64>)>>,
     recognizer: Recognizer,
@@ -149,12 +159,13 @@ impl Recording {
             .context("Cannot start PipeWire capture")?;
         let stream = child.stdout.take().unwrap();
         let (release, rx) = oneshot::channel();
+        let (onset_tx, onset_rx) = oneshot::channel();
         active.send_modify(|n| *n += 1);
         let mic = Mic(active);
         let worker = tokio::spawn(async move {
             let capture = async {
                 let result = if automatic {
-                    collect_utterance(stream, rx, |v| meter(Some(v))).await
+                    collect_utterance(stream, rx, Some(onset_tx), |v| meter(Some(v))).await
                 } else {
                     let result = timeout(
                         Duration::from_secs(30),
@@ -177,11 +188,17 @@ impl Recording {
             Ok((audio?, focus))
         });
         Ok(Self {
+            onset: automatic.then_some(onset_rx),
             release: Some(release),
             worker,
             recognizer,
         })
     }
+    /// Available once for automatic recordings, including after speech begins.
+    pub fn on_speech(&mut self) -> Option<oneshot::Receiver<()>> {
+        self.onset.take()
+    }
+
     pub fn take_release(&mut self) -> oneshot::Sender<()> {
         self.release.take().unwrap()
     }
@@ -403,6 +420,7 @@ fn normalize(samples: &mut [u8], floor: Option<f32>) {
 
 #[derive(Default)]
 struct Endpoint {
+    onset: Option<oneshot::Sender<()>>,
     floor: f32,
     voiced: usize,
     total: usize,
@@ -425,14 +443,20 @@ impl Endpoint {
             self.voiced += 1;
             self.total += 1;
             self.quiet = 0;
-            self.started |= self.voiced >= ONSET;
+            if self.voiced == ONSET && !self.started {
+                self.started = true;
+                if let Some(tx) = self.onset.take() {
+                    let _ = tx.send(());
+                }
+            }
             let db = 20.0 * level.log10();
             let peak = self.peak_db.get_or_insert(db);
             *peak = peak.max(db);
             if self.started && db <= *peak - 10.0 {
                 let lo = self.steady_lo.min(db);
                 let hi = self.steady_hi.max(db);
-                if self.steady > 0 && hi - lo <= 6.0 {
+                // Softer speech can stay below the peak but still vary more than a fan.
+                if self.steady > 0 && hi - lo <= 3.0 {
                     self.steady_lo = lo;
                     self.steady_hi = hi;
                     self.steady += 1;
@@ -461,13 +485,17 @@ impl Endpoint {
 async fn collect_utterance(
     mut stream: impl AsyncRead + Unpin,
     mut release: oneshot::Receiver<()>,
+    onset: Option<oneshot::Sender<()>>,
     mut level: impl FnMut(f32),
 ) -> Result<Vec<u8>> {
     let mut samples = Vec::new();
     let mut ring: std::collections::VecDeque<[u8; FRAME]> =
         std::collections::VecDeque::with_capacity(PRE_ROLL + ONSET);
     let mut filter = HighPass::default();
-    let mut endpoint = Endpoint::default();
+    let mut endpoint = Endpoint {
+        onset,
+        ..Default::default()
+    };
     let mut calibration = [0.0; 10];
     let mut frame = [0; FRAME];
     let start = tokio::time::Instant::now();
@@ -528,7 +556,8 @@ async fn collect_utterance(
             endpoint.quiet = endpoint.steady;
             break;
         }
-        if endpoint.started && endpoint.quiet >= 55 {
+        let quiet_limit = if endpoint.total >= 25 { 38 } else { 45 };
+        if endpoint.started && endpoint.quiet >= quiet_limit {
             break;
         }
     }
@@ -539,7 +568,7 @@ async fn collect_utterance(
     samples.truncate(
         samples
             .len()
-            .saturating_sub(endpoint.quiet.saturating_sub(15) * FRAME),
+            .saturating_sub(endpoint.quiet.saturating_sub(12) * FRAME),
     );
     normalize(&mut samples, Some(endpoint.floor));
     Ok(samples)
@@ -616,9 +645,11 @@ mod tests {
             data.extend(tone(500., 0.04, 80));
             let mut input = data.as_slice();
             let (_tx, rx) = oneshot::channel();
-            let audio = collect_utterance(&mut input, rx, |_| {}).await.unwrap();
+            let audio = collect_utterance(&mut input, rx, None, |_| {})
+                .await
+                .unwrap();
             assert_eq!(input.len() / FRAME, 80 - 38);
-            assert_eq!(audio.len() / FRAME, before + 15);
+            assert_eq!(audio.len() / FRAME, before + 12);
         }
     }
 
@@ -725,7 +756,7 @@ mod tests {
             .collect();
         let (_tx, rx) = oneshot::channel();
         let mut levels = Vec::new();
-        let error = collect_utterance(&data[..], rx, |v| levels.push(v))
+        let error = collect_utterance(&data[..], rx, None, |v| levels.push(v))
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "No speech detected");
@@ -734,8 +765,10 @@ mod tests {
         // Above continuation but below onset.
         data[120 * FRAME..130 * FRAME].copy_from_slice(&tone(500., 0.093, 10));
         let (_tx, rx) = oneshot::channel();
-        let audio = collect_utterance(&data[..], rx, |_| {}).await.unwrap();
-        assert_eq!(audio.len() / FRAME, 20 + 30 + 15);
+        let audio = collect_utterance(&data[..], rx, None, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(audio.len() / FRAME, 20 + 30 + 12);
         assert!(rms(&audio[..19 * FRAME]) < 0.012);
     }
 
@@ -745,8 +778,10 @@ mod tests {
         data.extend(tone(500., 0.2, 15));
         data.extend(tone(500., 0.04, 60));
         let (_tx, rx) = oneshot::channel();
-        let audio = collect_utterance(&data[..], rx, |_| {}).await.unwrap();
-        assert_eq!(audio.len() / FRAME, 5 + 15 + 15);
+        let audio = collect_utterance(&data[..], rx, None, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(audio.len() / FRAME, 5 + 15 + 12);
     }
 
     #[tokio::test]
@@ -758,7 +793,7 @@ mod tests {
             data.extend(vec![0; 400 * FRAME]);
             let (_tx, rx) = oneshot::channel();
             assert_eq!(
-                collect_utterance(&data[..], rx, |_| {})
+                collect_utterance(&data[..], rx, None, |_| {})
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -786,26 +821,79 @@ mod tests {
         data.extend(tone(500., 0.023, 20));
         data.extend(vec![0; 60 * FRAME]);
         let (_tx, rx) = oneshot::channel();
-        let audio = collect_utterance(&data[..], rx, |_| {}).await.unwrap();
-        assert_eq!(audio.len() / FRAME, 20 + 20 + 15);
+        let audio = collect_utterance(&data[..], rx, None, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(audio.len() / FRAME, 20 + 20 + 12);
         assert_eq!(rms(&audio[..20 * FRAME]), 0.);
         assert!((rms(&audio[21 * FRAME..40 * FRAME]) - 0.12).abs() < 0.005);
     }
 
     #[tokio::test]
+    async fn keeps_softer_speech_and_mid_sentence_pauses() {
+        for pause in [0, 25, 30] {
+            let mut data = tone(500., 0.2, 30);
+            data.extend(vec![0; pause * FRAME]);
+            for _ in 0..5 {
+                data.extend(tone(500., 0.04, 5));
+                data.extend(tone(500., 0.06, 5));
+            }
+            data.extend(tone(500., 0.2, 15));
+            let spoken = data.len() / FRAME;
+            data.extend(vec![0; 50 * FRAME]);
+            let (_tx, rx) = oneshot::channel();
+            let audio = collect_utterance(data.as_slice(), rx, None, |_| {})
+                .await
+                .unwrap();
+            assert!(audio.len() / FRAME >= spoken, "pause = {pause}");
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_endpoint() {
+        for (speech, quiet) in [(11, 45), (24, 45), (25, 38), (50, 38)] {
+            let mut data = tone(1000., 0.18, speech);
+            data.extend(vec![0; 50 * FRAME]);
+            let mut input = data.as_slice();
+            let (_tx, rx) = oneshot::channel();
+            let audio = collect_utterance(&mut input, rx, None, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(input.len() / FRAME, 50 - quiet);
+            assert_eq!(audio.len() / FRAME, speech + 12);
+        }
+    }
+
+    #[test]
+    fn onset_fires_at_first_confirmed_frame() {
+        let (tx, mut rx) = oneshot::channel();
+        let mut endpoint = Endpoint {
+            onset: Some(tx),
+            ..Default::default()
+        };
+        for _ in 1..ONSET {
+            endpoint.observe(0.2);
+            assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        }
+        endpoint.observe(0.2);
+        assert!(endpoint.started);
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[tokio::test]
     async fn endpoint_and_levels() {
-        for (sound, expected) in [(7, None), (12, Some(27)), (1001, Some(1000))] {
+        for (sound, expected) in [(7, None), (12, Some(24)), (1001, Some(1000))] {
             let mut data = tone(1000., 0.18, sound);
             data.resize(data.len() + 500 * FRAME, 0);
             let (_tx, rx) = oneshot::channel();
             let mut levels = vec![];
-            let audio = collect_utterance(data.as_slice(), rx, |v| levels.push(v)).await;
+            let audio = collect_utterance(data.as_slice(), rx, None, |v| levels.push(v)).await;
             assert_eq!(audio.ok().map(|a| a.len() / FRAME), expected);
             assert_eq!(
                 levels.len(),
                 match sound {
                     7 => 400,
-                    12 => 67,
+                    12 => 57,
                     _ => 1000,
                 } / 4
                     - 2
@@ -817,7 +905,7 @@ mod tests {
         }
         let (_tx, rx) = oneshot::channel();
         assert!(
-            collect_utterance(vec![0; 400 * FRAME].as_slice(), rx, |_| {})
+            collect_utterance(vec![0; 400 * FRAME].as_slice(), rx, None, |_| {})
                 .await
                 .is_err()
         );
@@ -826,8 +914,12 @@ mod tests {
     async fn manual_endpoint() {
         let (tx, rx) = oneshot::channel();
         let mut tx = Some(tx);
-        let audio = collect_utterance(tone(500., 0.2, 15).as_slice(), rx, |_| {
-            tx.take().unwrap().send(()).unwrap()
+        let mut ticks = 0;
+        let audio = collect_utterance(tone(500., 0.2, 15).as_slice(), rx, None, |_| {
+            ticks += 1;
+            if ticks == 1 {
+                tx.take().unwrap().send(()).unwrap()
+            }
         })
         .await
         .unwrap();

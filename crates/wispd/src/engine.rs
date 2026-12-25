@@ -1,5 +1,8 @@
 mod drive;
+mod live_duplex;
+use crate::linux::atspi::AtspiWorker;
 use crate::provider::Provider;
+use crate::skills::SkillCache;
 use crate::speech::plain;
 use crate::voice::{self, Recording};
 use anyhow::{Context, Result, bail, ensure};
@@ -62,6 +65,8 @@ pub struct Engine {
     stt: voice::Stt,
     source_override: Option<String>,
     provider: tokio::sync::Mutex<Provider>,
+    atspi: tokio::sync::Mutex<AtspiWorker>,
+    skills: Mutex<Option<SkillCache>>,
     state: Mutex<State>,
     path: PathBuf,
     cancel: watch::Sender<u64>,
@@ -136,6 +141,8 @@ impl Engine {
             source_override,
             stt: voice::Stt::default(),
             provider: tokio::sync::Mutex::new(provider),
+            atspi: tokio::sync::Mutex::new(AtspiWorker::new()),
+            skills: Mutex::new(SkillCache::load().ok()),
             path,
             state: Mutex::new(State {
                 speech: crate::speech::Output::new(settings.speech),
@@ -158,6 +165,17 @@ impl Engine {
             .as_deref()
             .or(state.settings.audio_source.as_deref())
             .filter(|s| *s != "default")
+    }
+
+    pub async fn warm_background(&self) {
+        let preference = self.state.lock().unwrap().settings.stt;
+        let stt = self.stt.warm(preference);
+        let provider = async {
+            if let Ok(mut guard) = self.provider.try_lock() {
+                guard.warm().await;
+            }
+        };
+        tokio::join!(stt, provider);
     }
 
     pub(crate) fn save(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -283,6 +301,8 @@ impl Engine {
                 if let Provider::ChatGpt(account) = &mut *provider {
                     account.effort = self.state.lock().unwrap().settings.reasoning_effort.clone();
                 }
+            } else {
+                provider.reset_chain();
             }
             if let Provider::Disabled(reason) = &*provider {
                 bail!("{reason}");
@@ -337,6 +357,9 @@ impl Engine {
                 Reset => {
                     self.invalidate(&mut state);
                     state.memory.clear();
+                    if let Ok(mut provider) = self.provider.try_lock() {
+                        provider.reset_chain();
+                    }
                     return Ok("Session memory cleared".into());
                 }
                 Release | Talk if state.talk.is_some() && live.is_none() => {
@@ -398,7 +421,7 @@ impl Engine {
         }
         let talk = matches!(command, Talk);
         let voice = talk || matches!(command, Release);
-        let hud = voice || matches!(command, Drive { .. });
+        let hud = voice || matches!(command, Drive { .. } | LiveDuplex);
         let _busy = if (talk || matches!(command, Ptt)) && live.is_none() {
             self.busy.lock().await
         } else {
@@ -522,7 +545,7 @@ impl Engine {
             while self.state.lock().unwrap().speech.busy() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let recording = {
+            let mut recording = {
                 let mut state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
                 ensure!(
@@ -564,7 +587,16 @@ impl Engine {
                 state.talk = Some(recording.take_release());
                 recording
             };
-            let (text, _) = tokio::time::timeout(
+            let onset = recording.on_speech();
+            let preflight = async {
+                if let Some(onset) = onset
+                    && onset.await.is_ok()
+                    && let Ok(mut provider) = self.provider.try_lock()
+                {
+                    provider.warm().await;
+                }
+            };
+            let transcribe = tokio::time::timeout(
                 Duration::from_secs(65),
                 recording.transcribe(|| {
                     let mut state = self.state.lock().unwrap();
@@ -577,9 +609,15 @@ impl Engine {
                         });
                     }
                 }),
-            )
-            .await
-            .context("Transcription timed out")??;
+            );
+            let (text, _) = tokio::select! {
+                biased;
+                res = transcribe => res.context("Transcription timed out")??,
+                _ = async {
+                    preflight.await;
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+            };
             return self.spoken(text, epoch).await;
         }
         let recording = {
@@ -617,6 +655,7 @@ impl Engine {
         }
         match command {
             Command::Drive { goal } => self.drive(&goal, epoch).await,
+            Command::LiveDuplex => self.live_duplex(epoch).await,
             Command::Login { consent } => self.provider.lock().await.login(consent).await,
             Command::Model { slug } => {
                 self.provider

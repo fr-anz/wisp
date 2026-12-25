@@ -126,13 +126,41 @@ impl ParakeetWorker {
 }
 
 impl Runtime {
+    async fn start_worker(&self, script: &str) -> Result<ParakeetWorker> {
+        timeout(
+            Duration::from_secs(30),
+            ParakeetWorker::start(&self.python, &self.dir, script),
+        )
+        .await
+        .context("Parakeet load timed out")?
+    }
+
+    pub async fn warm(&self) -> Result<()> {
+        self.warm_with(include_str!("../parakeet.py")).await
+    }
+
+    async fn warm_with(&self, script: &str) -> Result<()> {
+        let mut slot = self.worker.lock().await;
+        if let Some(worker) = slot.as_mut()
+            && worker.child.try_wait()?.is_none()
+        {
+            return Ok(());
+        }
+        *slot = Some(self.start_worker(script).await?);
+        Ok(())
+    }
+
     pub async fn transcribe(&self, samples: &[u8]) -> Result<String> {
         self.recognize(samples, include_str!("../parakeet.py"))
             .await
     }
 
     async fn recognize(&self, samples: &[u8], script: &str) -> Result<String> {
-        let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
+        let mut builder = tempfile::Builder::new();
+        builder.suffix(".wav");
+        let mut file = builder
+            .tempfile_in("/dev/shm")
+            .or_else(|_| builder.tempfile())?;
         file.write_all(&super::wav_header(samples.len() as u32))?;
         file.write_all(samples)?;
         let mut request = serde_json::to_vec(&serde_json::json!({"wav":file.path()}))?;
@@ -150,12 +178,7 @@ impl Runtime {
                     }
                     worker
                 }
-                None => timeout(
-                    Duration::from_secs(30),
-                    ParakeetWorker::start(&self.python, &self.dir, script),
-                )
-                .await
-                .context("Parakeet load timed out")??,
+                None => self.start_worker(script).await?,
             };
             match timeout(Duration::from_secs(15), worker.request(&request))
                 .await
@@ -265,8 +288,23 @@ sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNa
 "#,
             include_str!("../parakeet.py")
         );
+        runtime.warm_with(script).await.unwrap();
+        let pid = runtime
+            .worker
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .child
+            .id()
+            .unwrap();
+        runtime.warm().await.unwrap();
         let call = || runtime.recognize(&[0; super::super::FRAME], script);
         assert_eq!(call().await.unwrap(), "turn 1");
+        assert_eq!(
+            runtime.worker.lock().await.as_ref().unwrap().child.id(),
+            Some(pid)
+        );
         let wav = std::fs::read_to_string(tmp.path().join("last")).unwrap();
         assert!(!Path::new(&wav).exists());
         assert!(
