@@ -1,0 +1,347 @@
+use crate::{button, cli, system};
+use adw::prelude::*;
+use gtk::{
+    Orientation::{Horizontal, Vertical},
+    gio, glib,
+};
+use std::{cell::Cell, rc::Rc};
+
+pub const TABS: [(&str, &str); 4] = [
+    ("Control", "go-home-symbolic"),
+    ("Provider & Models", "network-server-symbolic"),
+    ("Voice & Audio", "audio-input-microphone-symbolic"),
+    ("Shortcuts & System", "input-keyboard-symbolic"),
+];
+
+pub fn label(text: &str, class: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .xalign(0.)
+        .css_classes([class])
+        .build()
+}
+pub fn page(stack: &gtk::Stack, name: &str) -> gtk::Box {
+    let content = gtk::Box::new(Vertical, 20);
+    content.add_css_class("page");
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&content)
+        .build();
+    stack.add_named(&scroll, Some(name));
+    content
+}
+
+pub fn rail(status: &gtk::Label, nav: &gtk::ListBox) -> gtk::Box {
+    let rail = gtk::Box::new(Vertical, 20);
+    rail.add_css_class("rail");
+    rail.set_width_request(196);
+    let brand = gtk::Box::new(Horizontal, 8);
+    brand.add_css_class("brand");
+    let bytes = glib::Bytes::from_static(include_bytes!("../../../assets/wisp.svg"));
+    let texture = gtk::gdk::Texture::from_bytes(&bytes).expect("Wisp icon");
+    let mark = gtk::Image::from_paintable(Some(&texture));
+    mark.set_pixel_size(40);
+    brand.append(&mark);
+    let wordmark = gtk::Box::new(Vertical, 2);
+    wordmark.append(&label("Wisp", "wordmark"));
+    wordmark.append(status);
+    brand.append(&wordmark);
+    rail.append(&gtk::WindowHandle::builder().child(&brand).build());
+    nav.add_css_class("nav");
+    nav.set_selection_mode(gtk::SelectionMode::Browse);
+    for (title, icon) in TABS {
+        let row = gtk::Box::new(Horizontal, 10);
+        row.append(&gtk::Image::from_icon_name(icon));
+        row.append(&label(title, "tab"));
+        nav.append(&row);
+    }
+    rail.append(nav);
+    rail
+}
+
+pub fn section(
+    parent: &gtk::Box,
+    title: &str,
+    action: Option<&gtk::Button>,
+) -> adw::PreferencesGroup {
+    let block = gtk::Box::new(Vertical, 8);
+    let header = gtk::Box::new(Horizontal, 8);
+    let caption = label(title, "heading");
+    caption.set_hexpand(true);
+    header.append(&caption);
+    if let Some(action) = action {
+        header.append(action);
+    }
+    block.append(&header);
+    let group = adw::PreferencesGroup::new();
+    block.append(&group);
+    parent.append(&block);
+    group
+}
+
+fn action(title: &str, icon: &str) -> gtk::Button {
+    let b = button(title);
+    b.set_child(Some(
+        &adw::ButtonContent::builder()
+            .label(title)
+            .icon_name(icon)
+            .build(),
+    ));
+    b
+}
+
+fn execute(
+    button: &gtk::Button,
+    result: &gtk::Label,
+    job: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
+) {
+    let b = button.clone();
+    b.set_sensitive(false);
+    let result = result.clone();
+    result.set_visible(true);
+    result.set_label("Working…");
+    glib::spawn_future_local(async move {
+        let text = gio::spawn_blocking(job)
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| e.to_string());
+        let excerpt = text.chars().take(240).collect::<String>();
+        result.set_label(if excerpt.is_empty() { "Done" } else { &excerpt });
+        result.set_lines(3);
+        result.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        b.set_sensitive(true);
+    });
+}
+
+pub struct Control {
+    pub values: [gtk::Label; 5],
+    daemon: gtk::Button,
+    connected: Rc<Cell<bool>>,
+}
+
+impl Control {
+    pub fn new(parent: &gtk::Box) -> Self {
+        let block = gtk::Box::new(Vertical, 12);
+        let card = gtk::Grid::builder()
+            .column_homogeneous(true)
+            .column_spacing(16)
+            .row_spacing(16)
+            .build();
+        card.add_css_class("summary");
+        let values = ["ChatGPT", "—", "default", "auto", "default"].map(|s| {
+            let l = label(s, "value");
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            l.set_width_chars(3);
+            l
+        });
+        for (value, (title, col, row, span)) in values.iter().zip([
+            ("Provider", 0, 0, 1),
+            ("Model", 1, 0, 1),
+            ("Effort", 2, 0, 1),
+            ("Speech-to-text", 0, 2, 1),
+            ("Microphone", 1, 2, 2),
+        ]) {
+            let cell = gtk::Box::new(Vertical, 4);
+            cell.append(&label(title, "caption"));
+            cell.append(value);
+            card.attach(&cell, col, row, span, 1);
+        }
+        card.attach(&gtk::Separator::new(Horizontal), 0, 1, 3, 1);
+        block.append(&card);
+        let actions = gtk::Box::new(Horizontal, 8);
+        let feedback = label("", "feedback");
+        feedback.set_wrap(true);
+        feedback.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        feedback.set_visible(false);
+        for (title, icon, cmd) in [
+            ("Start Live", "media-playback-start-symbolic", "live"),
+            ("Push-to-Talk", "audio-input-microphone-symbolic", "ptt"),
+            ("Stop", "media-playback-stop-symbolic", "stop"),
+        ] {
+            let b = action(title, icon);
+            if cmd == "live" {
+                b.add_css_class("primary");
+            }
+            b.set_hexpand(true);
+            let result = feedback.clone();
+            b.connect_clicked(move |b| execute(b, &result, move || cli(&[cmd])));
+            actions.append(&b);
+        }
+        block.append(&actions);
+        parent.append(&block);
+
+        let command = gtk::Box::new(Vertical, 8);
+        command.append(&label("Run command", "heading"));
+        let row = gtk::Box::new(Horizontal, 8);
+        let input = gtk::Entry::builder()
+            .placeholder_text("Ask Wisp to do something on your desktop…")
+            .hexpand(true)
+            .build();
+        let run = button("Run");
+        run.add_css_class("primary");
+        let result = feedback.clone();
+        run.connect_clicked(glib::clone!(
+            #[weak]
+            input,
+            move |b| {
+                let goal = input.text().trim().to_owned();
+                if !goal.is_empty() {
+                    execute(b, &result, move || cli(&[&goal]));
+                }
+            }
+        ));
+        input.connect_activate(glib::clone!(
+            #[weak]
+            run,
+            move |_| if run.is_sensitive() {
+                run.emit_clicked()
+            }
+        ));
+        row.append(&input);
+        row.append(&run);
+        command.append(&row);
+        let hint = label(
+            "Commands share desktop images with the provider and run immediately.",
+            "caption",
+        );
+        hint.set_wrap(true);
+        command.append(&hint);
+        command.append(&feedback);
+        parent.append(&command);
+        let services = section(parent, "System", None);
+        let daemon = button("Start Daemon");
+        let connected = Rc::new(Cell::new(false));
+        daemon.connect_clicked(glib::clone!(
+            #[weak]
+            feedback,
+            #[strong]
+            connected,
+            move |b| {
+                let restart = connected.get();
+                execute(b, &feedback, move || system::daemon(restart))
+            }
+        ));
+        let hud = button("Launch / Reload");
+        hud.connect_clicked(move |b| execute(b, &feedback, system::hud));
+        for (title, b) in [("Wisp daemon", &daemon), ("Desktop HUD", &hud)] {
+            let row = adw::ActionRow::builder().title(title).build();
+            row.add_suffix(b);
+            services.add(&row);
+        }
+        Self {
+            values,
+            daemon,
+            connected,
+        }
+    }
+
+    pub fn set_connected(&self, connected: bool) {
+        self.connected.set(connected);
+        self.daemon
+            .set_label(if connected { "Restart" } else { "Start Daemon" });
+    }
+
+    pub fn update(&self, output: &str) {
+        let lines = output.lines().collect::<Vec<_>>();
+        let provider = lines.get(1).copied().unwrap_or("");
+        let parts = provider.split(" · ").collect::<Vec<_>>();
+        let find = |prefix: &str| lines.iter().find_map(|s| s.strip_prefix(prefix));
+        let [name, model, effort, stt, mic] = &self.values;
+        if provider.starts_with("ChatGPT signed") {
+            name.set_label("ChatGPT");
+            model.set_label(if provider.contains("session only") {
+                parts.get(2).unwrap_or(&"—")
+            } else {
+                "Signed out"
+            });
+        } else if provider.starts_with("Chat Completions") {
+            name.set_label(
+                crate::PRESETS
+                    .iter()
+                    .find(|p| Some(&p.1) == parts.get(1))
+                    .map_or("Custom", |p| p.0),
+            );
+            model.set_label(parts.get(2).unwrap_or(&"—"));
+        } else if provider != "Provider busy" {
+            name.set_label("Unavailable");
+            model.set_label("—");
+        }
+        if provider != "Provider busy" {
+            effort.set_label(
+                parts
+                    .iter()
+                    .find_map(|p| p.strip_prefix("effort "))
+                    .unwrap_or("default"),
+            );
+        }
+        if let Some((_, active)) = find("STT ").and_then(|s| s.split_once(" · active ")) {
+            stt.set_label(match active {
+                "none" => "Unavailable",
+                "parakeet" => "Parakeet",
+                "whisper" => "Whisper",
+                other => other,
+            });
+        }
+        if let Some(source) = find("Microphone: ") {
+            mic.set_label(source);
+        }
+        for l in &self.values {
+            l.set_tooltip_text(Some(&l.text()));
+        }
+    }
+}
+
+const BINDS: &str = r#"Mod+Space repeat=false { spawn "wisp" "ptt"; }
+Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
+Mod+Alt+Space repeat=false { spawn "wisp" "live"; }
+F8 repeat=false { spawn "wisp" "stop"; }"#;
+pub fn shortcuts(parent: &gtk::Box) {
+    let copy = button("Copy");
+    copy.connect_clicked(|b| {
+        b.clipboard().set_text(BINDS);
+        b.set_label("Copied");
+        glib::timeout_add_local_once(
+            std::time::Duration::from_secs(2),
+            glib::clone!(
+                #[weak]
+                b,
+                move || b.set_label("Copy")
+            ),
+        );
+    });
+    let group = section(parent, "Niri shortcuts", Some(&copy));
+    let code = label(BINDS, "code");
+    code.set_selectable(true);
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&code)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    group.add(&scroll);
+    group.set_description(Some(
+        "Paste into the binds block in ~/.config/niri/config.kdl.",
+    ));
+    let startup = section(parent, "Startup", None);
+    let toggle = adw::SwitchRow::builder()
+        .title("Start Wisp on login")
+        .subtitle("Run the daemon in the background")
+        .build();
+    startup.add(&toggle);
+    let path = glib::user_config_dir().join("autostart/wisp.desktop");
+    match system::enabled(&path) {
+        Ok(active) => toggle.set_active(active),
+        Err(e) => {
+            toggle.set_subtitle(&e.to_string());
+            toggle.set_sensitive(false);
+            return;
+        }
+    }
+    toggle.connect_active_notify(move |row| {
+        if row.is_sensitive()
+            && let Err(e) = system::autostart(&path, row.is_active())
+        {
+            row.set_sensitive(false);
+            row.set_active(!row.is_active());
+            row.set_subtitle(&e.to_string());
+        }
+    });
+}

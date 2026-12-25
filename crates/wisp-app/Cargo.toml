@@ -1,0 +1,15 @@
+[package]
+name = "wisp-app"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.8", features = ["v1_6"] }
+gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
+anyhow.workspace = true
+wisp-protocol.workspace = true
+serde.workspace = true
+toml = "1"
+tempfile = "3"
+serde_json.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }

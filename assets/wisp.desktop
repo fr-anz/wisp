@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wisp
+GenericName=Desktop Voice Agent
+Comment=Voice-driven desktop assistant and settings for Wayland
+Exec=wisp-app
+Icon=wisp
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=voice;ai;assistant;desktop;wayland;niri;
+StartupWMClass=dev.wisp.App

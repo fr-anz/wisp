@@ -11,7 +11,10 @@ const HELP: &str = "Wisp · local control
 
   wisp [--delay 1..5] GOAL
   wisp login [--consent] | logout
+  wisp app [--smoke-test]   Open Wisp (aliases: setup, settings, onboarding)
   wisp model [SLUG]
+  wisp effort [default|low|medium|high|max|xhigh]
+  wisp reload-provider
   wisp watch-control [--json]
   wisp ptt      Tap to record, tap again to send. Stop discards.
   wisp talk     Hands-free command, auto-stop on silence
@@ -44,6 +47,14 @@ fn parse(args: &[String]) -> Result<Command> {
             consent: words.len() == 2,
         },
         ["logout"] => Command::Logout,
+        ["reload-provider"] => Command::ReloadProvider,
+        ["effort"] => Command::Effort { effort: None },
+        ["effort", value] => {
+            wisp_protocol::validate_effort(value)?;
+            Command::Effort {
+                effort: Some(value.to_string()),
+            }
+        }
         ["model"] => Command::Model { slug: None },
         ["model", slug] => Command::Model {
             slug: Some(slug.to_string()),
@@ -69,7 +80,8 @@ fn parse(args: &[String]) -> Result<Command> {
         ["listen"] => Command::Listen,
         ["release"] => Command::Release,
         [
-            "ptt" | "talk" | "live" | "login" | "logout" | "model" | "models" | "status" | "doctor"
+            "app" | "setup" | "settings" | "onboarding" | "effort" | "reload-provider" | "ptt"
+            | "talk" | "live" | "login" | "logout" | "model" | "models" | "status" | "doctor"
             | "speech" | "stt" | "watch-control" | "watch-mic" | "mic" | "stop" | "listen"
             | "release" | "reset" | "help" | "assist" | "mode" | "allow" | "deny" | "revoke"
             | "choose" | "correct" | "permissions" | "ask" | "screen",
@@ -94,6 +106,15 @@ fn print_line(message: &str) -> Result<()> {
     }
 }
 
+fn app_args(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["--smoke-test"]
+            | ["app" | "setup" | "settings" | "onboarding"]
+            | ["app" | "setup" | "settings" | "onboarding", "--smoke-test"]
+    )
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -102,6 +123,19 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if app_args(&words) {
+        use std::os::unix::process::CommandExt;
+        let sibling = std::env::current_exe()?.with_file_name("wisp-app");
+        let program = if sibling.is_file() {
+            sibling
+        } else {
+            "wisp-app".into()
+        };
+        return Err(std::process::Command::new(program)
+            .args(words.last().filter(|arg| **arg == "--smoke-test"))
+            .exec())
+        .context("Launch Wisp. Install wisp-app or build the workspace");
+    }
     match words.as_slice() {
         ["models", "verify"] => return print_line(&models::run(false, None)?),
         ["models", "install"] => return print_line(&models::run(true, None)?),
@@ -202,6 +236,7 @@ async fn main() -> Result<()> {
 
 async fn live() -> Result<()> {
     let token = request(Command::LiveToken, 0).await?.parse()?;
+    eprintln!("Listening live. Say \"stop\" or press Ctrl-C to end.");
     loop {
         match request(Command::LiveTurn { token }, 0).await {
             Ok(message) => {
@@ -209,12 +244,12 @@ async fn live() -> Result<()> {
                 if message.ends_with("\nCancelled") {
                     return Ok(());
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             Err(e) if e.to_string() == "Cancelled" => return Ok(()),
             Err(e) if e.to_string() == "No speech detected" => (),
             Err(e) => return Err(e),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
@@ -253,6 +288,30 @@ async fn request(command: Command, delay_secs: u8) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn app_and_provider_commands() {
+        assert!(app_args(&["--smoke-test"]));
+        for alias in ["app", "setup", "settings", "onboarding"] {
+            assert!(app_args(&[alias]));
+            assert!(app_args(&[alias, "--smoke-test"]));
+            assert!(!app_args(&[alias, "oops"]));
+            assert!(parse(&[alias.into(), "oops".into()]).is_err());
+        }
+        assert!(matches!(
+            parse(&["reload-provider".into()]),
+            Ok(Command::ReloadProvider)
+        ));
+        assert!(matches!(
+            parse(&["effort".into()]),
+            Ok(Command::Effort { effort: None })
+        ));
+        for value in ["default", "low", "medium", "high", "max", "xhigh"] {
+            assert!(
+                matches!(parse(&["effort".into(),value.into()]),Ok(Command::Effort{effort:Some(e)}) if e==value)
+            );
+        }
+        assert!(parse(&["effort".into(), "bad".into()]).is_err());
+    }
     #[test]
     fn microphone_commands() {
         for name in [None, Some("clear_voice_laptop"), Some("default")] {
