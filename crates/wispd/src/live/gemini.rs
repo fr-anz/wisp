@@ -56,13 +56,27 @@ impl GeminiLiveSession {
     }
 
     async fn open(cfg: &LiveConfig, key: &str) -> Result<Self> {
+        Self::open_with_timeout(cfg, key, Duration::from_secs(15)).await
+    }
+
+    async fn open_with_timeout(
+        cfg: &LiveConfig,
+        key: &str,
+        setup_timeout: Duration,
+    ) -> Result<Self> {
         let mut url = cfg.url()?;
         url.query_pairs_mut().append_pair("key", key);
         // Handshake errors can include the request URI, which contains the key.
-        let (mut socket, _) = timeout(Duration::from_secs(15), connect_async(url.as_str()))
+        let (socket, _) = timeout(Duration::from_secs(15), connect_async(url.as_str()))
             .await
             .context("Gemini connection timed out")?
             .map_err(|_| anyhow::anyhow!("Gemini WebSocket handshake failed"))?;
+        timeout(setup_timeout, Self::setup(socket, cfg))
+            .await
+            .context("Gemini Live setup timed out")?
+    }
+
+    async fn setup(mut socket: Socket, cfg: &LiveConfig) -> Result<Self> {
         socket.send(Message::text(setup(cfg).to_string())).await?;
         let (sink, mut stream) = socket.split();
         let (tx, events) = mpsc::channel(32);
@@ -108,12 +122,20 @@ impl GeminiLiveSession {
             }
         });
         let sink = Arc::new(Mutex::new(sink));
-        Ok(Self {
+        let mut session = Self {
             sender: GeminiSender(Arc::downgrade(&sink)),
             sink,
             events,
             reader,
-        })
+        };
+        // Keep the senders private until the peer acknowledges setup. Dropping
+        // this future on Stop or timeout also drops the session and its reader.
+        match session.recv().await {
+            Some(LiveEvent::Ready) => Ok(session),
+            Some(LiveEvent::Error(error)) => anyhow::bail!("Gemini Live setup failed: {error}"),
+            Some(_) => anyhow::bail!("Unexpected Gemini event before setup completed"),
+            None => anyhow::bail!("Gemini disconnected before setup completed"),
+        }
     }
 
     pub fn sender(&self) -> GeminiSender {
@@ -268,6 +290,7 @@ mod tests {
                 assert_eq!(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],"Kore");
                 assert!(setup["systemInstruction"]["parts"][0]["text"].is_string());
                 assert_eq!(setup["tools"][0]["functionDeclarations"],json!(function_declarations()));
+                assert!(timeout(Duration::from_millis(100), ws.next()).await.is_err(), "media before setupComplete");
                 ws.send(Message::text(r#"{"setupComplete":{}}"#)).await?;
                 for (mime,data) in [("audio/pcm;rate=16000","AAECAw=="),("image/jpeg","/9j/2Q==")] {
                     assert_eq!(read(&mut ws).await?,json!({"realtimeInput":{"mediaChunks":[{"mimeType":mime,"data":data}]}}));
@@ -286,7 +309,6 @@ mod tests {
             };
             let client = async {
                 let mut session = GeminiLiveSession::open(&cfg,"mock").await?;
-                assert_eq!(session.recv().await,Some(LiveEvent::Ready));
                 let sender = session.sender();
                 sender.send_audio_pcm(&[0,1,2,3]).await?;
                 session.send_video_jpeg(&[255,216,255,217]).await?;
@@ -304,6 +326,52 @@ mod tests {
             tokio::try_join!(server,client)?;
             Ok(())
         }).await?
+    }
+
+    #[tokio::test]
+    async fn pending_setup_disconnects_on_timeout_or_cancellation() -> Result<()> {
+        for cancel in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let cfg = LiveConfig {
+                endpoint: Some(format!("ws://{}", listener.local_addr()?)),
+                ..LiveConfig::default()
+            };
+            let (seen, setup) = tokio::sync::oneshot::channel();
+            let server = async {
+                let mut ws = accept_async(listener.accept().await?.0).await?;
+                assert!(read(&mut ws).await?["setup"].is_object());
+                let _ = seen.send(());
+                assert!(matches!(
+                    ws.next().await,
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+                ));
+                Ok::<_, anyhow::Error>(())
+            };
+            let client = async {
+                if cancel {
+                    tokio::select! {
+                        _ = GeminiLiveSession::open(&cfg, "mock") => panic!("opened without Ready"),
+                        result = setup => result?,
+                    }
+                } else {
+                    let err = GeminiLiveSession::open_with_timeout(
+                        &cfg,
+                        "mock",
+                        Duration::from_millis(100),
+                    )
+                    .await
+                    .err()
+                    .context("opened without Ready")?;
+                    assert_eq!(err.to_string(), "Gemini Live setup timed out");
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(3), async {
+                tokio::try_join!(server, client)
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -325,8 +393,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let client = async {
-                let mut session = GeminiLiveSession::open(&cfg, "mock").await?;
-                assert_eq!(session.recv().await, Some(LiveEvent::Ready));
+                let session = GeminiLiveSession::open(&cfg, "mock").await?;
                 let sender = session.sender();
                 drop(session);
                 assert!(sender.send_text("late").await.is_err());
