@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::{process::Command, time::timeout};
 
-const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+use wisp_protocol::LIVE_ENDPOINT as ENDPOINT;
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -77,6 +77,14 @@ impl LiveConfig {
         ensure!(self.fps.is_finite(), "Invalid frame rate");
         self.fps = self.fps.clamp(0.2, 4.);
         self.url()?;
+        Ok(())
+    }
+
+    pub fn check_origin(&self, expected: &str) -> Result<()> {
+        ensure!(
+            self.url()?.origin().ascii_serialization() == expected,
+            "Live endpoint changed. Check live.toml and start Live again."
+        );
         Ok(())
     }
 
@@ -318,6 +326,8 @@ mod tests {
         assert_eq!(cfg.fps, 4.);
         assert!(!cfg.keyring);
         assert_eq!(cfg.url()?.scheme(), "wss");
+        cfg.check_origin("wss://example.org")?;
+        assert!(cfg.check_origin("wss://example.org:8443").is_err());
         cfg.fps = -1.;
         cfg.endpoint = Some("ws://[::1]:8080".into());
         cfg.validate()?;

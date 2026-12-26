@@ -120,16 +120,66 @@ pub fn endpoint(input: &str) -> Result<String> {
     Ok(url.into())
 }
 
+#[derive(Debug, PartialEq)]
+pub enum LiveMode {
+    Local,
+    Duplex(String),
+}
+
+impl LiveMode {
+    pub fn read(path: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct LiveSettings {
+            endpoint: Option<String>,
+        }
+        let Some(settings) = read::<LiveSettings>(path)? else {
+            return Ok(Self::Local);
+        };
+        let raw = settings
+            .endpoint
+            .as_deref()
+            .unwrap_or(wisp_protocol::LIVE_ENDPOINT);
+        let mut url = reqwest::Url::parse(raw).context("Invalid Live endpoint")?;
+        if url.scheme() == "https" {
+            url.set_scheme("wss")
+                .map_err(|_| anyhow::anyhow!("Invalid Live endpoint"))?;
+        }
+        ensure!(
+            matches!(url.scheme(), "ws" | "wss")
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "Invalid Live endpoint"
+        );
+        // Never display credentials, paths or query strings in the confirmation.
+        Ok(Self::Duplex(url.origin().ascii_serialization()))
+    }
+
+    pub fn start(self) -> Result<String> {
+        match self {
+            Self::Local => cli(&["live", "--local"]),
+            Self::Duplex(origin) => run_cli(&["live", "--duplex"], Some(&origin)),
+        }
+    }
+}
+
 pub fn cli(args: &[&str]) -> Result<String> {
+    run_cli(args, None)
+}
+
+fn run_cli(args: &[&str], confirmed_origin: Option<&str>) -> Result<String> {
     let sibling = std::env::current_exe()?.with_file_name("wisp");
-    let output = Command::new(if sibling.is_file() {
+    let mut command = Command::new(if sibling.is_file() {
         sibling
     } else {
         "wisp".into()
-    })
-    .args(args)
-    .output()
-    .context("Could not launch wisp")?;
+    });
+    if let Some(origin) = confirmed_origin {
+        command.env(wisp_protocol::LIVE_CONFIRMATION_ENV, origin);
+    }
+    let output = command
+        .args(args)
+        .output()
+        .context("Could not launch wisp")?;
     ensure!(
         output.status.success(),
         "{}",
@@ -324,6 +374,34 @@ pub fn apply_voice(settings: &Settings) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn live_preview_uses_config_presence_and_only_discloses_origin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.toml");
+        assert_eq!(LiveMode::read(&path)?, LiveMode::Local);
+        fs::write(&path, "")?;
+        assert_eq!(
+            LiveMode::read(&path)?,
+            LiveMode::Duplex("wss://generativelanguage.googleapis.com".into())
+        );
+        for (endpoint, origin) in [
+            (
+                "ws://127.0.0.1:8181/stream?token=private",
+                "ws://127.0.0.1:8181",
+            ),
+            ("https://example.org/private", "wss://example.org"),
+        ] {
+            fs::write(&path, format!("endpoint='{endpoint}'"))?;
+            assert_eq!(LiveMode::read(&path)?, LiveMode::Duplex(origin.into()));
+        }
+        for invalid in ["endpoint=", "endpoint='wss://user:private@example.org'"] {
+            fs::write(&path, invalid)?;
+            let error = LiveMode::read(&path).unwrap_err();
+            assert!(!error.to_string().contains("private"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn detects_saved_presets_and_custom_endpoints() {

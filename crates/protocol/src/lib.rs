@@ -17,6 +17,8 @@ use uuid::Uuid;
 pub mod parakeet;
 
 pub const VERSION: u8 = 2;
+pub const LIVE_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+pub const LIVE_CONFIRMATION_ENV: &str = "WISP_CONFIRMED_LIVE_ORIGIN";
 const MAX: usize = 16384;
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +50,7 @@ pub enum Command {
     LiveToken,
     LiveTurn { token: Uuid },
     LiveDuplex,
+    LiveDuplexAt { origin: String },
     Reset,
     Listen,
     Release,
@@ -232,7 +235,7 @@ impl Command {
         Duration::from_secs(match self {
             Self::Drive { .. } => 600,
             Self::Talk | Self::Ptt | Self::LiveTurn { .. } | Self::Release => 660,
-            Self::LiveDuplex => 3600,
+            Self::LiveDuplex | Self::LiveDuplexAt { .. } => 3600,
             Self::Login { .. } => 300,
             Self::Model { .. } | Self::Logout => 75,
             _ => 10,
