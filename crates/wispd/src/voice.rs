@@ -105,7 +105,13 @@ impl Stt {
 }
 
 // A cancelled worker can briefly overlap a new capture during teardown.
-struct Mic(watch::Sender<usize>);
+pub(crate) struct Mic(watch::Sender<usize>);
+impl Mic {
+    pub(crate) fn new(active: watch::Sender<usize>) -> Self {
+        active.send_modify(|n| *n += 1);
+        Self(active)
+    }
+}
 impl Drop for Mic {
     fn drop(&mut self) {
         self.0.send_modify(|n| *n -= 1);
@@ -160,8 +166,7 @@ impl Recording {
         let stream = child.stdout.take().unwrap();
         let (release, rx) = oneshot::channel();
         let (onset_tx, onset_rx) = oneshot::channel();
-        active.send_modify(|n| *n += 1);
-        let mic = Mic(active);
+        let mic = Mic::new(active);
         let worker = tokio::spawn(async move {
             let capture = async {
                 let result = if automatic {

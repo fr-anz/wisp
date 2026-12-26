@@ -1,7 +1,10 @@
 //! Real-time bidirectional audio + video desktop control via Gemini Live.
 use super::{Engine, drive};
 use crate::{
-    live::{LiveConfig, LiveEvent, gemini::GeminiLiveSession},
+    live::{
+        LiveConfig, LiveEvent,
+        gemini::{GeminiLiveSession, GeminiSender},
+    },
     speech::plain,
 };
 use anyhow::{Context, Result, ensure};
@@ -9,6 +12,7 @@ use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
+    task::JoinSet,
     time::{Instant, interval},
 };
 use wisp_protocol::ControlState;
@@ -68,7 +72,36 @@ impl Drop for Player {
     }
 }
 
+fn spawn_recorder(command: &mut Command) -> Result<Child> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Cannot start PipeWire capture")
+}
+
 impl Engine {
+    fn start_duplex_audio(&self, mut child: Child, sender: GeminiSender) -> JoinSet<()> {
+        let mut stdout = child.stdout.take().unwrap();
+        let mic = crate::voice::Mic::new(self.microphones.clone());
+        // Stop can drop the whole request without reaching session cleanup.
+        // Dropping the set aborts even a worker blocked on a silent pipe.
+        let mut audio = JoinSet::new();
+        audio.spawn(async move {
+            let mut buf = vec![0u8; AUDIO_CHUNK_BYTES];
+            while let Ok(n) = stdout.read(&mut buf).await {
+                if n == 0 || sender.send_audio_pcm(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = child.kill().await;
+            drop(mic);
+        });
+        audio
+    }
+
     pub(super) async fn live_duplex(&self, epoch: u64) -> Result<String> {
         let cfg = LiveConfig::load()?;
         let initial = drive::read_scene_for_live(&self.atspi).await?;
@@ -79,7 +112,6 @@ impl Engine {
             self.audio_source(&state).map(str::to_owned)
         };
         let mut session = GeminiLiveSession::connect(&cfg).await?;
-        let audio_sender = session.sender();
         let video_sender = session.sender();
 
         self.control.send_modify(|s| {
@@ -96,44 +128,21 @@ impl Engine {
             crate::voice::validate_source(name)?;
             mic_cmd.args(["--target", name]);
         }
-        let mut mic_child = mic_cmd
-            .args([
-                "--raw",
-                "--rate",
-                "16000",
-                "--channels",
-                "1",
-                "--format",
-                "s16",
-                "--latency",
-                "20ms",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Cannot start PipeWire capture")?;
-        let mut mic_out = mic_child.stdout.take().unwrap();
-        self.microphones.send_modify(|n| *n += 1);
-        let mic_counter = self.microphones.clone();
-
-        let audio_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; AUDIO_CHUNK_BYTES];
-            while let Ok(n) = mic_out.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                if audio_sender.send_audio_pcm(&buf[..n]).await.is_err() {
-                    break;
-                }
-            }
-            let _ = mic_child.kill().await;
-            mic_counter.send_modify(|n| *n = n.saturating_sub(1));
-        });
-
+        mic_cmd.args([
+            "--raw",
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            "20ms",
+            "-",
+        ]);
         let mut stream = drive::start_stream(flip_y)?;
+        let mut audio = self.start_duplex_audio(spawn_recorder(&mut mic_cmd)?, session.sender());
+
         let period = Duration::from_secs_f32((1.0 / cfg.fps).clamp(0.25, 5.0));
         let video_task = async move {
             // Video and tool calls can overlap. Give video its own worker so a
@@ -263,10 +272,59 @@ impl Engine {
         };
 
         player.stop();
-        audio_task.abort();
+        audio.shutdown().await;
         let _ = session.close().await;
         self.control
             .send_modify(|s| *s = ControlState::idle(s.seq + 1));
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{sleep, timeout};
+    use wisp_protocol::Command::{Mic, Stop};
+
+    #[tokio::test]
+    async fn stop_releases_silent_duplex_recorder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        let mut cancel = engine.cancel.subscribe();
+        let child = spawn_recorder(Command::new("sleep").arg("30"))?;
+        let process = std::path::PathBuf::from(format!("/proc/{}", child.id().unwrap()));
+        let mut audio = engine.start_duplex_audio(child, GeminiSender::default());
+        tokio::task::yield_now().await;
+        assert!(process.exists());
+        assert_eq!(engine.handle(Mic { after: None }).await?, "on");
+
+        timeout(Duration::from_secs(3), async {
+            engine.handle(Stop).await?;
+            // As in handle_delayed, cancellation drops the request without shutdown().
+            tokio::select! {
+                result = cancel.changed() => result?,
+                _ = async move { audio.join_next().await } => panic!("silent recorder exited early"),
+            }
+            assert_eq!(engine.handle(Mic { after: Some(true) }).await?, "off");
+            while process.exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn duplex_shutdown_before_first_read_preserves_other_microphones() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        let other = crate::voice::Mic::new(engine.microphones.clone());
+        let child = spawn_recorder(Command::new("sleep").arg("30"))?;
+        let mut audio = engine.start_duplex_audio(child, GeminiSender::default());
+        assert_eq!(*engine.microphones.borrow(), 2);
+        audio.shutdown().await;
+        assert_eq!(*engine.microphones.borrow(), 1);
+        drop(other);
+        assert_eq!(*engine.microphones.borrow(), 0);
+        Ok(())
     }
 }
