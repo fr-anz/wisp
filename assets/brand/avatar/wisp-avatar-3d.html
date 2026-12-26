@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en" data-wisp-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Wisp — 3D Cel-Shaded Avatar Review</title>
+<style>
+  :root, [data-wisp-theme="light"] {
+    --wisp-base: #f3faf7;
+    --wisp-panel: #e3efe9;
+    --wisp-edge: #63776e;
+    --wisp-secondary: #3f584c;
+    --wisp-text: #0c1f17;
+    --wisp-accent: #016044;
+    --wisp-error: #a01722;
+  }
+  [data-wisp-theme="dark"] {
+    --wisp-base: #08150f;
+    --wisp-panel: #11221b;
+    --wisp-edge: #7c968a;
+    --wisp-secondary: #abc3b7;
+    --wisp-text: #eef6f2;
+    --wisp-accent: #6ce5b5;
+    --wisp-error: #ffa09a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "DM Sans", "Adwaita Sans", "Cantarell", system-ui, -apple-system, sans-serif;
+    background: var(--wisp-base);
+    color: var(--wisp-text);
+    min-height: 100vh;
+    display: grid;
+    grid-template-columns: 1fr 310px;
+  }
+  @media (max-width: 820px) {
+    body { grid-template-columns: 1fr; grid-template-rows: 62vh auto; }
+  }
+  .stage {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: var(--wisp-base);
+  }
+  canvas#gl {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+    touch-action: none;
+  }
+  canvas#gl:active { cursor: grabbing; }
+  .hint {
+    position: absolute;
+    left: 20px;
+    bottom: 16px;
+    font-family: "DM Mono", ui-monospace, monospace;
+    font-size: 12px;
+    color: var(--wisp-secondary);
+    pointer-events: none;
+  }
+  .panel {
+    background: var(--wisp-panel);
+    border-left: 1px solid color-mix(in srgb, var(--wisp-edge) 35%, transparent);
+    padding: 22px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    overflow-y: auto;
+  }
+  .header h1 {
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+  .header p {
+    font-size: 12.5px;
+    color: var(--wisp-secondary);
+    margin-top: 4px;
+    line-height: 1.45;
+  }
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 14px;
+    border-top: 1px solid color-mix(in srgb, var(--wisp-edge) 28%, transparent);
+  }
+  .group-title {
+    font-family: "DM Mono", ui-monospace, monospace;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--wisp-secondary);
+  }
+  .control {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .control-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+  .control-row .val {
+    font-family: "DM Mono", ui-monospace, monospace;
+    font-size: 12px;
+    color: var(--wisp-secondary);
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--wisp-accent);
+    cursor: pointer;
+  }
+  .btn-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  button {
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--wisp-edge);
+    background: var(--wisp-base);
+    color: var(--wisp-text);
+    cursor: pointer;
+    transition: opacity 0.12s ease;
+  }
+  button:hover { opacity: 0.86; }
+  button.primary, button.active {
+    background: var(--wisp-accent);
+    color: var(--wisp-base);
+    border-color: transparent;
+  }
+  .swatches { display: flex; gap: 6px; }
+  .swatch {
+    flex: 1;
+    height: 24px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--wisp-edge) 40%, transparent);
+  }
+  .swatch-labels {
+    display: flex;
+    justify-content: space-between;
+    font-family: "DM Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    color: var(--wisp-secondary);
+  }
+</style>
+</head>
+<body>
+  <main class="stage">
+    <canvas id="gl"></canvas>
+    <div class="hint">Drag to orbit · Scroll to zoom · Use Key Light sliders with camera fixed</div>
+  </main>
+
+  <aside class="panel">
+    <div class="header">
+      <h1>Wisp · 3D Avatar (V2)</h1>
+      <p>Round-orb wisp with swept split flame tails, trailing sliver, and rounded mitten hands. Lineless quantized 3-value cel-shader.</p>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Key Light (Fixed-Camera Check)</div>
+      <div class="control">
+        <div class="control-row"><span>Azimuth</span><span class="val" id="azVal">-38°</span></div>
+        <input type="range" id="az" min="-180" max="180" step="1" value="-38" />
+      </div>
+      <div class="control">
+        <div class="control-row"><span>Elevation</span><span class="val" id="elVal">42°</span></div>
+        <input type="range" id="el" min="8" max="82" step="1" value="42" />
+      </div>
+      <div class="btn-row">
+        <button id="spinBtn">Spin Key Light</button>
+        <button id="resetLightBtn">Reset Light</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Camera & Surface</div>
+      <div class="btn-row">
+        <button id="resetCamBtn">3/4 Review Pose</button>
+        <button id="themeBtn">Dark Mode</button>
+      </div>
+      <div class="btn-row">
+        <button id="ssaaBtn" class="active">2× SSAA</button>
+        <button id="exportBtn" class="primary">Export PNG</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Quantized 3-Value Ramp</div>
+      <div class="swatches">
+        <div class="swatch" style="background:#e8fdf5" title="Highlight #e8fdf5"></div>
+        <div class="swatch" style="background:#6ce5b5" title="Lit #6ce5b5"></div>
+        <div class="swatch" style="background:#199781" title="Mid #199781"></div>
+        <div class="swatch" style="background:#115655" title="Shadow #115655"></div>
+        <div class="swatch" style="background:#0c1f17" title="Eyes #0c1f17"></div>
+      </div>
+      <div class="swatch-labels">
+        <span>#e8fdf5</span><span>#6ce5b5</span><span>#199781</span><span>#115655</span><span>#0c1f17</span>
+      </div>
+    </div>
+  </aside>
+
+<script>
+const vsSource = `#version 300 es
+precision highp float;
+const vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+void main() {
+  gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+}`;
+
+const fsSource = `#version 300 es
+precision highp float;
+
+uniform vec2  uRes;
+uniform vec3  uCamPos;
+uniform vec3  uCamTarget;
+uniform vec3  uLightDir;
+uniform float uDarkMode;
+uniform int   uSSAA;
+
+out vec4 fragColor;
+
+const float PI = 3.14159265359;
+
+const vec3 COL_HIGHLIGHT = vec3(232.0, 253.0, 245.0) / 255.0;
+const vec3 COL_LIT       = vec3(108.0, 229.0, 181.0) / 255.0;
+const vec3 COL_MID       = vec3( 25.0, 151.0, 129.0) / 255.0;
+const vec3 COL_SHADOW    = vec3( 17.0,  86.0,  85.0) / 255.0;
+const vec3 COL_EYE       = vec3( 12.0,  31.0,  23.0) / 255.0;
+
+const vec3 BG_LIGHT      = vec3(243.0, 250.0, 247.0) / 255.0;
+const vec3 SHADOW_LIGHT  = vec3(219.0, 234.0, 227.0) / 255.0;
+const vec3 BG_DARK       = vec3(  8.0,  21.0,  15.0) / 255.0;
+const vec3 SHADOW_DARK   = vec3(  3.0,  10.0,   7.0) / 255.0;
+
+mat3 rotY(float deg) {
+  float r = radians(deg);
+  float c = cos(r), s = sin(r);
+  return mat3(c, 0.0, -s,  0.0, 1.0, 0.0,  s, 0.0, c);
+}
+
+mat3 rotX(float deg) {
+  float r = radians(deg);
+  float c = cos(r), s = sin(r);
+  return mat3(1.0, 0.0, 0.0,  0.0, c, s,  0.0, -s, c);
+}
+
+mat3 rotZ(float deg) {
+  float r = radians(deg);
+  float c = cos(r), s = sin(r);
+  return mat3(c, s, 0.0,  -s, c, 0.0,  0.0, 0.0, 1.0);
+}
+
+float smin(float a, float b, float k) {
+  float h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h * h * k * 0.25;
+}
+
+float sdRoundCone(vec3 p, vec3 a, vec3 b, float r1, float r2) {
+  vec3 ba = b - a;
+  float l2 = dot(ba, ba);
+  float rr = r1 - r2;
+  float a2 = l2 - rr * rr;
+  float il2 = 1.0 / l2;
+
+  vec3 pa = p - a;
+  float y = dot(pa, ba);
+  float z = y - l2;
+  vec3 v = pa * l2 - ba * y;
+  float x2 = dot(v, v);
+  float y2 = y * y * l2;
+  float z2 = z * z * l2;
+
+  float k = sign(rr) * rr * rr * x2;
+  if (sign(z) * a2 * z2 > k) return sqrt(x2 + z2) * il2 - r2;
+  if (sign(y) * a2 * y2 < k) return sqrt(x2 + y2) * il2 - r1;
+  return (sqrt(max(x2 * a2 * il2, 0.0)) + y * rr) * il2 - r1;
+}
+
+float sdEllipsoid(vec3 p, vec3 c, vec3 r) {
+  vec3 q = p - c;
+  float k0 = length(q / r);
+  float k1 = max(length(q / (r * r)), 1e-6);
+  return k0 * (k0 - 1.0) / k1;
+}
+
+float sdMitten(vec3 pLoc, float sc) {
+  vec3 q = pLoc / sc;
+  float dPalm  = sdEllipsoid(q, vec3( 0.000,  0.038, 0.000), vec3(0.125, 0.112, 0.115));
+  float dLobe1 = sdEllipsoid(q, vec3(-0.068, -0.062, 0.015), vec3(0.068, 0.088, 0.078));
+  float dLobe2 = sdEllipsoid(q, vec3( 0.068, -0.054, 0.015), vec3(0.068, 0.085, 0.078));
+  float d = smin(dPalm, dLobe1, 0.042);
+  return smin(d, dLobe2, 0.042) * sc;
+}
+
+vec3 toChar(vec3 pWorld) {
+  return rotY(43.0) * pWorld;
+}
+
+vec2 mapWisp(vec3 pWorld) {
+  vec3 p = toChar(pWorld);
+
+  // 1. Plump round-ish orb core
+  float dOrb = sdEllipsoid(p, vec3(0.0, 0.72, 0.10), vec3(0.52, 0.50, 0.52));
+
+  // 2. Primary curved swept flame tail
+  vec3 t1A = vec3(0.0, 0.76,  0.04);
+  vec3 t1B = vec3(0.0, 1.56, -0.68);
+  vec3 t1Vec = t1B - t1A;
+  float t1Len = length(t1Vec);
+  vec3 t1Dir = t1Vec / t1Len;
+  vec3 t1Perp = vec3(0.0, -t1Dir.z, t1Dir.y);
+  float s1 = clamp(dot(p - t1A, t1Dir) / t1Len, 0.0, 1.3);
+  vec3 q1 = p - (0.14 * pow(s1, 2.1)) * t1Perp;
+  float dTail1 = sdRoundCone(q1, t1A, t1B, 0.49, 0.018);
+  dTail1 += 0.055 * sin(PI * clamp(s1, 0.0, 1.0)) * pow(s1, 1.1);
+
+  float dBody = smin(dOrb, dTail1, 0.14);
+
+  // 3. Secondary split-wake flame tail
+  vec3 t2A = vec3(0.0, 0.74, -0.18);
+  vec3 t2B = vec3(0.0, 1.24, -1.04);
+  vec3 t2Vec = t2B - t2A;
+  float t2Len = length(t2Vec);
+  vec3 t2Dir = t2Vec / t2Len;
+  vec3 t2Perp = vec3(0.0, -t2Dir.z, t2Dir.y);
+  float s2 = clamp(dot(p - t2A, t2Dir) / t2Len, 0.0, 1.3);
+  vec3 q2 = p - (0.09 * s2 * s2) * t2Perp;
+  float dTail2 = sdRoundCone(q2, t2A, t2B, 0.25, 0.015);
+  dTail2 += 0.032 * sin(PI * clamp(s2, 0.0, 1.0)) * s2;
+
+  dBody = smin(dBody, dTail2, 0.13);
+  dBody *= 0.72;
+
+  // 4. Detached rounded mitten hands (uneven heights, near hand larger)
+  vec3 pNH = rotY(22.0) * (rotZ(-14.0) * (rotX(14.0) * (p - vec3(0.78, 0.43, 0.22))));
+  float dNH = sdMitten(pNH, 1.08);
+
+  vec3 pFH = rotY(-24.0) * (rotZ(18.0) * (rotX(-8.0) * (p - vec3(-0.87, 0.74, 0.24))));
+  float dFH = sdMitten(pFH, 0.86);
+  float dHands = min(dNH, dFH);
+
+  // 5. Detached sleek diagonal trailing sliver
+  vec3 pSl = rotX(-50.0) * (rotY(6.0) * (p - vec3(0.04, 0.62, -1.16)));
+  float dSliver = sdEllipsoid(pSl, vec3(0.0), vec3(0.052, 0.058, 0.255));
+
+  float d = dBody;
+  float id = 1.0;
+  if (dHands  < d) { d = dHands;  id = 2.0; }
+  if (dSliver < d) { d = dSliver; id = 3.0; }
+  return vec2(d, id);
+}
+
+vec3 calcNormal(vec3 p) {
+  const float e = 1.0e-3;
+  return normalize(vec3(
+    mapWisp(p + vec3(e, 0.0, 0.0)).x - mapWisp(p - vec3(e, 0.0, 0.0)).x,
+    mapWisp(p + vec3(0.0, e, 0.0)).x - mapWisp(p - vec3(0.0, e, 0.0)).x,
+    mapWisp(p + vec3(0.0, 0.0, e)).x - mapWisp(p - vec3(0.0, 0.0, e)).x
+  ));
+}
+
+bool isEye(vec3 pWorld, float id) {
+  if (id != 1.0) return false;
+  vec3 p = toChar(pWorld);
+  if (p.z <= 0.34) return false;
+  vec2 c1 = vec2( 0.209, 0.72);
+  vec2 c2 = vec2(-0.079, 0.72);
+  vec2 r  = vec2(0.065, 0.114);
+  vec2 d1 = (p.xy - c1) / r;
+  vec2 d2 = (p.xy - c2) / r;
+  return (dot(d1, d1) <= 1.0) || (dot(d2, d2) <= 1.0);
+}
+
+vec3 renderSample(vec2 fragCoord) {
+  vec3 fwd = normalize(uCamTarget - uCamPos);
+  vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+  vec3 up = cross(right, fwd);
+
+  vec2 uv = (fragCoord / uRes) * 2.0 - 1.0;
+  uv.x *= uRes.x / uRes.y;
+  float fovScale = tan(radians(35.0) * 0.5);
+  vec3 rd = normalize(fwd + uv.x * fovScale * right + uv.y * fovScale * up);
+  vec3 ro = uCamPos;
+
+  vec3 bg = mix(BG_LIGHT, BG_DARK, uDarkMode);
+  vec3 sh = mix(SHADOW_LIGHT, SHADOW_DARK, uDarkMode);
+  vec3 col = bg;
+
+  if (rd.y < -1e-4) {
+    float tf = -ro.y / rd.y;
+    if (tf > 0.0 && tf < 25.0) {
+      vec3 pfLoc = toChar(ro + tf * rd);
+      vec3 lLoc = toChar(uLightDir);
+      vec2 ov = (pfLoc.xz - vec2(-0.14 * lLoc.x, -0.10 - 0.14 * lLoc.z)) / vec2(0.56, 0.72);
+      if (dot(ov, ov) <= 1.0) col = sh;
+    }
+  }
+
+  vec3 oc = ro - vec3(0.18, 0.85, -0.25);
+  float b = dot(oc, rd);
+  float c = dot(oc, oc) - 2.45 * 2.45;
+  float disc = b * b - c;
+  if (disc < 0.0) return col;
+
+  float t = max(-b - sqrt(disc), 0.0);
+  float tMax = -b + sqrt(disc);
+  float hitId = -1.0;
+
+  for (int i = 0; i < 160; i++) {
+    vec2 res = mapWisp(ro + t * rd);
+    float epsHit = 0.00040 * t;
+    if (res.x < epsHit) {
+      hitId = res.y;
+      break;
+    }
+    t += max(res.x * 0.90, epsHit);
+    if (t > tMax) break;
+  }
+
+  if (hitId > 0.0) {
+    vec3 pHit = ro + t * rd;
+    vec3 N = calcNormal(pHit);
+    vec3 V = -rd;
+    float ndotl = dot(N, uLightDir);
+
+    vec3 surf = COL_SHADOW;
+    if (ndotl > -0.02) surf = COL_MID;
+    if (ndotl >  0.42) surf = COL_LIT;
+
+    vec3 H = normalize(uLightDir + V);
+    float ndoth = dot(N, H);
+    vec3 pLoc = toChar(pHit);
+    if (hitId == 1.0 && ndotl > 0.42 && ndoth > 0.989 && pLoc.y > 0.78 && pLoc.z > -0.18) {
+      surf = COL_HIGHLIGHT;
+    }
+
+    if (isEye(pHit, hitId)) surf = COL_EYE;
+    col = surf;
+  }
+  return col;
+}
+
+void main() {
+  vec3 acc = vec3(0.0);
+  if (uSSAA <= 1) {
+    acc = renderSample(gl_FragCoord.xy);
+  } else {
+    acc += renderSample(gl_FragCoord.xy + vec2(-0.25, -0.25));
+    acc += renderSample(gl_FragCoord.xy + vec2( 0.25, -0.25));
+    acc += renderSample(gl_FragCoord.xy + vec2(-0.25,  0.25));
+    acc += renderSample(gl_FragCoord.xy + vec2( 0.25,  0.25));
+    acc *= 0.25;
+  }
+  fragColor = vec4(acc, 1.0);
+}`;
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, antialias: false });
+if (!gl) {
+  document.body.innerHTML = '<p style="padding:32px">WebGL2 is required to run this interactive 3D viewer.</p>';
+  throw new Error('No WebGL2');
+}
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s));
+  }
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSource));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSource));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const locRes = gl.getUniformLocation(prog, 'uRes');
+const locCamPos = gl.getUniformLocation(prog, 'uCamPos');
+const locCamTarget = gl.getUniformLocation(prog, 'uCamTarget');
+const locLightDir = gl.getUniformLocation(prog, 'uLightDir');
+const locDark = gl.getUniformLocation(prog, 'uDarkMode');
+const locSSAA = gl.getUniformLocation(prog, 'uSSAA');
+
+const target = [0.14, 0.78, -0.18];
+const DEFAULT_CAM = { yaw: -0.0347, pitch: 0.3777, dist: 4.337 };
+let cam = { ...DEFAULT_CAM };
+let lightAz = -38;
+let lightEl = 42;
+let darkMode = false;
+let ssaa = 2;
+let spinning = false;
+let lastTs = 0;
+
+function getCamPos() {
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const sy = Math.sin(cam.yaw), cy = Math.cos(cam.yaw);
+  return [
+    target[0] + cam.dist * cp * sy,
+    target[1] + cam.dist * sp,
+    target[2] + cam.dist * cp * cy,
+  ];
+}
+
+function getLightDir() {
+  const az = lightAz * Math.PI / 180;
+  const el = lightEl * Math.PI / 180;
+  return [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)];
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+}
+
+function draw() {
+  resize();
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.uniform2f(locRes, canvas.width, canvas.height);
+  const cp = getCamPos();
+  gl.uniform3f(locCamPos, cp[0], cp[1], cp[2]);
+  gl.uniform3f(locCamTarget, target[0], target[1], target[2]);
+  const ld = getLightDir();
+  gl.uniform3f(locLightDir, ld[0], ld[1], ld[2]);
+  gl.uniform1f(locDark, darkMode ? 1.0 : 0.0);
+  gl.uniform1i(locSSAA, ssaa);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function tick(ts) {
+  if (spinning) {
+    const dt = lastTs ? (ts - lastTs) / 1000 : 0;
+    lightAz = ((lightAz + dt * 52 + 180) % 360) - 180;
+    azInput.value = Math.round(lightAz);
+    azVal.textContent = Math.round(lightAz) + '°';
+    draw();
+  }
+  lastTs = ts;
+  if (spinning) requestAnimationFrame(tick);
+}
+
+let dragging = false, lastX = 0, lastY = 0;
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  cam.yaw -= dx * 0.008;
+  cam.pitch = Math.max(0.06, Math.min(1.38, cam.pitch + dy * 0.008));
+  draw();
+});
+canvas.addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  cam.dist = Math.max(2.5, Math.min(7.5, cam.dist * (1 + e.deltaY * 0.001)));
+  draw();
+}, { passive: false });
+
+const azInput = document.getElementById('az');
+const elInput = document.getElementById('el');
+const azVal = document.getElementById('azVal');
+const elVal = document.getElementById('elVal');
+const spinBtn = document.getElementById('spinBtn');
+const themeBtn = document.getElementById('themeBtn');
+const ssaaBtn = document.getElementById('ssaaBtn');
+
+azInput.addEventListener('input', () => {
+  lightAz = Number(azInput.value);
+  azVal.textContent = lightAz + '°';
+  draw();
+});
+elInput.addEventListener('input', () => {
+  lightEl = Number(elInput.value);
+  elVal.textContent = lightEl + '°';
+  draw();
+});
+spinBtn.addEventListener('click', () => {
+  spinning = !spinning;
+  spinBtn.classList.toggle('active', spinning);
+  spinBtn.textContent = spinning ? 'Stop Spin' : 'Spin Key Light';
+  lastTs = 0;
+  if (spinning) requestAnimationFrame(tick);
+});
+document.getElementById('resetLightBtn').addEventListener('click', () => {
+  spinning = false;
+  spinBtn.classList.remove('active');
+  spinBtn.textContent = 'Spin Key Light';
+  lightAz = -38; lightEl = 42;
+  azInput.value = lightAz; elInput.value = lightEl;
+  azVal.textContent = lightAz + '°'; elVal.textContent = lightEl + '°';
+  draw();
+});
+document.getElementById('resetCamBtn').addEventListener('click', () => {
+  cam = { ...DEFAULT_CAM };
+  draw();
+});
+themeBtn.addEventListener('click', () => {
+  darkMode = !darkMode;
+  document.documentElement.setAttribute('data-wisp-theme', darkMode ? 'dark' : 'light');
+  themeBtn.textContent = darkMode ? 'Light Mode' : 'Dark Mode';
+  draw();
+});
+ssaaBtn.addEventListener('click', () => {
+  ssaa = ssaa === 2 ? 1 : 2;
+  ssaaBtn.classList.toggle('active', ssaa === 2);
+  ssaaBtn.textContent = ssaa === 2 ? '2× SSAA' : '1× Fast';
+  draw();
+});
+document.getElementById('exportBtn').addEventListener('click', () => {
+  draw();
+  const a = document.createElement('a');
+  a.download = `wisp-avatar-3d-${darkMode ? 'dark' : 'light'}.png`;
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+});
+
+window.addEventListener('resize', draw);
+draw();
+</script>
+</body>
+</html>

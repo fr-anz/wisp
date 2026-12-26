@@ -41,6 +41,7 @@ package() {
     ln -s wisp-app "$pkgdir/usr/bin/wisp-setup"
     install -Dm644 assets/wisp.desktop "$pkgdir/usr/share/applications/wisp.desktop"
     install -Dm644 assets/wisp.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/wisp.svg"
+    install -Dm644 assets/wisp-symbolic.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/wisp-symbolic.svg"
     install -Dm644 ui/overlay.qml "$pkgdir/usr/share/wisp/overlay.qml"
     install -Dm644 docs/m4.md docs/providers.md docs/drive.md -t "$pkgdir/usr/share/doc/wisp"
     install -Dm644 packaging/arch/wispd.service "$pkgdir/usr/lib/systemd/user/wispd.service"

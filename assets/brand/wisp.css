@@ -1,0 +1,39 @@
+/* Wisp • sRGB fallbacks and OKLCH source colours. Set data-wisp-theme on the root. */
+:root, [data-wisp-theme="light"] {
+  --wisp-base: #f3faf7;
+  --wisp-panel: #e3efe9;
+  --wisp-edge: #63776e;
+  --wisp-secondary: #3f584c;
+  --wisp-text: #0c1f17;
+  --wisp-accent: #016044;
+  --wisp-error: #a01722;
+}
+[data-wisp-theme="dark"] {
+  --wisp-base: #08150f;
+  --wisp-panel: #11221b;
+  --wisp-edge: #7c968a;
+  --wisp-secondary: #abc3b7;
+  --wisp-text: #eef6f2;
+  --wisp-accent: #6ce5b5;
+  --wisp-error: #ffa09a;
+}
+@supports (color: oklch(0.5 0 0)) {
+:root, [data-wisp-theme="light"] {
+  --wisp-base: oklch(0.98 0.009 165);
+  --wisp-panel: oklch(0.94 0.015 165);
+  --wisp-edge: oklch(0.55 0.027 165);
+  --wisp-secondary: oklch(0.435 0.035 165);
+  --wisp-text: oklch(0.22 0.03 165);
+  --wisp-accent: oklch(0.435 0.091 165);
+  --wisp-error: oklch(0.455 0.17 24);
+}
+[data-wisp-theme="dark"] {
+  --wisp-base: oklch(0.18 0.022 165);
+  --wisp-panel: oklch(0.235 0.027 165);
+  --wisp-edge: oklch(0.65 0.035 165);
+  --wisp-secondary: oklch(0.795 0.03 165);
+  --wisp-text: oklch(0.965 0.01 165);
+  --wisp-accent: oklch(0.84 0.13 165);
+  --wisp-error: oklch(0.8 0.114 24);
+}
+}
