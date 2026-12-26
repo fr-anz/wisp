@@ -23,6 +23,7 @@ pub struct GeminiLiveSession {
 
 /// Clone this handle for concurrent microphone and camera producers.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct GeminiSender(std::sync::Weak<Mutex<SplitSink<Socket, Message>>>);
 
 impl Deref for GeminiLiveSession {
