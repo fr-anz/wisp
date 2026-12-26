@@ -226,12 +226,7 @@ impl Engine {
                         break Ok(format!("Live duplex closed · {actions} actions"));
                     };
                     match event {
-                        LiveEvent::Ready => {
-                            self.control.send_modify(|s| {
-                                s.seq += 1;
-                                s.phase = "listening".into();
-                            });
-                        }
+                        LiveEvent::Ready => (),
                         LiveEvent::Interrupted => {
                             player.stop();
                             reply_buf.clear();
