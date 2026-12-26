@@ -127,8 +127,15 @@ impl Engine {
         audio
     }
 
-    pub(super) async fn live_duplex(&self, epoch: u64) -> Result<String> {
+    pub(super) async fn live_duplex(
+        &self,
+        epoch: u64,
+        expected_origin: Option<&str>,
+    ) -> Result<String> {
         let cfg = LiveConfig::load()?;
+        if let Some(origin) = expected_origin {
+            cfg.check_origin(origin)?;
+        }
         let initial = drive::read_scene_for_live(&self.atspi).await?;
         let flip_y = drive::output_flipped(&initial);
         let source = {

@@ -421,7 +421,7 @@ impl Engine {
         }
         let talk = matches!(command, Talk);
         let voice = talk || matches!(command, Release);
-        let hud = voice || matches!(command, Drive { .. } | LiveDuplex);
+        let hud = voice || matches!(command, Drive { .. } | LiveDuplex | LiveDuplexAt { .. });
         let _busy = if (talk || matches!(command, Ptt)) && live.is_none() {
             self.busy.lock().await
         } else {
@@ -655,7 +655,8 @@ impl Engine {
         }
         match command {
             Command::Drive { goal } => self.drive(&goal, epoch).await,
-            Command::LiveDuplex => self.live_duplex(epoch).await,
+            Command::LiveDuplex => self.live_duplex(epoch, None).await,
+            Command::LiveDuplexAt { origin } => self.live_duplex(epoch, Some(&origin)).await,
             Command::Login { consent } => self.provider.lock().await.login(consent).await,
             Command::Model { slug } => {
                 self.provider

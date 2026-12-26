@@ -221,8 +221,16 @@ async fn main() -> Result<()> {
         eprintln!("Switch to the target window within {delay_secs} seconds.");
     }
     if let Command::LiveDuplex = command {
+        let command = match std::env::var_os(wisp_protocol::LIVE_CONFIRMATION_ENV) {
+            Some(origin) => Command::LiveDuplexAt {
+                origin: origin
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Invalid Live origin"))?,
+            },
+            None => Command::LiveDuplex,
+        };
         return tokio::select! {
-            result = request(Command::LiveDuplex, 0) => print_line(&result?),
+            result = request(command, 0) => print_line(&result?),
             result = tokio::signal::ctrl_c() => Ok(result?),
         };
     }

@@ -1,4 +1,4 @@
-use crate::{button, cli, system};
+use crate::{backend::LiveMode, button, cli, system};
 use adw::prelude::*;
 use gtk::{
     Orientation::{Horizontal, Vertical},
@@ -113,6 +113,47 @@ fn execute(
     });
 }
 
+fn confirm_live(button: &gtk::Button, feedback: &gtk::Label) {
+    let button = button.clone();
+    let feedback = feedback.clone();
+    button.set_sensitive(false);
+    glib::spawn_future_local(async move {
+        let path = glib::user_config_dir().join("wisp/live.toml");
+        let preview = gio::spawn_blocking(move || LiveMode::read(&path))
+            .await
+            .unwrap();
+        let mode = match preview {
+            Ok(mode) => mode,
+            Err(error) => {
+                feedback.set_label(&error.to_string());
+                feedback.set_visible(true);
+                button.set_sensitive(true);
+                return;
+            }
+        };
+        let (title, body) = match &mode {
+            LiveMode::Local => (
+                "Start local Live?",
+                "Wisp transcribes microphone audio on this device. Desktop tasks can send text and screenshots to your configured vision provider.\n\nSay “stop” while listening or press Stop to end.".to_owned(),
+            ),
+            LiveMode::Duplex(origin) => (
+                "Start Gemini Live?",
+                format!("Duplex mode streams microphone audio and desktop images to {origin}.\n\nPress Stop to end sharing. Saying “stop” won’t reliably end the stream."),
+            ),
+        };
+        let dialog = adw::AlertDialog::new(Some(title), Some(&body));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("start", "Start Live");
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        if dialog.choose_future(Some(&button)).await == "start" {
+            execute(&button, &feedback, move || mode.start());
+        } else {
+            button.set_sensitive(true);
+        }
+    });
+}
+
 pub struct Control {
     pub values: [gtk::Label; 5],
     daemon: gtk::Button,
@@ -159,12 +200,14 @@ impl Control {
             ("Stop", "media-playback-stop-symbolic", "stop"),
         ] {
             let b = action(title, icon);
-            if cmd == "live" {
-                b.add_css_class("primary");
-            }
             b.set_hexpand(true);
             let result = feedback.clone();
-            b.connect_clicked(move |b| execute(b, &result, move || cli(&[cmd])));
+            if cmd == "live" {
+                b.add_css_class("primary");
+                b.connect_clicked(move |b| confirm_live(b, &result));
+            } else {
+                b.connect_clicked(move |b| execute(b, &result, move || cli(&[cmd])));
+            }
             actions.append(&b);
         }
         block.append(&actions);
