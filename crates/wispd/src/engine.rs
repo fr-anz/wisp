@@ -222,19 +222,14 @@ impl Engine {
         Ok(())
     }
     /// While GNOME waits for the user, the HUD says what to turn on. Wisp cannot do it for them.
-    async fn show_permission_dialog(
-        &self,
-        mut asking: watch::Receiver<Option<bool>>,
-    ) -> std::convert::Infallible {
+    async fn show_permission_dialog(&self, mut asking: watch::Receiver<Option<bool>>) {
         let mut before = None;
-        loop {
-            if asking.changed().await.is_err() {
-                return std::future::pending().await;
-            }
+        while asking.changed().await.is_ok() {
             let again = *asking.borrow_and_update();
             self.control
                 .send_if_modified(|s| permission_state(s, &mut before, again));
         }
+        std::future::pending::<()>().await;
     }
     fn invalidate(&self, state: &mut State) {
         state.current = None;
@@ -489,7 +484,7 @@ impl Engine {
                 self.invalidate(&mut self.state.lock().unwrap());
                 bail!("Stopped from GNOME's screen sharing indicator")
             }
-            never=self.show_permission_dialog(asking)=>match never {},
+            _=self.show_permission_dialog(asking)=>unreachable!(),
             result=self.run(command,epoch,delay_secs)=>result,
         };
         cleanup.armed = false;
