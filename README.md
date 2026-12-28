@@ -81,9 +81,9 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 | `wisp stop` | Cancel recording, live listening or the current task. |
 | `wisp status`, `wisp doctor` | Show daemon state or diagnose missing dependencies. |
 
-## Local voice
+## Voice and Live
 
-Install PipeWire’s `pw-record` for capture and `pw-play` for feedback. Choose either recognizer below. Both installers use `curl` and verify downloaded model files against pinned SHA-256 hashes. Audio is transcribed locally. The resulting goal goes to your vision provider.
+Install PipeWire’s `pw-record` for capture and `pw-play` for feedback. For local transcription, choose either recognizer below. Both installers use `curl` and verify downloaded model files against pinned SHA-256 hashes. **Gemini Live duplex streams audio and desktop images instead of using a local recognizer.**
 
 | Recognizer | Requirements | Install | Verify |
 | --- | --- | --- | --- |
@@ -100,11 +100,13 @@ Run `wisp mic` to list inputs with `pactl`. Select one with `wisp mic SOURCE` or
 | --- | --- |
 | `wisp ptt` | Tap once to record, again to send. Noise and silence never submit a command. Stop or the 30-second timeout discards the recording. |
 | `wisp talk` | Speak one command. About 1.1 seconds of quiet ends it, or tap again to send early. |
-| `wisp live` | Listen again after each reply. The HUD stays visible across silent retries to avoid flicker. Say “stop” while listening or press Ctrl-C to exit. |
+| `wisp live` | Select duplex when `$XDG_CONFIG_HOME/wisp/live.toml` exists (default `~/.config/wisp/live.toml`), otherwise local. The app’s **Start Live** shows the mode and sharing details before starting. |
+| `wisp live --local` | Transcribe on-device and listen again after each reply. Desktop tasks can still send text and screenshots to the vision provider. Say “stop” while listening, press Stop, run `wisp stop` or press Ctrl-C. |
+| `wisp live --duplex` | Stream microphone audio and desktop images to the configured endpoint (default `wss://generativelanguage.googleapis.com`). Press Stop, run `wisp stop` or press Ctrl-C. Spoken “stop” is not a local cancel command in this mode. |
 
 **Redirect mid-task** by triggering `wisp ptt` or `wisp talk` while Wisp is working. The daemon keeps up to eight recent turns in memory for follow-ups. `wisp reset` cancels work and clears that history.
 
-Talk and live use a 90 Hz high-pass filter and an adaptive noise floor. A steady-noise escape ends capture when a quieter fan hum would otherwise hold the mic open. Silero voice activity detection filters speech during recognition.
+Talk and local Live use a 90 Hz high-pass filter and an adaptive noise floor. A steady-noise escape ends capture when a quieter fan hum would otherwise hold the mic open. Silero voice activity detection filters speech during recognition.
 
 For separate press and release bindings, use `wisp listen` and `wisp release`. Spoken feedback defaults to off. See the [audio guide](docs/m4.md) for `wisp speech`, local model imports and microphone overrides.
 
