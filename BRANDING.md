@@ -97,6 +97,22 @@ Both primary typefaces are licensed under **SIL OFL 1.1** (retain license notice
 
 - **Camera & pose:** Elevated top-down three-quarter desktop avatar angle (Club Penguin–style vantage point) hovering over a flat contact shadow in standalone renders; in the live desktop overlay, use a crisp double sticker outline rather than a dark ground shadow so underlying text stays legible.
 - **Interactive inspection:** Open [`assets/brand/avatar/wisp-avatar-3d.html`](assets/brand/avatar/wisp-avatar-3d.html) in any WebGL2-capable browser to orbit the 3D SDF model, rotate the key light with the camera fixed (verifying that the quantized cel terminators follow the 3D volume), toggle light/dark surfaces, and export PNGs. Re-render static proofs with `python3 assets/brand/avatar/render_wisp.py`.
+- **Live overlay rig:** [`ui/WispAvatar.qml`](ui/WispAvatar.qml) animates the mascot and [`ui/wisp.frag`](ui/wisp.frag) draws it. It has larger eyes than the static marks so expressions read at desktop size. Mint is the default and `wisp color` changes it.
+
+  | Wisp is | Pose | Face |
+  |---|---|---|
+  | Listening | `listening`, stretches with the microphone | curious |
+  | Turning speech into text | `transcribing` | focused |
+  | Thinking | `thinking` | confused |
+  | Moving, clicking or dragging | `fly`, `press`, `rightPress`, `drag`, `scroll` | focused or curious |
+  | Opening an app | `launch` | surprised |
+  | Waiting | `waiting` | sleepy |
+  | Done | `done` | happy |
+  | Error | `error` | hurt |
+  | Observing or using the keyboard | `hold`, completely still | neutral |
+
+  The `worried` face is available but no daemon state uses it yet. Stopping hides the mascot.
+- **Add an emotion:** add a row to `faces` in `WispAvatar.qml`, then name it in a pose. Preview it with `qml probes/avatar.qml` and run `probes/avatar.py sheet.png` to check clipping, the still pose and tip accuracy. After editing `wisp.frag`, run `ui/build-shaders.sh`.
 - **Overlay safety invariants:**
   - Always distinguish states by pose/face and explicit text labels, never by colour alone.
   - Keep **Stop** visible, clickable, and stationary while the agent is busy; keep the overlay click-through with no keyboard focus.

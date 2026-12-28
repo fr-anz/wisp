@@ -160,6 +160,43 @@ pub struct Control {
     connected: Rc<Cell<bool>>,
 }
 
+/// Pick the HUD mascot color. The overlay updates as soon as it is saved.
+fn mascot(feedback: &gtk::Label) -> adw::ActionRow {
+    let dialog = gtk::ColorDialog::builder()
+        .title("Mascot color")
+        .with_alpha(false)
+        .build();
+    let picker = gtk::ColorDialogButton::new(Some(dialog));
+    picker.set_valign(gtk::Align::Center);
+    if let Some(rgba) = cli(&["color"]).ok().and_then(|c| c.parse().ok()) {
+        picker.set_rgba(&rgba);
+    }
+    let reset = button("Reset");
+    picker.connect_rgba_notify(glib::clone!(
+        #[weak]
+        feedback,
+        #[weak]
+        reset,
+        move |picker| {
+            let c = picker.rgba();
+            let [r, g, b] = [c.red(), c.green(), c.blue()].map(|v| (v * 255.).round() as u8);
+            execute(&reset, &feedback, move || {
+                cli(&["color", &format!("{r:02x}{g:02x}{b:02x}")])
+                    .map(|c| format!("Mascot color {c}"))
+            });
+        }
+    ));
+    reset.connect_clicked(glib::clone!(
+        #[weak]
+        picker,
+        move |_| picker.set_rgba(&"#6ce5b5".parse().expect("default color"))
+    ));
+    let row = adw::ActionRow::builder().title("Mascot color").build();
+    row.add_suffix(&picker);
+    row.add_suffix(&reset);
+    row
+}
+
 impl Control {
     pub fn new(parent: &gtk::Box) -> Self {
         let block = gtk::Box::new(Vertical, 12);
@@ -264,6 +301,7 @@ impl Control {
                 execute(b, &feedback, move || system::daemon(restart))
             }
         ));
+        let mascot = mascot(&feedback);
         let hud = button("Launch / Reload");
         hud.connect_clicked(move |b| execute(b, &feedback, system::hud));
         for (title, b) in [("Wisp daemon", &daemon), ("Desktop HUD", &hud)] {
@@ -271,6 +309,7 @@ impl Control {
             row.add_suffix(b);
             services.add(&row);
         }
+        services.add(&mascot);
         Self {
             values,
             daemon,
