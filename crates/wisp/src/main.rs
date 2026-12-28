@@ -3,6 +3,7 @@ mod models;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::io::{self, Write};
+use std::time::Duration;
 use tokio::net::UnixStream;
 use wisp_protocol::{
     Command, Reply, Request, RequestOwnership, SpeechMode, VERSION, check_peer, mascot_color,
@@ -122,10 +123,8 @@ fn app_args(words: &[&str]) -> bool {
     )
 }
 
-async fn check_python(script: &str, timeout: std::time::Duration) -> Result<()> {
-    let mut helper = tokio::process::Command::new("/usr/bin/python3");
+async fn check_helper(mut helper: tokio::process::Command, timeout: Duration) -> Result<()> {
     helper
-        .args(["-I", "-c", script, "--doctor"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -133,18 +132,27 @@ async fn check_python(script: &str, timeout: std::time::Duration) -> Result<()> 
     let status = tokio::time::timeout(timeout, helper.status())
         .await
         .context("helper timed out")?
-        .context("cannot start /usr/bin/python3")?;
-    ensure!(status.success(), "helper exited unsuccessfully");
+        .context("cannot start helper")?;
+    ensure!(status.success(), "helper failed with {status}");
     Ok(())
+}
+
+async fn check_atspi() -> Result<()> {
+    let mut worker = tokio::process::Command::new(std::env::current_exe()?);
+    worker.args(["--internal-atspi-worker", "--doctor"]);
+    check_helper(worker, Duration::from_millis(1500)).await
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Some(doctor) = wispd::atspi_worker_args(&words)? {
+        return wispd::start_atspi_worker(doctor);
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         print_line(HELP)?;
         return Ok(());
     }
-    let words = args.iter().map(String::as_str).collect::<Vec<_>>();
     if app_args(&words) {
         use std::os::unix::process::CommandExt;
         let sibling = std::env::current_exe()?.with_file_name("wisp-app");
@@ -199,23 +207,25 @@ fn main() -> Result<()> {
 }
 
 async fn doctor(json_output: bool) -> Result<()> {
-    use std::time::Duration;
     let mut lines = vec!["Desktop and voice setup".to_owned()];
-    let helper = include_str!("../../wispd/src/engine/drive/context.py");
-    let atspi = check_python(helper, Duration::from_millis(1500)).await;
-    lines.push(match &atspi {
-        Ok(()) => "AT-SPI password-field check (PyGObject): working".into(),
-        Err(error) => format!("AT-SPI password-field check (PyGObject): failed ({error}). Install python-gobject and at-spi2-core and check your desktop accessibility bus."),
-    });
+    let atspi = check_atspi().await;
+    let atspi_summary = match &atspi {
+        Ok(()) => "AT-SPI password-field check (native Rust): working".to_owned(),
+        Err(error) => format!(
+            "AT-SPI password-field check (native Rust): failed ({error}). Ensure at-spi2-core is running on your desktop accessibility bus."
+        ),
+    };
+    lines.push(atspi_summary.clone());
     let gnome = if gnome::is_gnome() {
-        let [extension, hud, accessibility] = gnome::doctor();
+        let [extension, hud, accessibility] = gnome::doctor().await;
         lines.extend([extension.clone(), hud.clone(), accessibility.clone()]);
         // GStreamer may build its plugin registry on first use.
-        let script = "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); assert Gst.ElementFactory.find('pipewiresrc')";
-        let capture = check_python(script, Duration::from_secs(10)).await;
+        let mut inspect = tokio::process::Command::new("gst-inspect-1.0");
+        inspect.arg("pipewiresrc");
+        let capture = check_helper(inspect, Duration::from_secs(10)).await;
         lines.push(match &capture {
             Ok(()) => "Screen capture (GStreamer pipewiresrc): working".into(),
-            Err(error) => format!("Screen capture (GStreamer pipewiresrc): failed ({error}). Install the GStreamer Python bindings and the PipeWire GStreamer plugin."),
+            Err(error) => format!("Screen capture (GStreamer pipewiresrc): failed ({error}). Install gst-inspect-1.0 and the PipeWire GStreamer plugin."),
         });
         Some(json!({
             "extension": extension,
@@ -271,7 +281,7 @@ async fn doctor(json_output: bool) -> Result<()> {
         let daemon = status_sync();
         return print_line(
             &json!({
-                "atspi":{"ok":atspi.is_ok(),"error":atspi.err().map(|e|e.to_string())},
+                "atspi":{"ok":atspi.is_ok(),"summary":atspi_summary,"error":atspi.err().map(|e|e.to_string())},
                 "gnome":gnome, "tools":tools, "models":models,
                 "daemon_online":daemon.is_ok(), "daemon":daemon.as_ref().ok(),
                 "daemon_error":daemon.as_ref().err().map(|e|format!("{e:#}")),
@@ -491,19 +501,47 @@ async fn request(command: Command, delay_secs: u8, ownership: RequestOwnership) 
 mod tests {
     use super::*;
 
+    #[test]
+    fn internal_worker_flags_are_exclusive() {
+        let worker = "--internal-atspi-worker";
+        assert_eq!(wispd::atspi_worker_args(&[worker]).unwrap(), Some(false));
+        assert_eq!(
+            wispd::atspi_worker_args(&[worker, "--doctor"]).unwrap(),
+            Some(true)
+        );
+        assert_eq!(wispd::atspi_worker_args(&["doctor"]).unwrap(), None);
+        for words in [
+            &[worker, "extra"][..],
+            &[worker, "--bad"],
+            &[worker, "--doctor", "--detached"],
+        ] {
+            assert!(wispd::atspi_worker_args(words).is_err());
+            assert!(
+                parse_request(&words.iter().copied().map(String::from).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn doctor_checks_isolated_helper_exit_status() {
-        let timeout = std::time::Duration::from_millis(1500);
-        check_python(
-            "import sys; assert sys.flags.isolated and sys.argv[1:] == ['--doctor']",
-            timeout,
-        )
-        .await
-        .unwrap();
+    async fn doctor_checks_helper_exit_and_deadline() {
+        let timeout = Duration::from_millis(1500);
+        check_helper(tokio::process::Command::new("/bin/true"), timeout)
+            .await
+            .unwrap();
         assert!(
-            check_python("raise ImportError('gi')", timeout)
+            check_helper(tokio::process::Command::new("/bin/false"), timeout)
                 .await
                 .is_err()
+        );
+        let mut slow = tokio::process::Command::new("/bin/sleep");
+        slow.arg("10");
+        assert_eq!(
+            check_helper(slow, Duration::from_millis(20))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "helper timed out"
         );
     }
 

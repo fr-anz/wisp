@@ -28,6 +28,30 @@ use wisp_protocol::{
     read, socket_path, write,
 };
 
+pub use linux::gnome::{GnomeShellProbe, probe_gnome_shell};
+
+pub async fn run_atspi_worker(doctor: bool) -> Result<()> {
+    linux::atspi::run_worker(doctor).await
+}
+
+pub fn atspi_worker_args(args: &[&str]) -> Result<Option<bool>> {
+    match args {
+        ["--internal-atspi-worker"] => Ok(Some(false)),
+        ["--internal-atspi-worker", "--doctor"] => Ok(Some(true)),
+        ["--internal-atspi-worker", ..] => {
+            anyhow::bail!("Expected --internal-atspi-worker [--doctor]")
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn start_atspi_worker(doctor: bool) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_atspi_worker(doctor))
+}
+
 struct Server {
     engine: Engine,
     session: Uuid,

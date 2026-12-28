@@ -9,7 +9,6 @@ depends=('coreutils' 'gcc-libs' 'glibc' 'gtk4>=4.14' 'libadwaita>=1.6')
 makedepends=('cargo')
 optdepends=(
   'at-spi2-core: desktop accessibility and password detection'
-  'python-gobject: AT-SPI inspection'
   'libsecret: optional provider key storage'
   'niri: focused window and workspace control'
   'gnome-shell: GNOME desktop control through the Wisp Shell extension'

@@ -1,4 +1,12 @@
-#[tokio::main(worker_threads = 2)]
-async fn main() -> anyhow::Result<()> {
-    wispd::run_daemon().await
+fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Some(doctor) = wispd::atspi_worker_args(&words)? {
+        return wispd::start_atspi_worker(doctor);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(wispd::run_daemon())
 }

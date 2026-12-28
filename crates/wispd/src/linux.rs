@@ -1,6 +1,6 @@
 pub mod atspi;
 pub mod desktop;
-mod gnome;
+pub(crate) mod gnome;
 mod niri;
 #[cfg(test)]
 mod tests;
@@ -251,7 +251,7 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
     let desktop = Desktop::current();
     let tools: &[&str] = match desktop {
         Desktop::Niri => &["niri", "wtype", "gio"],
-        Desktop::Gnome => &["busctl", "gio", "python3"],
+        Desktop::Gnome => &["gio", "python3"],
     };
     let missing: Vec<_> = tools.iter().copied().filter(|name| !tool(name)).collect();
     let missing = if missing.is_empty() {
@@ -327,8 +327,8 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
     };
     item(
         "accessibility",
-        unverified(Path::new("/usr/bin/python3").is_file()),
-        "Run wisp doctor to check AT-SPI",
+        Degraded,
+        "Native Rust AT-SPI worker. Run wisp doctor to check the at-spi2-core bus.",
     );
     item(
         "audio_capture",

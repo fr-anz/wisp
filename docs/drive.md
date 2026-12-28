@@ -1,8 +1,8 @@
 # Desktop control and voice
 
-Use matching builds of the CLI and daemon on one unrotated Niri output. Configure a [multimodal provider](providers.md), install GIO and wtype, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a floating cursor with a clickable Stop button.
+Use one unrotated Niri output. Start the daemon with `wisp daemon` (`wispd` remains a compatibility alias in the Arch package). Configure a [multimodal provider](providers.md), install GIO and wtype, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a floating cursor with a clickable Stop button.
 
-**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The helper does not request field values or document text.
+**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The worker does not request field values or document text.
 
 ```sh
 wisp open firefox
@@ -25,6 +25,6 @@ Wisp observes the desktop, requests one step, validates the proposal, executes i
 
 The loop allows 25 proposals, four unsuccessful attempts and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
 
-Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. Install python-gobject and at-spi2-core for this inspection. If the AT-SPI helper fails, Wisp stops desktop control. Run `wisp doctor` to check PyGObject and access to the accessibility bus. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
+Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. The built-in pure-Rust AT-SPI worker uses the desktop accessibility bus (`at-spi2-core`). Run `wisp doctor` to check bus access. If the worker cannot complete the check, Wisp stops desktop control. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
 
 Use `wisp watch-control --json` for activity events, `wisp watch-control` for on/off state and `wisp watch-mic` for microphone activity.
