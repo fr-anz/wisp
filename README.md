@@ -101,7 +101,7 @@ Run `wisp mic` to list inputs with `pactl`. Select one with `wisp mic SOURCE` or
 | Command | How it works |
 | --- | --- |
 | `wisp ptt` | Tap once to record, again to send. Noise and silence never submit a command. Stop or the 30-second timeout discards the recording. |
-| `wisp talk` | Speak one command. About 1.1 seconds of quiet ends it, or tap again to send early. |
+| `wisp talk` | Speak one command. About 0.8 seconds of quiet ends it, or tap again to send early. |
 | `wisp live` | Select duplex when `$XDG_CONFIG_HOME/wisp/live.toml` exists (default `~/.config/wisp/live.toml`), otherwise local. The app’s **Start Live** shows the mode and sharing details before starting. |
 | `wisp live --local` | Transcribe on-device and listen again after each reply. Desktop tasks can still send text and screenshots to the vision provider. Say “stop” while listening, press Stop, run `wisp stop` or press Ctrl-C. |
 | `wisp live --duplex` | Stream microphone audio and desktop images to the configured endpoint (default `wss://generativelanguage.googleapis.com`). Press Stop, run `wisp stop` or press Ctrl-C. Spoken “stop” is not a local cancel command in this mode. |
