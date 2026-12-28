@@ -113,7 +113,21 @@ Scope {
     function redraw() {
         Qt.callLater(() => cursor.Window.window?.update())
     }
-    Region { id: hitmask; item: stopHitbox; shape: RegionShape.Ellipse }
+    Region {
+        id: hitmask
+        Region { item: stopHitbox; shape: RegionShape.Ellipse }
+        Region { item: grip; shape: RegionShape.Ellipse }
+    }
+    // Where the user left the mascot, as thousandths of the screen.
+    FileView {
+        id: home
+        path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/wisp/mascot-position"
+        printErrors: false
+        onLoaded: {
+            const [u, v] = text().trim().split(" ").map(Number)
+            if (u >= 0 && u <= 1000 && v >= 0 && v <= 1000 && !cursor.away && !grip.held) cursor.settle(u, v)
+        }
+    }
 
     LazyLoader {
         id: panel
@@ -149,8 +163,8 @@ Scope {
         parent: root.window ? root.window.contentItem : null
         anchors.fill: parent
 
-        readonly property real restU: 920
-        readonly property real restV: 905
+        property real restU: 920
+        property real restV: 905
         readonly property bool reduced: Quickshell.env("WISP_REDUCED_MOTION") === "1"
         readonly property color accent: root.state.phase === "error" ? "#ffa09a" : avatar.accent
         readonly property string action: root.state.phase === "acting" ? root.state.action.split(" ")[0] : ""
@@ -161,8 +175,10 @@ Scope {
             || root.state.phase === "acting" && !root.state.points.length && action !== "Launch")
         property string direction: ""
         readonly property string pose: {
+            if (grip.held) return startle.running ? "grabbed" : "dragged"
             if (glide.running) return drag > 0 ? "drag" : "fly"
             if (tap.running) return action === "Right-click" ? "rightPress" : "press"
+            if (landing.running && !root.busy) return "dropped"
             if (root.idle) return "idle"
             if (root.recording) return "listening"
             if (action === "Launch") return "launch"
@@ -186,6 +202,11 @@ Scope {
         readonly property real arc: reduced ? 0 : 4 * travel * (1 - travel)
         readonly property real tipX: u * width / 1000
         readonly property real tipY: v * height / 1000 - arc * Math.min(48, Math.abs(points[0][0] - startU) / 10, v * height / 1000)
+        function settle(u, v) {
+            restU = u
+            restV = v
+            rest()
+        }
         function rest() {
             glide.stop()
             tap.stop()
@@ -327,7 +348,7 @@ Scope {
         }
         WispAvatar {
             id: avatar
-            paused: root.idle && !fidget.running && !glide.running && !tap.running
+            paused: root.idle && !fidget.running && !glide.running && !tap.running && !grip.held && !landing.running
             x: cursor.tipX - tip.x
             y: cursor.tipY - tip.y
             active: root.mapped
@@ -338,6 +359,72 @@ Scope {
             reducedMotion: cursor.reduced
             level: cursor.level
             color: /^#[0-9a-f]{6}$/i.test(tint.text().trim()) ? tint.text().trim() : "#6ce5b5"
+        }
+        // The body catches the pointer only while Wisp is not working, so it never blocks Wisp's own clicks.
+        Item {
+            id: grip
+            property bool held: false
+            property point grab
+            readonly property bool ready: root.connected && !root.busy && !glide.running && !tap.running
+            x: avatar.x + avatar.width * 0.24
+            y: avatar.y + avatar.height * 0.20
+            width: ready ? avatar.width * 0.54 : 0
+            height: ready ? avatar.height * 0.62 : 0
+            onXChanged: root.redraw()
+            onYChanged: root.redraw()
+            onWidthChanged: root.redraw()
+            // Disabling a MouseArea does not end its press.
+            onReadyChanged: if (!ready) release()
+            function release() {
+                if (!held) return
+                held = false
+                avatar.dragX = 0
+                avatar.dragY = 0
+                landing.restart()
+                home.setText(cursor.restU.toFixed(1) + " " + cursor.restV.toFixed(1) + "\n")
+            }
+            MouseArea {
+                anchors.fill: parent
+                enabled: grip.ready
+                cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                onPressed: mouse => {
+                    const p = mapToItem(cursor, mouse.x, mouse.y)
+                    grip.grab = Qt.point(p.x - cursor.tipX, p.y - cursor.tipY)
+                    landing.stop()
+                    startle.restart()
+                    grip.held = true
+                }
+                onPositionChanged: mouse => {
+                    if (!grip.held) return
+                    const p = mapToItem(cursor, mouse.x, mouse.y)
+                    // Keep the whole body on the screen, and below GNOME's top bar, which covers this window.
+                    const x = Math.max(8, Math.min(cursor.width - 70, p.x - grip.grab.x))
+                    const y = Math.max(root.gnome ? 38 : 8, Math.min(cursor.height - 70, p.y - grip.grab.y))
+                    cursor.settle(x * 1000 / cursor.width, y * 1000 / cursor.height)
+                }
+                onReleased: grip.release()
+                onCanceled: grip.release()
+            }
+            Timer { id: startle; interval: 260 }
+            Timer { id: landing; interval: 1000 }
+            FrameAnimation {
+                property real lastX
+                property real lastY
+                running: grip.held && !cursor.reduced
+                onRunningChanged: {
+                    lastX = cursor.tipX
+                    lastY = cursor.tipY
+                }
+                onTriggered: {
+                    // Full lean at 1200 px/s, smoothed over about 90 ms.
+                    const dt = Math.max(0.001, Math.min(frameTime, 0.05)), blend = 1 - Math.exp(-dt / 0.09)
+                    const follow = (now, moved) => now + (Math.max(-1, Math.min(1, moved / dt / 1200)) - now) * blend
+                    avatar.dragX = follow(avatar.dragX, cursor.tipX - lastX)
+                    avatar.dragY = follow(avatar.dragY, cursor.tipY - lastY)
+                    lastX = cursor.tipX
+                    lastY = cursor.tipY
+                }
+            }
         }
         component Glass: Rectangle {
             color: "#08150f"

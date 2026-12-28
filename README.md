@@ -4,7 +4,7 @@
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
-The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while `wispd` runs. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. Clicks pass through except on **Stop**.
+The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while `wispd` runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**.
 
 > [!WARNING]
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
