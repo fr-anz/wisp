@@ -22,9 +22,19 @@ use wisp_protocol::{Command, ControlState, SpeechMode, SttBackend};
 #[serde(default)]
 struct Settings {
     reasoning_effort: Option<String>,
+    chatgpt_model: Option<String>,
     stt: SttBackend,
     audio_source: Option<String>,
     speech: SpeechMode,
+}
+impl Settings {
+    /// Compatible endpoints keep their own model and effort in `provider.toml`.
+    fn apply(&self, provider: &mut Provider) {
+        if let Provider::ChatGpt(account) = provider {
+            account.effort = self.reasoning_effort.clone();
+            account.preferred = self.chatgpt_model.clone();
+        }
+    }
 }
 #[derive(Clone, Serialize)]
 struct Turn {
@@ -122,9 +132,7 @@ impl Engine {
                 settings.reasoning_effort = None;
             }
         }
-        if let Provider::ChatGpt(account) = &mut provider {
-            account.effort = settings.reasoning_effort.clone();
-        }
+        settings.apply(&mut provider);
         if let Some(name) = &settings.audio_source {
             voice::validate_source(name)?;
         }
@@ -298,9 +306,7 @@ impl Engine {
                 (Provider::ChatGpt(_), Provider::ChatGpt(_))
             ) {
                 *provider = next;
-                if let Provider::ChatGpt(account) = &mut *provider {
-                    account.effort = self.state.lock().unwrap().settings.reasoning_effort.clone();
-                }
+                self.state.lock().unwrap().settings.apply(&mut provider);
             } else {
                 provider.reset_chain();
             }
@@ -659,11 +665,21 @@ impl Engine {
             Command::LiveDuplexAt { origin } => self.live_duplex(epoch, Some(&origin)).await,
             Command::Login { consent } => self.provider.lock().await.login(consent).await,
             Command::Model { slug } => {
-                self.provider
-                    .lock()
-                    .await
+                let mut provider = self.provider.lock().await;
+                let chosen = slug.is_some();
+                let listing = provider
                     .select(&self.path.with_file_name("provider.toml"), slug)
-                    .await
+                    .await?;
+                if chosen && let Provider::ChatGpt(account) = &*provider {
+                    let mut state = self.state.lock().unwrap();
+                    let settings = Settings {
+                        chatgpt_model: account.preferred.clone(),
+                        ..state.settings.clone()
+                    };
+                    Self::save(&self.path, &settings)?;
+                    state.settings = settings;
+                }
+                Ok(listing)
             }
             _ => unreachable!("handled before running task"),
         }

@@ -76,6 +76,8 @@ struct Model {
 #[derive(Default)]
 pub struct Account {
     pub(crate) effort: Option<String>,
+    /// The slug the user chose. Until then, or if the account loses it, the catalog's first model is used.
+    pub(crate) preferred: Option<String>,
     session: Option<auth::Session>,
     models: Vec<Model>,
     http: Option<Client>,
@@ -163,19 +165,45 @@ impl Account {
                 .get("https://api.openai.com/v1/models")
                 .bearer_auth(self.access().await?);
             let catalog: Catalog = read_json(request).await?;
-            self.models = catalog
-                .models
-                .into_iter()
-                .filter(|m| {
-                    m.visibility == "list" && safe(&m.slug, 100) && safe(&m.display_name, 128)
-                })
-                .collect();
+            self.load(catalog);
         }
         Ok(&self
             .models
             .first()
             .context("No available ChatGPT plan models")?
             .display_name)
+    }
+    fn load(&mut self, catalog: Catalog) {
+        self.models = catalog
+            .models
+            .into_iter()
+            .filter(|m| m.visibility == "list" && safe(&m.slug, 100) && safe(&m.display_name, 128))
+            .collect();
+        if let Some(i) = self
+            .models
+            .iter()
+            .position(|m| Some(&m.slug) == self.preferred.as_ref())
+        {
+            self.models.swap(0, i);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_models(models: &[(&str, &str)], preferred: Option<&str>) -> Self {
+        let mut account = Self {
+            preferred: preferred.map(Into::into),
+            ..Default::default()
+        };
+        account.load(Catalog {
+            models: models
+                .iter()
+                .map(|(slug, name)| Model {
+                    slug: (*slug).into(),
+                    display_name: (*name).into(),
+                    visibility: "list".into(),
+                })
+                .collect(),
+        });
+        account
     }
     pub async fn select(&mut self, slug: Option<String>) -> Result<String> {
         if slug.is_none() {
@@ -196,9 +224,12 @@ impl Account {
             let index = self
                 .models
                 .iter()
-                .position(|m| m.slug == slug)
-                .context("Unknown model. Run wisp model")?;
+                .position(|m| {
+                    m.slug.eq_ignore_ascii_case(&slug) || m.display_name.eq_ignore_ascii_case(&slug)
+                })
+                .context("Unknown model. Run wisp model and use a name in brackets")?;
             self.models.swap(0, index);
+            self.preferred = Some(self.models[0].slug.clone());
             self.reset_chain();
         }
         Ok(self
@@ -419,6 +450,27 @@ mod tests {
         })
         .await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn chosen_model_survives_a_reload_and_ignores_case() {
+        let models = [("gpt-a", "GPT-A"), ("gpt-b-mini", "GPT-B Mini")];
+        let active = |account: &Account| account.models[0].slug.clone();
+        let mut account = Account::with_models(&models, None);
+        assert_eq!(active(&account), "gpt-a");
+        for name in ["gpt-b-mini", "GPT-B-Mini", "gpt-b mini"] {
+            account.select(Some("gpt-a".into())).await.unwrap();
+            let listing = account.select(Some(name.into())).await.unwrap();
+            assert!(listing.starts_with("* GPT-B Mini (gpt-b-mini)"), "{name}");
+        }
+        let error = account.select(Some("gpt-c".into())).await.unwrap_err();
+        assert!(error.to_string().contains("in brackets"));
+        assert_eq!(account.preferred.as_deref(), Some("gpt-b-mini"));
+
+        let saved = account.preferred.as_deref();
+        assert_eq!(active(&Account::with_models(&models, saved)), "gpt-b-mini");
+        // A model the account no longer has falls back without failing.
+        assert_eq!(active(&Account::with_models(&models[..1], saved)), "gpt-a");
     }
 
     #[test]

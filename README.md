@@ -53,7 +53,7 @@ wisp login --consent
 wisp model
 ```
 
-Use `wisp model SLUG` to select a listed model and `wisp logout` to sign out.
+Use `wisp model SLUG` to select a listed model and `wisp logout` to sign out. Wisp remembers the model after a restart. Until you choose one, it uses the first model OpenAI lists for your account.
 
 **OpenAI-compatible vision endpoint.** Set the full Chat Completions URL and model in `~/.config/wisp/provider.toml`, enable vision and run `wisp reload-provider`. See [provider configuration](docs/providers.md) for a local example, protocol requirements and key storage.
 

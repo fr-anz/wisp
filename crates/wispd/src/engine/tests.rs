@@ -348,6 +348,38 @@ async fn provider_changes_are_live_private_and_persistent() {
 }
 
 #[tokio::test]
+async fn chatgpt_model_is_saved_beside_other_settings() {
+    let (dir, e) = setup();
+    let models = [("gpt-a", "GPT-A"), ("gpt-b", "GPT-B")];
+    e.handle(Effort {
+        effort: Some("low".into()),
+    })
+    .await
+    .unwrap();
+    *e.provider.lock().await =
+        Provider::ChatGpt(crate::chatgpt::Account::with_models(&models, None));
+    let path = dir.path().join("config.toml");
+    let before = fs::read_to_string(&path).unwrap();
+    let choose = |slug: &str| {
+        e.handle(Model {
+            slug: Some(slug.into()),
+        })
+    };
+    assert!(choose("gpt-x").await.is_err());
+    e.handle(Model { slug: None }).await.unwrap_err(); // Signed out, so it cannot refresh.
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    assert!(choose("GPT-B").await.unwrap().starts_with("* GPT-B"));
+    let restarted = Engine::new(path).unwrap();
+    let provider = restarted.provider.lock().await;
+    let Provider::ChatGpt(account) = &*provider else {
+        panic!("expected ChatGPT")
+    };
+    assert_eq!(account.preferred.as_deref(), Some("gpt-b"));
+    assert_eq!(account.effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
 async fn compatible_catalog_and_offline_fallback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (dir, e) = setup();
