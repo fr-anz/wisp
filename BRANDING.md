@@ -24,20 +24,24 @@ Wisp’s mascot is a quiet, cute, slightly eerie floating light spirit built fro
 
 ## 2. Asset Inventory
 
-All vector marks are hand-built from self-contained SVG Tiny 1.2 cubic Bézier paths with **no embedded rasters, no `<clipPath>`, and no font dependencies**, so they render identically across `librsvg`/GTK4, `QtSvg`/Quickshell, Inkscape, and web browsers.
+All vector marks use self-contained SVG Tiny 1.2 paths with **no embedded rasters, no `<clipPath>`, and no runtime font dependencies**, so they render identically across `librsvg`/GTK4, `QtSvg`/Quickshell, Inkscape, and web browsers. The mascot artwork is hand-built cubic Bézier paths; the `"Wisp"` wordmark paths are extracted directly from the official **Lilita One Regular** font outlines with optical kerning.
 
 | File | Native size | Purpose & Repo Wiring |
 |---|---|---|
 | [`assets/wisp.svg`](assets/wisp.svg) | `128×128` | Primary desktop launcher / app icon (includes 4 px `#115655` lower GNOME depth profile). Embedded in `wisp-app` ([`crates/wisp-app/src/pages.rs`](crates/wisp-app/src/pages.rs)) and installed to `/usr/share/icons/hicolor/scalable/apps/wisp.svg` by [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD). |
 | [`assets/wisp-symbolic.svg`](assets/wisp-symbolic.svg) | `16×16` | Simplified monochrome GNOME symbolic icon (`#2e3436`, single `evenodd` path) designed for host desktop recolouring. Installed to `/usr/share/icons/hicolor/symbolic/apps/wisp-symbolic.svg`. |
 | [`assets/brand/symbol.svg`](assets/brand/symbol.svg) | `64×64` | Standalone full-colour 2D vector mascot mark (use alone below `100 px` wide). |
-| [`assets/brand/wordmark.svg`](assets/brand/wordmark.svg) | `168×76` | Hand-drawn `Wisp` wordmark paths (`#0c1f17`). |
-| [`assets/brand/lockup.svg`](assets/brand/lockup.svg) | `248×76` | Primary horizontal lockup for **light** surfaces (`#0c1f17` wordmark). |
-| [`assets/brand/lockup-dark.svg`](assets/brand/lockup-dark.svg) | `248×76` | Horizontal lockup for **dark** surfaces (`#eef6f2` wordmark). |
-| [`assets/brand/one-colour.svg`](assets/brand/one-colour.svg) | `248×76` | Single-ink (`#0c1f17`) monochrome lockup for print, embossing, or single-colour contexts. |
+| [`assets/brand/wordmark.svg`](assets/brand/wordmark.svg) | `145×76` | Official `"Wisp"` wordmark set in **Lilita One Regular** outlines (`#0c1f17`, light surfaces). |
+| [`assets/brand/wordmark-dark.svg`](assets/brand/wordmark-dark.svg) | `145×76` | Official `"Wisp"` wordmark set in **Lilita One Regular** outlines (`#eef6f2`, dark surfaces). Embedded as the sidebar wordmark in `wisp-app` ([`crates/wisp-app/src/pages.rs`](crates/wisp-app/src/pages.rs)). |
+| [`assets/brand/lockup.svg`](assets/brand/lockup.svg) | `219×76` | Primary horizontal lockup for **light** surfaces (mascot + `#0c1f17` Lilita One wordmark). |
+| [`assets/brand/lockup-dark.svg`](assets/brand/lockup-dark.svg) | `219×76` | Horizontal lockup for **dark** surfaces (mascot + `#eef6f2` Lilita One wordmark). |
+| [`assets/brand/one-colour.svg`](assets/brand/one-colour.svg) | `219×76` | Single-ink (`#0c1f17`) monochrome lockup for print, embossing, or single-colour contexts. |
 | [`assets/brand/cursor.svg`](assets/brand/cursor.svg) | `40×40` | Static pointer cursor with exact hotspot at **`(3, 3)`** and a double contrast rim (`#ffffff` outer, `#0c1f17` inner) for unpredictable desktop wallpapers. |
+| [`assets/brand/fonts/LilitaOne-Regular.ttf`](assets/brand/fonts/LilitaOne-Regular.ttf) | — | Official upstream Lilita One Regular font source (SIL OFL 1.1; license bundled in [`assets/brand/fonts/OFL.txt`](assets/brand/fonts/OFL.txt)). |
 | [`assets/brand/wisp.css`](assets/brand/wisp.css) | — | Reference semantic CSS tokens (sRGB hex fallbacks + OKLCH source values) for light and dark themes. |
 | [`assets/brand/Wisp-foundation.png`](assets/brand/Wisp-foundation.png) | `1000×650` | Day / Night identity overview specimen. |
+| [`assets/brand/github-social-preview.png`](assets/brand/github-social-preview.png) | `1280×640` | GitHub repository social preview banner (2:1 OpenGraph card for Settings → General → Social preview). |
+| [`assets/brand/github-icon.png`](assets/brand/github-icon.png) | `512×512` | Square GitHub avatar/icon (circle-crop-safe mascot on Night Ink `#08150f`). |
 | [`assets/brand/avatar/`](assets/brand/avatar/) | `1024×1024` + WebGL2 | Approved V2 3D cel-shaded avatar renders (light, dark, 4-angle fixed-camera key-light rotation proof, 128–32 px scale check), interactive browser viewer (`wisp-avatar-3d.html`), and reproducible 3D SDF renderer (`render_wisp.py`). |
 
 ### Usage Rules
@@ -80,10 +84,21 @@ UI tokens meet a minimum **6.45:1** text contrast and **4.05:1** functional edge
 
 ## 4. Typography
 
-Both primary typefaces are licensed under **SIL OFL 1.1** (retain license notices if bundled). Respect desktop scaling and fall back to native Linux system fonts when not bundled.
+### Brand Wordmark Typeface (Logo Only)
+
+**Lilita One Regular** is Wisp’s official wordmark typeface, reserved **exclusively** for the title-case `"Wisp"` brand wordmark and lockups:
+
+- **Source:** [Google Fonts — Lilita One](https://fonts.google.com/specimen/Lilita+One) ([`google/fonts/ofl/lilitaone`](https://github.com/google/fonts/tree/main/ofl/lilitaone)), bundled in [`assets/brand/fonts/LilitaOne-Regular.ttf`](assets/brand/fonts/LilitaOne-Regular.ttf).
+- **Rendering rules:** Always render in title case (`Wisp`) with solid fills (`#0c1f17` on light, `#eef6f2` on dark)—never add outlines, gradients, drop shadows, or synthetic faux-bolding. Production SVG assets convert the exact font outlines to paths with optical kerning (`W–i: -24`, `i–s: -18`, `s–p: +6` in 1000 UPM units) so the wordmark renders identically without requiring font installation.
+- **Do not use Lilita One for UI copy, headings, buttons, or terminal text.**
+
+### Interface & Command Typography
+
+Both UI typefaces are licensed under **SIL OFL 1.1** (retain license notices if bundled). Respect desktop scaling and fall back to native Linux system fonts when not bundled.
 
 | Role | Font | Size / Line height | Weight | Fallbacks |
 |---|---|---|---|---|
+| Wordmark (logo only) | Lilita One | Vector outlines (`wordmark*.svg`) | `400` | Always use the official SVG outlines |
 | Display | DM Sans | `42 / 48 px` | `700` | Adwaita Sans, Cantarell, sans-serif |
 | Window heading | DM Sans | `21 / 28 px` | `700` | Adwaita Sans, Cantarell, sans-serif |
 | HUD and action | DM Sans | `14 / 20 px` | `700` | Adwaita Sans, Cantarell, sans-serif |
@@ -134,4 +149,7 @@ Keep Wisp literal, calm, and transparent about what it actually observed:
 
 ## 7. Licensing
 
-Wisp’s source code is dual-licensed under **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`). Original artwork terms and name/logo usage guidelines are maintained separately by the repository owner—do not assume third-party trademark clearance has been performed without checking the release checklist.
+Wisp’s source code is dual-licensed under **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`).
+
+- **Lilita One Regular** (`assets/brand/fonts/LilitaOne-Regular.ttf`) is Copyright © 2011 Juan Montoreano (`juan@remolacha.biz`), with Reserved Font Name `Lilita`, licensed under the **SIL Open Font License, Version 1.1** ([`assets/brand/fonts/OFL.txt`](assets/brand/fonts/OFL.txt)). Retain the license notice when redistributing the font file.
+- Original mascot artwork terms and name/logo trademark usage guidelines are maintained separately by the repository owner—do not assume third-party trademark clearance has been performed without checking the release checklist.
