@@ -267,7 +267,7 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
     use wisp_protocol::{CapabilityItem, CapabilityMap, CapabilityState::*};
     let desktop = Desktop::current();
     let tools: &[&str] = match desktop {
-        Desktop::Niri => &["niri", "wtype", "gio"],
+        Desktop::Niri => &["niri", "gio"],
         Desktop::Gnome => &["gio"],
     };
     let missing: Vec<_> = tools.iter().copied().filter(|name| !tool(name)).collect();
@@ -305,7 +305,7 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
             item(
                 "virtual_input",
                 unverified(wayland),
-                "Wayland virtual input protocols untested",
+                "Native Wayland zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 untested",
             );
             (
                 "niri",
@@ -332,7 +332,7 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
             item(
                 "virtual_input",
                 unverified(portal),
-                "GNOME Remote Desktop portal untested",
+                "Native GNOME Remote Desktop portal input (EIS or Notify*) untested",
             );
             (
                 "gnome",

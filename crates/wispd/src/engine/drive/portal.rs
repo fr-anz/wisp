@@ -44,6 +44,10 @@ enum Phase {
 enum Message {
     Started {
         token: String,
+        #[serde(default)]
+        input: Option<String>,
+        #[serde(default)]
+        unicode_text: bool,
     },
     Failed {
         code: String,
@@ -144,6 +148,7 @@ struct Shared {
     frames: watch::Sender<Slot>,
     waiters: Mutex<HashMap<u64, oneshot::Sender<Result<(), String>>>>,
     child: Mutex<Child>,
+    unicode_text: AtomicBool,
     released: AtomicBool,
     token: Option<PathBuf>,
 }
@@ -174,13 +179,18 @@ impl Shared {
 
     fn handle(&self, message: Message, payload: Vec<u8>) -> Result<()> {
         match message {
-            Message::Started { token } => {
+            Message::Started {
+                token,
+                unicode_text,
+                ..
+            } => {
                 if let Some(path) = &self.token
                     && !token.is_empty()
                 {
                     save_token(path, &token).context("Cannot save the GNOME restore token")?;
                 }
                 ASKING.send_replace(None);
+                self.unicode_text.store(unicode_text, Ordering::Release);
                 self.phase.send_replace(Phase::Ready);
             }
             Message::Asking(again) => {
@@ -310,6 +320,7 @@ impl Session {
             frames: watch::channel(None).0,
             waiters: Mutex::default(),
             child: Mutex::new(child),
+            unicode_text: AtomicBool::new(false),
             released: AtomicBool::new(false),
             token,
         });
@@ -373,6 +384,17 @@ impl Lease {
         )?;
         *current = Arc::downgrade(&session);
         Ok(Self(session))
+    }
+
+    /// Probe an existing session without starting a consent dialog.
+    pub(super) fn current_supports_unicode_text() -> bool {
+        let session = CURRENT.lock().unwrap().upgrade();
+        session.is_some_and(|session| Self(session).supports_unicode_text())
+    }
+
+    pub fn supports_unicode_text(&self) -> bool {
+        matches!(*self.0.shared.phase.borrow(), Phase::Ready)
+            && self.0.shared.unicode_text.load(Ordering::Acquire)
     }
 
     pub fn frames(&self) -> watch::Receiver<Slot> {

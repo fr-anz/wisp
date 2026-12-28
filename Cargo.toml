@@ -21,5 +21,6 @@ parakeet-rs = { version = "0.5", default-features = false, features = ["cpu"] }
 libloading = "0.9"
 libc = "0.2"
 pulseaudio = "0.3"
+reis = { version = "0.7", features = ["tokio"] }
 wisp-audio = { path = "crates/audio" }
 wisp-capture = { path = "crates/capture" }

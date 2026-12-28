@@ -19,6 +19,8 @@ Wisp’s built-in Rust AT-SPI worker uses `at-spi2-core` for accessibility check
 
 The Rust worker `wisp --internal-capture-worker` uses `zbus 5` to open a combined ScreenCast and RemoteDesktop portal session. It loads `libpipewire-0.3.so.0` on demand to read frames from shared memory (SHM), linear DMA-BUFs or tiled DMA-BUFs imported through EGL.
 
+For keyboard and pointer input, Wisp calls `ConnectToEIS` and uses the pure-Rust `reis` client. If EIS is unavailable, Wisp closes the session and opens a new one for the portal’s `Notify*` methods. It never mixes the two input methods in one session.
+
 Building the app also needs `gtk4-devel` and `libadwaita-devel`. To build just the CLI and daemon, run `cargo build --locked -p wisp`.
 
 `wisp gnome install` adds the extension for your user, turns on toolkit accessibility and binds **F8** to `wisp stop`. It leaves your other extensions and shortcuts alone. If F8 already runs a custom shortcut, it tells you how to add another one.
@@ -50,7 +52,7 @@ To make Wisp ask again, delete `~/.local/state/wisp/gnome-portal-token`.
 ## Limits
 
 - Use one unrotated monitor.
-- Wisp types only plain ASCII on GNOME. It rejects other text, such as `é`, without typing any of it.
+- Wisp uses `ei_text` when the EIS server advertises it. Otherwise, Wisp checks the entire string against the keyboard map before typing. If any character is unsupported, Wisp rejects the whole string.
 - Shortcuts for voice are not added. Add `wisp ptt` or `wisp talk` in **Settings › Keyboard › Custom Shortcuts**.
 
 ## Remove

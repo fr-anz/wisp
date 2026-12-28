@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 libloading.workspace = true
+reis.workspace = true
 rustix = { version = "1", features = ["time"] }
 serde.workspace = true
 serde_json.workspace = true

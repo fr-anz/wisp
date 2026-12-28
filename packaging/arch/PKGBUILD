@@ -13,7 +13,6 @@ optdepends=(
   'niri: focused window and workspace control'
   'gnome-shell: GNOME desktop control through the Wisp Shell extension'
   'libpipewire: optional native PipeWire audio and portal screen capture (loaded lazily at runtime)'
-  'wtype: desktop typing and shortcuts'
   'glib2: launch desktop applications'
   'xdg-utils: browser sign-in'
   'espeak-ng: synthesize local voice replies'

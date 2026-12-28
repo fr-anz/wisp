@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
-    io::AsyncWriteExt,
     process::Command,
     sync::Mutex as AsyncMutex,
     time::{Instant, sleep, timeout, timeout_at},
@@ -40,22 +39,6 @@ impl Button {
             Self::Middle => 0x112,
         }
     }
-}
-fn key_args(key: &str) -> Vec<String> {
-    let mut parts = key.split('+').collect::<Vec<_>>();
-    let key = parts.pop().unwrap();
-    let mut args = Vec::new();
-    for m in &parts {
-        args.extend(["-M".into(), m.to_lowercase()]);
-    }
-    args.extend([
-        "-k".into(),
-        if key == "Space" { "space" } else { key }.into(),
-    ]);
-    for m in parts.iter().rev() {
-        args.extend(["-m".into(), m.to_lowercase()]);
-    }
-    args
 }
 fn blocked(app: &str) -> bool {
     matches!(
@@ -652,10 +635,9 @@ trait KeySink {
 }
 
 struct DesktopKeys<'a> {
-    keyboard: &'a mut Option<Keyboard>,
+    keyboard: &'a Keyboard,
     state: &'a std::sync::Mutex<super::State>,
     epoch: u64,
-    dispatched: bool,
 }
 
 impl KeySink for DesktopKeys<'_> {
@@ -664,24 +646,12 @@ impl KeySink for DesktopKeys<'_> {
             state: self.state,
             epoch: self.epoch,
         };
-        if let Some(kb) = self.keyboard.as_ref() {
-            let prepared = match part {
-                InputPart::Text(text) => kb.text(text),
-                InputPart::Key(key) => kb.combo(key),
-            };
-            match prepared {
-                Ok(keys) => {
-                    // A failed flush or acknowledgement can mean partial
-                    // delivery. Never replay those keys through wtype.
-                    permit.dispatch(|| kb.send(&keys))?;
-                    self.dispatched = true;
-                    return kb.finish().await;
-                }
-                Err(err) if self.dispatched => return Err(err),
-                Err(_) => *self.keyboard = None,
-            }
-        }
-        wtype(part, permit).await
+        let keys = match part {
+            InputPart::Text(text) => self.keyboard.text(text)?,
+            InputPart::Key(key) => self.keyboard.combo(key)?,
+        };
+        permit.dispatch(|| self.keyboard.send(&keys))?;
+        self.keyboard.finish().await
     }
 }
 
@@ -703,37 +673,6 @@ async fn type_text_checked<F: Future<Output = Option<u64>>>(
         sink.send(InputPart::Text(&text[..end])).await?;
         text = &text[end..];
     }
-    Ok(())
-}
-
-async fn wtype(part: InputPart<'_>, permit: Permit<'_>) -> Result<()> {
-    let mut cmd = Command::new("wtype");
-    match part {
-        InputPart::Text(_) => {
-            cmd.arg("-").stdin(Stdio::piped());
-        }
-        InputPart::Key(key) => {
-            cmd.args(key_args(key));
-        }
-    }
-    cmd.kill_on_drop(true)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = permit.dispatch(|| Ok(cmd.spawn()?))?;
-    if let InputPart::Text(text) = part {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(text.as_bytes())
-            .await?;
-    }
-    ensure!(
-        timeout(Duration::from_secs(4), child.wait())
-            .await??
-            .success(),
-        "Desktop input failed"
-    );
     Ok(())
 }
 
@@ -762,18 +701,23 @@ impl Engine {
                 desktop::focus_window(*id).await?;
             }
             Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
-                if keyboard.is_none() {
-                    *keyboard = tokio::task::spawn_blocking(Keyboard::open).await?.ok();
-                }
+                // A flush or acknowledgement failure can mean partial delivery.
+                // Never retry, and only cache the keyboard after the entire step succeeds.
+                let kb = match keyboard.take() {
+                    Some(kb) => kb,
+                    None => tokio::task::spawn_blocking(Keyboard::open)
+                        .await?
+                        .map_err(|err| anyhow::anyhow!("Virtual keyboard unavailable: {err}"))?,
+                };
                 let mut sink = DesktopKeys {
-                    keyboard,
+                    keyboard: &kb,
                     state: &self.state,
                     epoch,
-                    dispatched: false,
                 };
                 match step {
                     Step::Key(key) => sink.send(InputPart::Key(key)).await?,
                     Step::Text(text) | Step::Submit(text) => {
+                        kb.preflight_text(text).await?;
                         type_text_checked(
                             text,
                             matches!(step, Step::Submit(_)),
@@ -785,6 +729,7 @@ impl Engine {
                     }
                     _ => unreachable!(),
                 }
+                *keyboard = Some(kb);
             }
             Step::Launch(_) => {
                 let mut cmd = Command::new("gio");
@@ -1387,6 +1332,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ascii_portal_rejects_late_unicode_before_the_first_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        let log = dir.path().join("input");
+        let lease = portal::tests::fake(
+            r#"
+for line in sys.stdin:
+    op = json.loads(line)
+    if op["op"] == "start": send({"started": {"token": "", "input": "eis", "unicode_text": False}})
+    elif op["op"] == "sync": send({"done": {"id": op["id"]}})
+    else: log.write(line)
+"#,
+            &log,
+        );
+        let mut keyboard = Some(Keyboard::portal(lease.clone()));
+        let step = Step::Submit("abcdefgh日本".into());
+        let err = engine
+            .dispatch_step(&step, 0, None, None, &mut None, &mut keyboard)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ASCII"));
+        assert!(keyboard.is_none());
+        lease.sync().await.unwrap();
+        assert!(std::fs::read(&log).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_native_input_is_never_replayed_or_submitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        for (step, failed_sync, expected) in [
+            (
+                Step::Submit("abcdefghijklmnopextra".into()),
+                1,
+                vec![
+                    json!({"op":"text_utf8","text":"abcdefgh"}),
+                    json!({"op":"text_utf8","text":"ijklmnop"}),
+                ],
+            ),
+            (
+                Step::Key("Ctrl+a".into()),
+                0,
+                vec![json!({"op":"keys","keys":[0xffe3,97]})],
+            ),
+        ] {
+            let log = dir.path().join(format!("input-{failed_sync}"));
+            let lease = portal::tests::fake(
+                &r#"
+for line in sys.stdin:
+    op = json.loads(line)
+    if op["op"] == "start": send({"started": {"token": "", "unicode_text": True}})
+    elif op["op"] == "sync":
+        send({"done": {"id": op["id"], "error": "partial delivery" if op["id"] == FAILED_SYNC else None}})
+    else: log.write(line)
+"#.replace("FAILED_SYNC", &failed_sync.to_string()),
+                &log,
+            );
+            let mut keyboard = Some(Keyboard::portal(lease.clone()));
+            let err = engine
+                .dispatch_step(&step, 0, None, None, &mut None, &mut keyboard)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("partial delivery"));
+            assert!(keyboard.is_none());
+            // Drain the command queue before checking for any replay or Return.
+            lease.sync().await.unwrap();
+            let sent: Vec<Value> = log_lines(&log)
+                .iter()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(sent, expected);
+        }
+    }
+
     #[derive(Default)]
     struct RecordedKeys(Vec<String>);
     impl KeySink for RecordedKeys {
@@ -1893,14 +1913,8 @@ log.write("EOF\n")
     }
 
     #[test]
-    fn password_managers_and_key_args() {
+    fn password_managers_are_blocked() {
         assert!(blocked("ORG.keepassXC.KeepassXC") && blocked("Bitwarden") && !blocked("Discord"));
-        assert_eq!(
-            key_args("Ctrl+Shift+z"),
-            [
-                "-M", "ctrl", "-M", "shift", "-k", "z", "-m", "shift", "-m", "ctrl"
-            ]
-        );
     }
     #[test]
     fn pixel_thresholds() {

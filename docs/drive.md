@@ -1,6 +1,8 @@
 # Desktop control and voice
 
-Use one unrotated Niri output. Start the daemon with `wisp daemon` (`wispd` remains a compatibility alias in the Arch package). Configure a [multimodal provider](providers.md), install GIO and wtype, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a floating cursor with a clickable Stop button.
+Use one unrotated Niri output. Start the daemon with `wisp daemon` (`wispd` remains a compatibility alias in the Arch package). Configure a [multimodal provider](providers.md), install GIO, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a floating cursor with a clickable Stop button.
+
+On Niri, Wisp uses pure-Rust Wayland clients for the virtual keyboard (`zwp_virtual_keyboard_v1`, with full Unicode support through XKB) and pointer (`zwlr_virtual_pointer_v1`). On [GNOME](gnome.md), Wisp sends input through the RemoteDesktop portal using EIS, with `Notify*` as a fallback in a new session.
 
 **Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The worker does not request field values or document text.
 

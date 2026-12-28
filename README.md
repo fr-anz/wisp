@@ -19,7 +19,7 @@ The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what W
 
 ## Quick start
 
-**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO, GNU coreutils and `wtype`. Add Quickshell for the HUD and `at-spi2-core` for accessibility checks. Wisp runs on both desktops without Python or GStreamer. From the checkout, run these commands in your Niri session.
+**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO and GNU coreutils. Add Quickshell for the HUD and `at-spi2-core` for accessibility checks. Wisp runs on both desktops without Python or GStreamer. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace

@@ -5,6 +5,7 @@ use std::{
     future::poll_fn,
     os::fd::OwnedFd,
     pin::Pin,
+    sync::OnceLock,
     time::Duration,
 };
 use tokio::{
@@ -78,6 +79,12 @@ trait RemoteDesktop {
         parent: &str,
         options: Options<'_>,
     ) -> zbus::Result<OwnedObjectPath>;
+    #[zbus(name = "ConnectToEIS")]
+    fn connect_to_eis(
+        &self,
+        session: &OwnedObjectPath,
+        options: Options<'_>,
+    ) -> zbus::Result<zvariant::OwnedFd>;
     fn notify_pointer_motion_absolute(
         &self,
         session: &OwnedObjectPath,
@@ -435,7 +442,35 @@ pub struct PortalGrant {
     pub restore_token: String,
     pub fd: OwnedFd,
 }
+// An empty OnceLock is Unselected. Claim the session before polling D-Bus,
+// even when the call fails or is cancelled before a reply arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputTransport {
+    Eis,
+    Notify,
+}
+
+#[derive(Default)]
+struct Transport(OnceLock<InputTransport>);
+
+impl Transport {
+    fn eis(&self) -> Result<()> {
+        self.0
+            .set(InputTransport::Eis)
+            .map_err(|_| PortalError::Other("Portal input transport already selected".into()))
+    }
+    fn notify(&self) -> Result<()> {
+        if *self.0.get_or_init(|| InputTransport::Notify) == InputTransport::Eis {
+            return Err(PortalError::Other(
+                "Refusing to mix Notify* and EIS on the same portal session".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct PortalSession {
+    transport: Transport,
     handle: SessionHandle,
     rd: RemoteDesktopProxy<'static>,
     stream: PortalStreamInfo,
@@ -464,6 +499,7 @@ impl PortalSession {
                     return Ok((
                         Self {
                             handle,
+                            transport: Transport::default(),
                             rd: client.rd,
                             stream: grant.stream,
                             held_buttons: BTreeSet::new(),
@@ -488,7 +524,20 @@ impl PortalSession {
         self.handle.closed.clone()
     }
 
+    pub async fn connect_to_eis(&self) -> Result<OwnedFd> {
+        self.transport.eis()?;
+        until_closed(self.closed(), async {
+            Ok(self
+                .rd
+                .connect_to_eis(&self.handle.path, Options::new())
+                .await?
+                .into())
+        })
+        .await
+    }
+
     async fn notify(&self, call: impl Future<Output = zbus::Result<()>>) -> Result<()> {
+        self.transport.notify()?;
         until_closed(
             self.closed(),
             bounded(Duration::from_secs(2), async { Ok(call.await?) }),
@@ -497,6 +546,7 @@ impl PortalSession {
     }
     /// Coordinates are zero-based cells in Wisp's normalized 1000×1000 grid.
     pub async fn motion(&self, x: u32, y: u32) -> Result<()> {
+        self.transport.notify()?;
         let s = self.stream;
         if x >= 1000 || y >= 1000 || s.width == 0 || s.height == 0 {
             return Err(PortalError::Other(
@@ -514,6 +564,7 @@ impl PortalSession {
         .await
     }
     pub async fn button(&mut self, code: u32, down: bool) -> Result<()> {
+        self.transport.notify()?;
         let button =
             i32::try_from(code).map_err(|_| PortalError::Other("invalid button".into()))?;
         // A timed-out press may still have reached the compositor.
@@ -540,6 +591,7 @@ impl PortalSession {
         result
     }
     pub async fn scroll(&self, steps: i32) -> Result<()> {
+        self.transport.notify()?;
         self.notify(self.rd.notify_pointer_axis_discrete(
             &self.handle.path,
             Options::new(),
@@ -581,11 +633,13 @@ impl PortalSession {
         Ok(())
     }
     pub async fn keys(&mut self, keys: &[i32]) -> Result<()> {
+        self.transport.notify()?;
         self.warm_up().await?;
         self.chord(keys).await
     }
     /// Check cancellation and focus immediately before each character.
     pub async fn text(&mut self, keys: &[i32], mut may_type: impl FnMut() -> bool) -> Result<()> {
+        self.transport.notify()?;
         self.warm_up().await?;
         sleep(Duration::from_millis(50)).await;
         for key in keys {
@@ -605,6 +659,23 @@ impl PortalSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transport_is_irreversible_even_if_dbus_fails() {
+        let transport = Transport::default();
+        transport.eis().unwrap();
+        assert!(transport.eis().is_err());
+        assert_eq!(
+            transport.notify(),
+            Err(PortalError::Other(
+                "Refusing to mix Notify* and EIS on the same portal session".into()
+            ))
+        );
+        let transport = Transport::default();
+        transport.notify().unwrap();
+        transport.notify().unwrap();
+        assert!(transport.eis().is_err());
+    }
+
     fn streams(items: Vec<(u32, Properties)>) -> Properties {
         Properties::from([(
             "streams".into(),

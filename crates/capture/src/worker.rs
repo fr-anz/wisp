@@ -1,8 +1,9 @@
 //! Isolated capture process. Only framed replies may be written to stdout.
 use crate::{
+    eis_input::EisClient,
     frame_slot::{FrameSlot, QUIET_NS, monotonic_now_ns},
     pipewire_video::PipeWireVideoStream,
-    portal_dbus::{PortalError, PortalSession},
+    portal_dbus::{PortalError, PortalGrant, PortalSession},
 };
 use anyhow::Result;
 use serde::Deserialize;
@@ -38,6 +39,10 @@ enum Command {
     },
     Text {
         keys: Vec<i32>,
+    },
+    #[serde(alias = "text_utf8")]
+    TextUtf8 {
+        text: String,
     },
     Sync {
         id: u64,
@@ -99,20 +104,135 @@ async fn frames(slot: &FrameSlot) -> Result<()> {
     }
 }
 
-async fn input(session: &mut PortalSession, rx: &mut mpsc::Receiver<Command>) -> Result<()> {
-    let mut error = None;
-    while let Some(command) = rx.recv().await {
-        if rx.is_closed() {
-            break;
+// Only the final grant can reach the frame pump or publish a Closed signal.
+async fn select_transport<S, E>(
+    token: &str,
+    limit: Duration,
+    mut start: impl AsyncFnMut(&str) -> Result<(S, PortalGrant), PortalError>,
+    connect: impl AsyncFnOnce(&S, &PortalGrant) -> Result<E, PortalError>,
+    close: impl AsyncFnOnce(S),
+) -> Result<(S, PortalGrant, Option<E>), PortalError> {
+    let (session, grant) = start(token).await?;
+    match tokio::time::timeout(limit, connect(&session, &grant)).await {
+        Ok(Ok(client)) => Ok((session, grant, Some(client))),
+        Ok(Err(e @ (PortalError::Denied | PortalError::Closed))) => {
+            close(session).await;
+            Err(e)
         }
+        _ => {
+            close(session).await;
+            let token = grant.restore_token;
+            drop(grant.fd);
+            let (session, grant) = start(&token).await?;
+            Ok((session, grant, None))
+        }
+    }
+}
+
+async fn start(
+    token: &str,
+) -> Result<(PortalSession, PortalGrant, Option<EisClient>), PortalError> {
+    select_transport(
+        token,
+        Duration::from_secs(3),
+        async |token| {
+            PortalSession::start(token, |again| {
+                let _ = send(json!({"asking":again}));
+            })
+            .await
+        },
+        async |session, grant| {
+            let mut closed = session.closed();
+            tokio::select! {
+                biased;
+                _=closed.wait_for(|v|*v)=>Err(PortalError::Closed),
+                result=async {
+                    let fd=session.connect_to_eis().await?;
+                    // A disconnected EIS socket can be replaced. Revocation
+                    // of the portal session itself must end the worker.
+                    EisClient::connect(fd,grant.stream.width,grant.stream.height).await
+                        .map_err(|_|PortalError::DevicesMissing)
+                }=>result,
+            }
+        },
+        PortalSession::close,
+    )
+    .await
+}
+
+fn printable(keys: &[i32]) -> Result<String, PortalError> {
+    keys.iter()
+        .map(|&k| match k {
+            32..=126 => Ok(k as u8 as char),
+            _ => Err(PortalError::Other("Expected printable ASCII text".into())),
+        })
+        .collect()
+}
+
+async fn release(
+    session: &mut PortalSession,
+    eis: &mut Option<EisClient>,
+) -> Result<(), PortalError> {
+    match eis {
+        Some(client) => client.release_all_buttons(),
+        None => session.release_all_buttons().await,
+    }
+}
+
+async fn input(
+    session: &mut PortalSession,
+    eis: &mut Option<EisClient>,
+    rx: &mut mpsc::Receiver<Command>,
+) -> Result<()> {
+    let mut error = None;
+    loop {
+        let command = tokio::select! {
+            biased;
+            result=async { match eis.as_mut(){
+                Some(client)=>client.dispatch().await,
+                None=>std::future::pending().await,
+            }}=>{
+                if let Err(e)=result{return portal_failure(e)}
+                continue
+            }
+            cmd=rx.recv()=>match cmd { Some(cmd) if !rx.is_closed()=>cmd,_=>break }
+        };
         let result = match command {
             Command::Start { .. } => return failed("protocol", "duplicate start"),
-            Command::Motion { x, y } => session.motion(x, y).await,
-            Command::Button { code, down } => session.button(code, down).await,
-            Command::Release => session.release_all_buttons().await,
-            Command::Scroll { steps } => session.scroll(steps).await,
-            Command::Keys { keys } => session.keys(&keys).await,
-            Command::Text { keys } => session.text(&keys, || !rx.is_closed()).await,
+            Command::Motion { x, y } => match eis {
+                Some(c) => c.motion(x, y),
+                None => session.motion(x, y).await,
+            },
+            Command::Button { code, down } => match eis {
+                Some(c) => c.button(code, down),
+                None => session.button(code, down).await,
+            },
+            Command::Release => release(session, eis).await,
+            Command::Scroll { steps } => match eis {
+                Some(c) => c.scroll(steps),
+                None => session.scroll(steps).await,
+            },
+            Command::Keys { keys } => match eis {
+                Some(c) => c.keys(&keys),
+                None => session.keys(&keys).await,
+            },
+            Command::Text { keys } => match printable(&keys) {
+                Err(e) => Err(e),
+                Ok(text) => match eis {
+                    Some(c) => c.text(&text, || !rx.is_closed()).await,
+                    None => session.text(&keys, || !rx.is_closed()).await,
+                },
+            },
+            Command::TextUtf8 { text } => match eis {
+                Some(c) => c.text(&text, || !rx.is_closed()).await,
+                None => {
+                    let keys: Vec<_> = text.chars().map(|c| c as i32).collect();
+                    match printable(&keys) {
+                        Ok(_) => session.text(&keys, || !rx.is_closed()).await,
+                        Err(e) => Err(e),
+                    }
+                }
+            },
             Command::Sync { id } => {
                 send(json!({"done":{"id":id,"error":error.take()} }))?;
                 continue;
@@ -156,10 +276,10 @@ pub async fn run_capture_worker() -> Result<()> {
     if let Err(e) = wisp_audio::pipewire_dl::api() {
         return failed("missing", e);
     }
-    let (mut session, grant) = tokio::select! {
+    let (mut session, grant, mut eis) = tokio::select! {
         biased;
         _ = &mut eof => return Ok(()),
-        result = PortalSession::start(&token,|again| { let _ = send(json!({"asking":again})); }) => match result {
+        result = start(&token) => match result {
             Ok(grant) => grant,
             Err(e) => return portal_failure(e),
         }
@@ -170,23 +290,26 @@ pub async fn run_capture_worker() -> Result<()> {
     let stream = match PipeWireVideoStream::start(grant.fd, grant.stream, slot.clone(), failure) {
         Ok(stream) => stream,
         Err(e) => {
+            drop(eis);
             session.close().await;
             return failed("capture", e);
         }
     };
     let result = async {
         send(json!({"started":{"devices":grant.devices,"token":grant.restore_token,
-            "width":grant.stream.width,"height":grant.stream.height}}))?;
+            "width":grant.stream.width,"height":grant.stream.height,
+            "input":if eis.is_some(){"eis"}else{"notify"},"unicode_text":eis.as_ref().is_some_and(EisClient::supports_unicode_text)}}))?;
         tokio::select! {
             biased;
             _ = &mut eof => Ok(()),
             _ = closed.wait_for(|v| *v) => send(json!({"closed":null})),
             reason = failed_stream => failed("capture",reason.unwrap_or_else(|_|"video loop ended".into())),
             result = frames(&slot) => result,
-            result = input(&mut session,&mut rx) => result,
+            result = input(&mut session,&mut eis,&mut rx) => result,
         }
     }.await;
-    let _ = session.release_all_buttons().await;
+    let _ = release(&mut session, &mut eis).await;
+    drop(eis);
     drop(stream);
     session.close().await;
     result
@@ -195,6 +318,92 @@ pub async fn run_capture_worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_eis_failure_replaces_the_grant() {
+        use crate::portal_dbus::PortalStreamInfo;
+        use std::cell::RefCell;
+        for attempt in [
+            Ok(()),
+            Err(PortalError::Unavailable("unsupported".into())),
+            Err(PortalError::DevicesMissing),
+            Err(PortalError::Timeout),
+            Err(PortalError::Closed),
+            Err(PortalError::Denied),
+        ] {
+            let expected = match attempt {
+                Ok(()) => Ok((1, true)),
+                Err(PortalError::Closed) => Err(PortalError::Closed),
+                Err(PortalError::Denied) => Err(PortalError::Denied),
+                _ => Ok((2, false)),
+            };
+            let log = RefCell::new(Vec::new());
+            let result = select_transport(
+                "original",
+                Duration::ZERO,
+                async |token| {
+                    log.borrow_mut().push(format!("start {token}"));
+                    let id = if token == "original" { 1 } else { 2 };
+                    Ok((
+                        id,
+                        PortalGrant {
+                            devices: 3,
+                            stream: PortalStreamInfo {
+                                node_id: id,
+                                pipewire_serial: None,
+                                width: 100,
+                                height: 100,
+                                source_type: None,
+                            },
+                            restore_token: format!("rotated{id}"),
+                            fd: std::fs::File::open("/dev/null").unwrap().into(),
+                        },
+                    ))
+                },
+                async |session, _| {
+                    log.borrow_mut().push(format!("connect {session}"));
+                    if attempt == Err(PortalError::Timeout) {
+                        std::future::pending().await
+                    } else {
+                        attempt
+                    }
+                },
+                async |session| log.borrow_mut().push(format!("close {session}")),
+            )
+            .await;
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map(|(id, _, client)| (*id, client.is_some())),
+                expected.as_ref().copied()
+            );
+            match result {
+                Ok((1, grant, Some(()))) => {
+                    assert_eq!(grant.restore_token, "rotated1");
+                    assert_eq!(*log.borrow(), ["start original", "connect 1"]);
+                }
+                Ok((2, grant, None)) => {
+                    assert_eq!(grant.stream.node_id, 2);
+                    assert_eq!(grant.restore_token, "rotated2");
+                    assert_eq!(
+                        *log.borrow(),
+                        ["start original", "connect 1", "close 1", "start rotated1"]
+                    );
+                }
+                Err(PortalError::Closed | PortalError::Denied) => {
+                    assert_eq!(*log.borrow(), ["start original", "connect 1", "close 1"])
+                }
+                _ => panic!("unexpected transport selection"),
+            }
+        }
+    }
+    #[test]
+    fn notify_preflights_the_entire_text() {
+        assert_eq!(printable(&[32, 65, 126]).unwrap(), " A~");
+        for key in [-1, 0, 31, 127, 255, 0xff0d] {
+            assert!(printable(&[65, key]).is_err())
+        }
+    }
 
     fn decode(bytes: &[u8]) -> (Value, &[u8]) {
         let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
@@ -241,6 +450,8 @@ mod tests {
             json!({"op":"scroll","steps":-2}),
             json!({"op":"keys","keys":[65505,65]}),
             json!({"op":"text","keys":[65]}),
+            json!({"op":"text_utf8","text":"λ"}),
+            json!({"op":"textutf8","text":"λ"}),
             json!({"op":"sync","id":u64::MAX}),
         ] {
             serde_json::from_value::<Command>(command).unwrap();
