@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     task::JoinSet,
     time::{Instant, interval},
@@ -82,22 +82,47 @@ fn spawn_recorder(command: &mut Command) -> Result<Child> {
         .context("Cannot start PipeWire capture")
 }
 
+async fn forward_audio(mut stdout: impl AsyncRead + Unpin, sender: GeminiSender) -> Result<()> {
+    let mut buf = vec![0u8; AUDIO_CHUNK_BYTES];
+    loop {
+        let n = stdout
+            .read(&mut buf)
+            .await
+            .map_err(|e| anyhow::anyhow!("Microphone read failed: {e}"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        sender
+            .send_audio_pcm(&buf[..n])
+            .await
+            .context("Live audio send failed")?;
+    }
+}
+
 impl Engine {
-    fn start_duplex_audio(&self, mut child: Child, sender: GeminiSender) -> JoinSet<()> {
-        let mut stdout = child.stdout.take().unwrap();
+    fn start_duplex_audio(&self, mut child: Child, sender: GeminiSender) -> JoinSet<anyhow::Error> {
+        let stdout = child.stdout.take().unwrap();
         let mic = crate::voice::Mic::new(self.microphones.clone());
         // Stop can drop the whole request without reaching session cleanup.
         // Dropping the set aborts even a worker blocked on a silent pipe.
         let mut audio = JoinSet::new();
         audio.spawn(async move {
-            let mut buf = vec![0u8; AUDIO_CHUNK_BYTES];
-            while let Ok(n) = stdout.read(&mut buf).await {
-                if n == 0 || sender.send_audio_pcm(&buf[..n]).await.is_err() {
-                    break;
+            let _mic = mic;
+            match forward_audio(stdout, sender).await {
+                Err(error) => error,
+                Ok(()) => {
+                    // EOF can precede process exit, or the recorder may close only stdout.
+                    match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
+                        Ok(Ok(status)) => {
+                            anyhow::anyhow!("Microphone recorder exited unexpectedly ({status})")
+                        }
+                        Ok(Err(error)) => {
+                            anyhow::anyhow!("Microphone recorder wait failed: {error}")
+                        }
+                        Err(_) => anyhow::anyhow!("Microphone stream ended unexpectedly"),
+                    }
                 }
             }
-            let _ = child.kill().await;
-            drop(mic);
         });
         audio
     }
@@ -187,6 +212,13 @@ impl Engine {
                 biased;
                 _ = cancel_rx.changed() => {
                     break Ok(format!("Live duplex ended · {actions} actions"));
+                }
+                result = audio.join_next() => {
+                    break Err(match result {
+                        Some(Ok(error)) => error,
+                        Some(Err(error)) => anyhow::anyhow!("Microphone task failed: {error}"),
+                        None => anyhow::anyhow!("Microphone task missing"),
+                    });
                 }
                 result = &mut video_task => break result,
                 event = session.recv() => {
@@ -311,6 +343,49 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         }).await?
+    }
+
+    #[tokio::test]
+    async fn recorder_exit_is_an_error_even_on_clean_eof() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        for (command, status) in [("true", 0), ("false", 1)] {
+            let child = spawn_recorder(&mut Command::new(command))?;
+            let mut audio = engine.start_duplex_audio(child, GeminiSender::default());
+            let error = timeout(Duration::from_secs(2), audio.join_next())
+                .await?
+                .unwrap()?;
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("exit status: {status}")),
+                "{error}"
+            );
+            assert_eq!(*engine.microphones.borrow(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorder_read_failure_is_not_eof() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        struct BrokenPipe;
+        impl AsyncRead for BrokenPipe {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::other("broken pipe")))
+            }
+        }
+        let error = forward_audio(BrokenPipe, GeminiSender::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Microphone read failed: broken pipe");
     }
 
     #[tokio::test]
