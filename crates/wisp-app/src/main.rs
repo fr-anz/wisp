@@ -468,6 +468,17 @@ fn build(app: &adw::Application, smoke: bool) {
             }
         });
         ui.poll();
+        let opened = Rc::downgrade(&ui);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(system::open)
+                .await
+                .expect("worker panicked");
+            let Some(ui) = opened.upgrade() else { return };
+            if let Err(e) = result {
+                ui.control.problem(&e.to_string());
+            }
+            ui.poll();
+        });
         glib::timeout_add_seconds_local(
             5,
             glib::clone!(

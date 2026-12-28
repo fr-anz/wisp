@@ -35,7 +35,7 @@ Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 
 ### Open the desktop app
 
-Launch **Wisp** from the desktop launcher after installation, or run `wisp app` from the checkout. The native GTK4 and Libadwaita app (`wisp-app`) has four tabs.
+Launch **Wisp** from the desktop launcher after installation, or run `wisp app` from the checkout. Opening it starts the daemon and the mascot if they aren’t running. Both keep running when you close the window. The native GTK4 and Libadwaita app (`wisp-app`) has four tabs.
 
 - **Control** shows live status, runs typed goals and offers **Start Live**, **Push-to-Talk** and **Stop**. Start or restart the daemon, launch or reload the HUD and pick the mascot color here.
 - **Provider & Models** starts ChatGPT browser sign-in with one click. Choose SubQ AI, OpenAI API, OpenRouter, Local (Ollama or LM Studio) or Custom for compatible endpoints. Refresh the live model picker or enter a model, then set thinking effort.
