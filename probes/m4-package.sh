@@ -18,6 +18,8 @@ for file in "$@"; do
     test -f "$root/usr/share/wisp/overlay.qml"
     test -f "$root/usr/share/wisp/WispAvatar.qml"
     test -f "$root/usr/share/wisp/wisp.frag.qsb"
+    test -f "$root/usr/share/gnome-shell/extensions/wisp@fr-anz.github.io/extension.js"
+    test -f "$root/usr/share/gnome-shell/extensions/wisp@fr-anz.github.io/metadata.json"
     test -f "$root/usr/lib/systemd/user/wispd.service"
     "$root/usr/bin/wispd" &
     pid=$!
@@ -28,7 +30,7 @@ for file in "$@"; do
     wait "$pid"
 done
 "${pm[@]}" -R wisp-local
-for item in bin/wisp bin/wispd share/wisp/{overlay.qml,WispAvatar.qml,wisp.frag.qsb} lib/systemd/user/wispd.service; do
+for item in bin/wisp bin/wispd share/wisp/{overlay.qml,WispAvatar.qml,wisp.frag.qsb} lib/systemd/user/wispd.service share/gnome-shell/extensions/wisp@fr-anz.github.io; do
     test ! -e "$root/usr/$item"
 done
 echo "PASS  isolated pacman lifecycle ($# package versions)"

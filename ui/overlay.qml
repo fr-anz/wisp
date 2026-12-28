@@ -74,17 +74,71 @@ Scope {
     }
     Timer { id: reconnectControl; interval: 2000; onTriggered: control.running = true }
 
-    PanelWindow {
+    // GNOME has no layer shell. The Wisp Shell extension pins a plain window titled wisp-cursor
+    // above the others without focus. Unpinned, that window would take focus and cover the screen,
+    // so it maps only after the extension answers for this showing.
+    readonly property bool gnome: (Quickshell.env("XDG_CURRENT_DESKTOP") || "").includes("GNOME")
+    readonly property bool shown: busy || (finished && dismiss.running)
+    property bool pinned: false
+    property bool warned: false
+    readonly property bool mapped: shown && (!gnome || pinned)
+    readonly property var window: gnome ? floating.item : panel.item
+    onShownChanged: {
+        pinned = false
+        if (shown && gnome) extension.running = true
+    }
+    onMappedChanged: if (mapped) tint.reload()
+    Process {
+        id: extension
+        command: ["gdbus", "call", "--session", "--dest", "org.gnome.Shell", "--object-path", "/dev/wisp/Shell",
+                  "--method", "dev.wisp.Shell.Snapshot"]
+        onExited: code => {
+            root.pinned = code === 0 && root.shown
+            if (code !== 0 && !root.warned)
+                console.warn("Wisp HUD hidden: the GNOME Shell extension wisp@fr-anz.github.io is not running. Run `wisp gnome install`, then log out and back in.")
+            root.warned = code !== 0
+        }
+    }
+    // The compositor applies a new input region only with the next frame. Without one, a still
+    // HUD keeps an old region and can block every click. Repainting an unchanged scene gives the same pixels.
+    function redraw() {
+        Qt.callLater(() => cursor.Window.window?.update())
+    }
+    Region { id: hitmask; item: stopHitbox; shape: RegionShape.Ellipse }
+
+    LazyLoader {
+        id: panel
+        active: !root.gnome
+        PanelWindow {
+            visible: root.mapped
+            WlrLayershell.namespace: "wisp-cursor"
+            WlrLayershell.layer: WlrLayer.Overlay
+            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+            anchors { top: true; bottom: true; right: true; left: true }
+            exclusiveZone: -1
+            mask: hitmask
+            color: "transparent"
+            onBackingWindowVisibleChanged: root.redraw()
+        }
+    }
+    LazyLoader {
+        id: floating
+        active: root.gnome
+        FloatingWindow {
+            title: "wisp-cursor"
+            visible: root.mapped
+            implicitWidth: screen ? screen.width : 1
+            implicitHeight: screen ? screen.height : 1
+            mask: hitmask
+            color: "transparent"
+            onBackingWindowVisibleChanged: root.redraw()
+        }
+    }
+
+    Item {
         id: cursor
-        visible: root.busy || (root.finished && dismiss.running)
-        onVisibleChanged: if (visible) tint.reload()
-        WlrLayershell.namespace: "wisp-cursor"
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        anchors { top: true; bottom: true; right: true; left: true }
-        exclusiveZone: -1
-        mask: Region { item: stopHitbox; shape: RegionShape.Ellipse }
-        color: "transparent"
+        parent: root.window ? root.window.contentItem : null
+        anchors.fill: parent
 
         readonly property real restU: 920
         readonly property real restV: 905
@@ -255,7 +309,7 @@ Scope {
             id: avatar
             x: cursor.tipX - tip.x
             y: cursor.tipY - tip.y
-            active: cursor.visible
+            active: root.mapped
             pose: cursor.pose
             direction: cursor.direction
             pointing: cursor.away && (glide.running || tap.running || cursor.still || !!cursor.action && cursor.action !== "Launch")
@@ -312,6 +366,9 @@ Scope {
             visible: width > 0
             x: pill.x + pill.width - width - 5
             y: pill.y + 5
+            onXChanged: root.redraw()
+            onYChanged: root.redraw()
+            onWidthChanged: root.redraw()
             color: mouse.containsMouse ? "#ffa09a" : "#22ffffff"
             border.color: "#44ffffff"
             Text {

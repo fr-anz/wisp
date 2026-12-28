@@ -1,3 +1,4 @@
+mod gnome;
 mod models;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
@@ -27,6 +28,7 @@ const HELP: &str = "Wisp · local control
   wisp stt [auto|parakeet|whisper]
   wisp models install-parakeet [DIRECTORY] | verify-parakeet
   wisp doctor
+  wisp gnome install | uninstall   Set up Wisp on GNOME
   wisp color [RRGGBB|default]
   wisp models install [DIRECTORY] | verify
   wisp speech off | contextual | always
@@ -145,7 +147,7 @@ fn color(dir: &std::path::Path, value: Option<&str>) -> Result<String> {
     Ok(value)
 }
 
-async fn check_atspi(script: &str) -> Result<()> {
+async fn check_python(script: &str, timeout: std::time::Duration) -> Result<()> {
     let mut helper = tokio::process::Command::new("/usr/bin/python3");
     helper
         .args(["-I", "-c", script, "--doctor"])
@@ -153,7 +155,7 @@ async fn check_atspi(script: &str) -> Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let status = tokio::time::timeout(std::time::Duration::from_millis(1500), helper.status())
+    let status = tokio::time::timeout(timeout, helper.status())
         .await
         .context("helper timed out")?
         .context("cannot start /usr/bin/python3")?;
@@ -195,16 +197,31 @@ async fn main() -> Result<()> {
             )?);
         }
         ["models", "verify-parakeet"] => return print_line(&models::parakeet(false, None)?),
+        ["gnome", "install"] => return print_line(&gnome::install()?),
+        ["gnome", "uninstall"] => return print_line(&gnome::uninstall()?),
         ["color"] => return print_line(&color(&config_dir()?, None)?),
         ["color", value] => return print_line(&color(&config_dir()?, Some(value))?),
         ["doctor"] => {
             print_line("Desktop and voice setup")?;
             let helper = include_str!("../../wispd/src/engine/drive/context.py");
-            match check_atspi(helper).await {
+            match check_python(helper, std::time::Duration::from_millis(1500)).await {
                 Ok(()) => print_line("AT-SPI password-field check (PyGObject): working")?,
                 Err(error) => print_line(&format!(
                     "AT-SPI password-field check (PyGObject): failed ({error}). Install python-gobject and at-spi2-core and check your desktop accessibility bus."
                 ))?,
+            }
+            if gnome::is_gnome() {
+                for line in gnome::doctor() {
+                    print_line(&line)?;
+                }
+                // The first GStreamer run builds its plugin registry, which can take seconds.
+                let pipewire = "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); assert Gst.ElementFactory.find('pipewiresrc')";
+                match check_python(pipewire, std::time::Duration::from_secs(10)).await {
+                    Ok(()) => print_line("Screen capture (GStreamer pipewiresrc): working")?,
+                    Err(error) => print_line(&format!(
+                        "Screen capture (GStreamer pipewiresrc): failed ({error}). Install the GStreamer Python bindings and the PipeWire GStreamer plugin."
+                    ))?,
+                }
             }
             for name in [
                 "curl",
@@ -403,10 +420,18 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_checks_isolated_helper_exit_status() {
-        check_atspi("import sys; assert sys.flags.isolated and sys.argv[1:] == ['--doctor']")
-            .await
-            .unwrap();
-        assert!(check_atspi("raise ImportError('gi')").await.is_err());
+        let timeout = std::time::Duration::from_millis(1500);
+        check_python(
+            "import sys; assert sys.flags.isolated and sys.argv[1:] == ['--doctor']",
+            timeout,
+        )
+        .await
+        .unwrap();
+        assert!(
+            check_python("raise ImportError('gi')", timeout)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -503,6 +528,8 @@ mod tests {
             "permissions for this file",
             "ask for feedback",
             "screen sharing settings",
+            "gnome settings please",
+            "gnome install the update",
         ] {
             let args = expected
                 .split_whitespace()

@@ -1,6 +1,6 @@
 # Wisp
 
-**A voice-and-vision desktop agent for Linux on Wayland, built for Niri.**
+**A voice-and-vision desktop agent for Linux on Wayland, built for Niri, with GNOME support.**
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
@@ -13,7 +13,7 @@ The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what W
 
 ## Quick start
 
-Use **one unrotated Niri output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO, GNU coreutils and `wtype`. Add Quickshell for the HUD, plus `python-gobject` and `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
+**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO, GNU coreutils and `wtype`. Add Quickshell for the HUD, plus `python-gobject` and `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace
@@ -78,6 +78,7 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 | `wisp reload-provider` | Reload provider settings and clear task history. |
 | `wisp mic [SOURCE]` | List inputs or select a source. Use `default` for the system input. |
 | `wisp stt [auto\|parakeet\|whisper]` | Inspect or select the local recognizer. |
+| `wisp gnome install`, `wisp gnome uninstall` | Set up or remove the GNOME Shell extension and the F8 stop shortcut. |
 | `wisp color [RRGGBB\|default]` | Show or set the mascot color, such as `wisp color ff8a3d`. The HUD updates right away. |
 | `wisp stop` | Cancel recording, live listening or the current task. |
 | `wisp status`, `wisp doctor` | Show daemon state or diagnose missing dependencies. |
