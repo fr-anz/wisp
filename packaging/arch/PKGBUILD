@@ -1,8 +1,8 @@
 # Local development package. Run packaging/arch/build.sh from the checkout.
 pkgname=wisp-local
 pkgver=0.1.0
-pkgrel=13
-pkgdesc='Local desktop control for Niri with optional push-to-talk'
+pkgrel=14
+pkgdesc='Local desktop control for Niri and GNOME with optional push-to-talk'
 arch=('x86_64')
 license=('MIT OR Apache-2.0')
 depends=('coreutils' 'gcc-libs' 'glibc' 'gtk4>=4.14' 'libadwaita>=1.6')
@@ -12,6 +12,8 @@ optdepends=(
   'python-gobject: AT-SPI inspection'
   'libsecret: optional provider key storage'
   'niri: focused window and workspace control'
+  'gnome-shell: GNOME desktop control through the Wisp Shell extension'
+  'gst-plugin-pipewire: GNOME screen capture'
   'wtype: desktop typing and shortcuts'
   'glib2: launch desktop applications'
   'xdg-utils: browser sign-in'
@@ -43,7 +45,8 @@ package() {
     install -Dm644 assets/wisp.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/wisp.svg"
     install -Dm644 assets/wisp-symbolic.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/wisp-symbolic.svg"
     install -Dm644 ui/{overlay.qml,WispAvatar.qml,wisp.frag.qsb} -t "$pkgdir/usr/share/wisp"
-    install -Dm644 docs/m4.md docs/providers.md docs/drive.md -t "$pkgdir/usr/share/doc/wisp"
+    install -Dm644 gnome/wisp@fr-anz.github.io/{extension.js,metadata.json} -t "$pkgdir/usr/share/gnome-shell/extensions/wisp@fr-anz.github.io"
+    install -Dm644 docs/m4.md docs/providers.md docs/drive.md docs/gnome.md -t "$pkgdir/usr/share/doc/wisp"
     install -Dm644 packaging/arch/wispd.service "$pkgdir/usr/lib/systemd/user/wispd.service"
     install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname"
 }

@@ -1,8 +1,12 @@
 pub mod atspi;
-pub mod niri;
+pub mod desktop;
+mod gnome;
+mod niri;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use desktop::Desktop;
 use std::{
     env,
     os::unix::fs::{FileTypeExt, PermissionsExt},
@@ -12,10 +16,6 @@ use std::{
 };
 use tokio::{process::Command, time::timeout};
 
-#[derive(Deserialize, PartialEq)]
-struct Window {
-    id: u64,
-}
 pub fn tool(name: &str) -> bool {
     env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
         p.join(name)
@@ -32,16 +32,6 @@ fn process(program: &str, args: &[&str]) -> Command {
     cmd
 }
 pub(crate) async fn query(program: &str, args: &[&str]) -> Result<String> {
-    if program == "niri"
-        && let ["msg", "-j", command] = args
-        && let Ok(data) = niri::read(command).await
-    {
-        return Ok(data);
-    }
-    query_process(program, args).await
-}
-
-async fn query_process(program: &str, args: &[&str]) -> Result<String> {
     let out = timeout(Duration::from_secs(2), process(program, args).output())
         .await
         .with_context(|| format!("{program} timed out"))?
@@ -53,11 +43,7 @@ async fn query_process(program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 pub async fn focus_id() -> Option<u64> {
-    focused().await.ok().map(|w| w.id)
-}
-async fn focused() -> Result<Window> {
-    let data = query("niri", &["msg", "-j", "focused-window"]).await?;
-    serde_json::from_str::<Option<Window>>(&data)?.context("No focused window")
+    desktop::focus_id().await
 }
 pub(crate) fn application(name: &str) -> Result<&'static [&'static str]> {
     Ok(match name {
@@ -129,6 +115,118 @@ pub(crate) fn desktop_named(name: &str) -> Result<(String, String)> {
     }
     bail!("No installed desktop entry for {name}")
 }
+
+struct App {
+    id: String,
+    path: String,
+    name: String,
+    /// Words of the ID and name, which identify the app.
+    title: Vec<String>,
+    /// Words that only describe it.
+    about: Vec<String>,
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Apps shown in menus. An entry in an earlier directory hides later ones with its ID.
+fn menu_apps(dirs: &[PathBuf]) -> Vec<App> {
+    let mut seen = std::collections::HashSet::new();
+    let mut apps = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir.join("applications")) else {
+            continue;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let (Some(id), Some(file)) = (path.file_stem().and_then(|s| s.to_str()), path.to_str())
+            else {
+                continue;
+            };
+            if path.extension().is_none_or(|e| e != "desktop") || !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let fields: std::collections::HashMap<_, _> = contents
+                .lines()
+                .map(str::trim)
+                .skip_while(|line| *line != "[Desktop Entry]")
+                .skip(1)
+                .take_while(|line| !line.starts_with('['))
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.trim(), value.trim()))
+                .collect();
+            let field = |key| fields.get(key).copied().unwrap_or_default();
+            if field("Name").is_empty() || field("NoDisplay") == "true" || field("Hidden") == "true"
+            {
+                continue;
+            }
+            let mut title = words(id);
+            title.extend(words(field("Name")));
+            let mut about = words(field("GenericName"));
+            about.extend(words(field("Keywords")));
+            apps.push(App {
+                id: id.into(),
+                path: file.into(),
+                name: field("Name")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(40)
+                    .collect(),
+                title,
+                about,
+            });
+        }
+    }
+    apps
+}
+
+/// The one app whose ID and name contain every word of `query`, or an error naming close ones.
+fn similar(apps: Vec<App>, query: &str) -> Result<(String, String)> {
+    let wanted = words(query);
+    let full = |app: &App| wanted.iter().all(|word| app.title.contains(word));
+    let mut found = apps.iter().filter(|app| !wanted.is_empty() && full(app));
+    if let (Some(app), None) = (found.next(), found.next()) {
+        return Ok((app.id.clone(), app.path.clone()));
+    }
+    let close = |a: &str, b: &str| {
+        a == b || a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count() >= 4
+    };
+    let score = |app: &App| {
+        wanted
+            .iter()
+            .filter(|word| app.title.iter().chain(&app.about).any(|w| close(word, w)))
+            .count()
+    };
+    let mut ranked: Vec<_> = apps
+        .iter()
+        .map(|app| (score(app), app))
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    ranked.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
+    ensure!(!ranked.is_empty(), "No installed app matches {query}");
+    let names: Vec<_> = ranked
+        .iter()
+        .take(5)
+        .map(|(_, app)| format!("{} ({})", app.name, app.id))
+        .collect();
+    bail!(
+        "No single installed app matches {query}. Similar apps, with the ID to launch in brackets: {}",
+        names.join(", ")
+    )
+}
+
+/// `skip` hides apps that Wisp must never open or name.
+pub(crate) fn desktop_similar(name: &str, skip: fn(&str) -> bool) -> Result<(String, String)> {
+    let mut apps = menu_apps(&data_dirs());
+    apps.retain(|app| !skip(&app.id) && !skip(&app.name));
+    similar(apps, name)
+}
 pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
     let dirs = data_dirs();
     for id in ids {
@@ -147,25 +245,41 @@ pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
         ids.join(", ")
     )
 }
+
 pub fn capabilities() -> String {
-    let missing: Vec<_> = ["niri", "wtype", "gio"]
-        .into_iter()
-        .filter(|name| !tool(name))
-        .collect();
-    format!(
-        "Desktop control\nNiri socket: {} · Missing tools: {}",
-        if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
-            .metadata()
-            .is_ok_and(|m| m.file_type().is_socket()))
-        {
-            "present"
-        } else {
-            "missing"
-        },
-        if missing.is_empty() {
-            "none".into()
-        } else {
-            missing.join(", ")
-        }
-    )
+    let desktop = Desktop::current();
+    let tools: &[&str] = match desktop {
+        Desktop::Niri => &["niri", "wtype", "gio"],
+        Desktop::Gnome => &["busctl", "gio", "python3"],
+    };
+    let missing: Vec<_> = tools.iter().copied().filter(|name| !tool(name)).collect();
+    let missing = if missing.is_empty() {
+        "none".into()
+    } else {
+        missing.join(", ")
+    };
+    match desktop {
+        Desktop::Niri => format!(
+            "Desktop control\nNiri socket: {} · Missing tools: {missing}",
+            if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
+                .metadata()
+                .is_ok_and(|m| m.file_type().is_socket()))
+            {
+                "present"
+            } else {
+                "missing"
+            },
+        ),
+        Desktop::Gnome => format!(
+            "Desktop control\nGNOME Shell extension: {} · Screen and input: GNOME Remote Desktop portal · Missing tools: {missing}",
+            if data_dirs().iter().any(|d| {
+                d.join("gnome-shell/extensions/wisp@fr-anz.github.io/metadata.json")
+                    .is_file()
+            }) {
+                "installed"
+            } else {
+                "missing (run `wisp gnome install`, then log out and back in)"
+            },
+        ),
+    }
 }

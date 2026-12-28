@@ -1,5 +1,6 @@
 //! Niri's newline-delimited IPC. Keep authoritative checks on the request path,
 //! since the event stream may lag behind a just-dispatched action.
+use super::desktop::{Output, Snapshot};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -39,7 +40,58 @@ async fn request(path: &Path, message: Value) -> Result<(Value, Lines<BufReader<
     .await?
 }
 
-pub(super) async fn read(command: &str) -> Result<String> {
+/// Prefer the socket, then fall back to `niri msg` as before.
+async fn query(command: &str) -> Result<String> {
+    match read(command).await {
+        Ok(data) => Ok(data),
+        Err(_) => super::query("niri", &["msg", "-j", command]).await,
+    }
+}
+
+pub(super) async fn snapshot() -> Result<Snapshot> {
+    let (overview, outputs, windows, workspaces) = tokio::try_join!(
+        query("overview-state"),
+        query("outputs"),
+        query("windows"),
+        query("workspaces"),
+    )?;
+    parse(&overview, &outputs, &windows, &workspaces)
+}
+
+fn parse(overview: &str, outputs: &str, windows: &str, workspaces: &str) -> Result<Snapshot> {
+    let overview: Value = serde_json::from_str(overview)?;
+    let outputs: Value = serde_json::from_str(outputs)?;
+    let active = outputs
+        .as_object()
+        .context("Missing Niri outputs")?
+        .iter()
+        .filter(|(_, v)| v["logical"].is_object())
+        .collect::<Vec<_>>();
+    let (name, first) = active.first().context("Use one unrotated output")?;
+    let output = Output {
+        nested: *name == "winit",
+        ..serde_json::from_value(first["logical"].clone()).context("Invalid Niri output")?
+    };
+    let workspace = serde_json::from_str::<Vec<Value>>(workspaces)?
+        .iter()
+        .find(|w| w["is_focused"] == true)
+        .and_then(|w| w["id"].as_u64())
+        .context("No active workspace")?;
+    Ok(Snapshot {
+        overview: overview["is_open"] != false,
+        outputs: active.len(),
+        output,
+        workspace,
+        windows: Snapshot::windows_on(serde_json::from_str(windows)?, workspace)?,
+    })
+}
+
+pub(super) async fn focus_id() -> Option<u64> {
+    let data = query("focused-window").await.ok()?;
+    serde_json::from_str::<Option<Value>>(&data).ok()??["id"].as_u64()
+}
+
+async fn read(command: &str) -> Result<String> {
     let name = match command {
         "overview-state" => "OverviewState",
         "outputs" => "Outputs",
@@ -62,7 +114,7 @@ async fn handled(action: Value) -> Result<()> {
 
 pub async fn focus_window(id: u64) -> Result<()> {
     if handled(json!({"FocusWindow":{"id":id}})).await.is_err() {
-        super::query_process(
+        super::query(
             "niri",
             &["msg", "action", "focus-window", "--id", &id.to_string()],
         )
@@ -76,7 +128,7 @@ pub async fn focus_workspace(index: u8) -> Result<()> {
         .await
         .is_err()
     {
-        super::query_process(
+        super::query(
             "niri",
             &["msg", "action", "focus-workspace", &index.to_string()],
         )
@@ -168,6 +220,31 @@ async fn subscribe(path: &Path, tx: &watch::Sender<Focus>) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn snapshot_keeps_the_active_workspace_and_flags_nested_output() {
+        let logical =
+            r#"{"x":0,"y":0,"width":1280,"height":800,"scale":1.0,"transform":"Flipped180"}"#;
+        let outputs = format!(
+            r#"{{"winit":{{"name":"winit","logical":{logical}}},"HDMI-1":{{"logical":null}}}}"#
+        );
+        let windows = r#"[{"id":7,"pid":1,"app_id":"foot","title":"t","is_focused":true,"workspace_id":2,"layout":{"window_size":[10,10]}},
+                          {"id":8,"pid":null,"app_id":null,"title":null,"is_focused":false,"workspace_id":3}]"#;
+        let workspaces = r#"[{"id":2,"is_focused":true},{"id":3,"is_focused":false}]"#;
+        let snap = parse(r#"{"is_open":false}"#, &outputs, windows, workspaces).unwrap();
+        assert!(!snap.overview);
+        assert_eq!((snap.outputs, snap.workspace), (1, 2));
+        assert!(snap.output.nested && snap.output.transform == "Flipped180");
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].layout["window_size"], json!([10, 10]));
+        assert!(
+            parse(r#"{"is_open":true}"#, &outputs, windows, workspaces)
+                .unwrap()
+                .overview
+        );
+        assert!(parse("{}", r#"{"DP-1":{"logical":null}}"#, "[]", workspaces).is_err());
+        assert!(parse("{}", &outputs, "[]", "[]").is_err());
+    }
 
     #[tokio::test]
     async fn socket_reply_and_buffered_focus_events() {

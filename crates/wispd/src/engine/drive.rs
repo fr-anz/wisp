@@ -1,9 +1,14 @@
 //! Bounded, locally validated desktop control. Only this module accepts pointer proposals.
+mod portal;
 mod wayland;
 use super::{Engine, Permit};
 use crate::{
     fastpath,
-    linux::{self, atspi::AtspiWorker, niri},
+    linux::{
+        self,
+        atspi::AtspiWorker,
+        desktop::{self, Output, Window},
+    },
     provider::{InferenceError, Input, Kind, Proposal, safe},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -101,6 +106,7 @@ fn launch_entry(app: &str) -> Result<(String, String)> {
             "foot",
             "kitty",
             "Alacritty",
+            "org.gnome.Ptyxis",
             "org.gnome.Terminal",
             "org.gnome.Console",
             "org.kde.konsole",
@@ -112,6 +118,17 @@ fn launch_entry(app: &str) -> Result<(String, String)> {
     let entry = linux::desktop_file(ids).or_else(|_| linux::desktop_named(id))?;
     ensure!(!blocked(&entry.0), "Password manager blocked");
     Ok(entry)
+}
+
+/// Accepts a partial name when no app has that exact one. The model can then correct a guess
+/// from the error. The local fast path stays exact, so a loose phrase still reaches the model.
+fn find_entry(app: &str) -> Result<(String, String)> {
+    ensure!(!fastpath::blocked(app), "Password manager blocked");
+    launch_entry(app).or_else(|_| {
+        linux::desktop_similar(app.strip_suffix(".desktop").unwrap_or(app), |name| {
+            blocked(name) || fastpath::blocked(name)
+        })
+    })
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
@@ -350,43 +367,15 @@ impl Drop for Controlling<'_> {
     }
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Clone)]
-struct Window {
-    id: u64,
-    pid: u32,
-    app_id: String,
-    title: String,
-    is_focused: bool,
-    workspace_id: u64,
-    #[serde(default)]
-    layout: Value,
-}
 #[derive(PartialEq)]
 pub(super) struct Scene {
     workspace: u64,
     windows: Vec<Window>,
     access: Access,
-    outputs: Value,
+    output: Output,
 }
 impl Scene {
-    fn workspace_windows(all: Vec<Value>, workspace: u64) -> Result<Vec<Window>> {
-        let mut windows = all
-            .into_iter()
-            .filter(|v| v["workspace_id"] == workspace)
-            .map(|mut v| {
-                for key in ["app_id", "title"] {
-                    if v[key].is_null() {
-                        v[key] = json!("");
-                    }
-                }
-                if v["pid"].is_null() {
-                    v["pid"] = json!(0);
-                }
-                serde_json::from_value::<Window>(v)
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Unidentified workspace window")?;
-        windows.sort_by_key(|w| w.id);
+    fn guard(windows: Vec<Window>) -> Result<Vec<Window>> {
         ensure!(
             !windows.iter().any(|w| blocked(&w.app_id)),
             "Password manager on active workspace"
@@ -394,26 +383,8 @@ impl Scene {
         Ok(windows)
     }
 
-    async fn active_windows() -> Result<(u64, Vec<Window>)> {
-        let raw = linux::query("niri", &["msg", "-j", "windows"]).await?;
-        let all: Vec<Value> = serde_json::from_str(&raw)?;
-        let workspace = match all
-            .iter()
-            .find(|w| w["is_focused"] == true)
-            .and_then(|w| w["workspace_id"].as_u64())
-        {
-            Some(id) => id,
-            None => {
-                // Empty workspaces have no focused window to identify them.
-                let raw = linux::query("niri", &["msg", "-j", "workspaces"]).await?;
-                serde_json::from_str::<Vec<Value>>(&raw)?
-                    .iter()
-                    .find(|w| w["is_focused"] == true)
-                    .and_then(|w| w["id"].as_u64())
-                    .context("No active workspace")?
-            }
-        };
-        Ok((workspace, Self::workspace_windows(all, workspace)?))
+    async fn active_windows() -> Result<Vec<Window>> {
+        Self::guard(desktop::snapshot().await?.windows)
     }
 
     async fn recheck(&self, atspi: &AsyncMutex<AtspiWorker>) -> Result<bool> {
@@ -422,43 +393,23 @@ impl Scene {
     }
 
     async fn read_with(atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
-        let (overview, outputs, all, workspaces) = tokio::try_join!(
-            linux::query("niri", &["msg", "-j", "overview-state"]),
-            linux::query("niri", &["msg", "-j", "outputs"]),
-            linux::query("niri", &["msg", "-j", "windows"]),
-            linux::query("niri", &["msg", "-j", "workspaces"]),
-        )?;
-        let overview: Value = serde_json::from_str(&overview)?;
-        ensure!(overview["is_open"] == false, "Close the workspace overview");
-        let outputs: Value = serde_json::from_str(&outputs)?;
-        let active = outputs
-            .as_object()
-            .context("Missing Niri outputs")?
-            .values()
-            .filter(|v| v["logical"].is_object())
-            .collect::<Vec<_>>();
+        let snapshot = desktop::snapshot().await?;
+        ensure!(!snapshot.overview, "Close the workspace overview");
+        let output = snapshot.output;
         ensure!(
-            active.len() == 1
-                && (active[0]["logical"]["transform"] == "Normal"
-                    || (outputs.get("winit").is_some()
-                        && active[0]["logical"]["transform"] == "Flipped180")),
+            snapshot.outputs == 1
+                && (output.transform == "Normal"
+                    || (output.nested && output.transform == "Flipped180")),
             "Use one unrotated output"
         );
-        let all: Vec<Value> = serde_json::from_str(&all)?;
-        let workspaces: Vec<Value> = serde_json::from_str(&workspaces)?;
-        let workspace = workspaces
-            .iter()
-            .find(|w| w["is_focused"] == true)
-            .and_then(|w| w["id"].as_u64())
-            .context("No active workspace")?;
-        let windows = Self::workspace_windows(all, workspace)?;
-        let query = json!({"windows": windows, "output": active[0]["logical"]});
+        let windows = Self::guard(snapshot.windows)?;
+        let query = json!({"windows": windows, "output": output});
         let access = Access::check(atspi, &query).await?;
         Ok(Self {
-            workspace,
+            workspace: snapshot.workspace,
             windows,
             access,
-            outputs,
+            output,
         })
     }
     fn focus(&self) -> Option<&Window> {
@@ -469,7 +420,7 @@ impl Scene {
     }
     fn same_target(&self, other: &Self) -> bool {
         self.workspace == other.workspace
-            && self.outputs == other.outputs
+            && self.output == other.output
             && self.id() == other.id()
             && self
                 .windows
@@ -496,7 +447,10 @@ impl Scene {
     fn validate(&self, step: &Step) -> Result<()> {
         match step {
             Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
-                ensure!(self.focus().is_some(), "Focus a window first")
+                ensure!(self.focus().is_some(), "Focus a window first");
+                if let Step::Text(text) | Step::Submit(text) = step {
+                    Keyboard::check_text(text)?;
+                }
             }
 
             Step::Focus(id) => ensure!(
@@ -522,7 +476,17 @@ pub(super) async fn read_scene_for_live(atspi: &AsyncMutex<AtspiWorker>) -> Resu
 }
 
 pub(super) fn output_flipped(scene: &Scene) -> bool {
-    scene.outputs["winit"]["logical"]["transform"] == "Flipped180"
+    scene.output.transform == "Flipped180"
+}
+
+/// Changes when the user stops GNOME's screen sharing from the top bar.
+pub(super) fn sharing_stopped() -> tokio::sync::watch::Receiver<u64> {
+    portal::stopped()
+}
+
+/// Whether GNOME's permission dialog is open, and if so whether it had to be opened again.
+pub(super) fn asking() -> tokio::sync::watch::Receiver<Option<bool>> {
+    portal::asking()
 }
 
 pub(super) fn start_stream(flip_y: bool) -> Result<Stream> {
@@ -671,11 +635,11 @@ impl Engine {
             Step::Wait => sleep(Duration::from_secs(1)).await,
             Step::Workspace(n) => {
                 permit().dispatch(|| Ok(()))?;
-                niri::focus_workspace(*n).await?;
+                desktop::focus_workspace(*n).await?;
             }
             Step::Focus(id) => {
                 permit().dispatch(|| Ok(()))?;
-                niri::focus_window(*id).await?;
+                desktop::focus_window(*id).await?;
             }
             Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
                 let native_ok = permit().dispatch(|| {
@@ -699,7 +663,9 @@ impl Engine {
                     }
                     Ok(true)
                 })?;
-                if !native_ok {
+                if let Some(kb) = keyboard.as_ref().filter(|_| native_ok) {
+                    kb.finish().await?;
+                } else {
                     let mut cmd = match step {
                         Step::Text(_) | Step::Submit(_) => {
                             let mut cmd = Command::new("wtype");
@@ -814,7 +780,7 @@ impl Engine {
         let step = Step::parse(raw)?;
         scene.validate(&step)?;
         let launch = match &step {
-            Step::Launch(app) => Some(launch_entry(app)?),
+            Step::Launch(app) => Some(find_entry(app)?),
             _ => None,
         };
         self.dispatch_step(
@@ -950,8 +916,7 @@ impl Engine {
             .as_ref()
             .and_then(|cache| cache.match_goal(goal, initial_app.as_deref()));
         let started = Instant::now();
-        let mut stream =
-            Stream::start(initial.outputs["winit"]["logical"]["transform"] == "Flipped180")?;
+        let mut stream = Stream::start(output_flipped(&initial))?;
         let current = Observation::capture(&mut stream, initial).await?;
         let mut session = DriveSession {
             stream,
@@ -1150,7 +1115,7 @@ impl Engine {
                 ensure!(unchanged, "Reassess the changed workspace");
                 current.scene.validate(&step)?;
                 let launch = match &step {
-                    Step::Launch(app) => Some(launch_entry(app)?),
+                    Step::Launch(app) => Some(find_entry(app)?),
                     _ => None,
                 };
                 Ok((step, launch))
@@ -1217,11 +1182,23 @@ impl Engine {
             let (next, pixels) = if matches!(step, Step::Launch(_) | Step::Focus(_)) {
                 let until = Instant::now()
                     + Duration::from_millis(if expected.is_some() { 8000 } else { 1250 });
+                // Give a running app time to open a new window before raising an old one.
+                let reuse = Instant::now() + Duration::from_millis(1500);
                 while Instant::now() < until {
                     ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-                    let (_, windows) = Scene::active_windows().await?;
+                    let windows = Scene::active_windows().await?;
                     if verified(windows.iter().find(|w| w.is_focused)) {
                         break;
+                    }
+                    if desktop::launches_unfocused()
+                        && matches!(step, Step::Launch(_))
+                        && let Some(window) = windows.iter().find(|w| {
+                            verified(Some(w))
+                                && (Instant::now() >= reuse
+                                    || !current.scene.windows.iter().any(|old| old.id == w.id))
+                        })
+                    {
+                        desktop::focus_window(window.id).await?;
                     }
                     sleep(Duration::from_millis(25)).await;
                 }
@@ -1283,6 +1260,93 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a drag the way `handle_delayed` does and stops it after `after`.
+    /// Returns how long Stop took to end the task.
+    async fn stop_during_drag(engine: &Engine, mouse: Mouse, after: Duration) -> Duration {
+        let mut cancelled = engine.cancel.subscribe();
+        let (mut pointer, mut keyboard) = (Some(mouse), None);
+        let task = async {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => (),
+                _ = engine.dispatch_step(&Step::Drag(1, 2, 900, 900), 0, None, &mut pointer, &mut keyboard) => {
+                    panic!("drag finished before Stop")
+                }
+            }
+        };
+        let stop = async {
+            sleep(after).await;
+            let at = Instant::now();
+            engine.handle(wisp_protocol::Command::Stop).await.unwrap();
+            at
+        };
+        let ((), at) = tokio::join!(task, stop);
+        at.elapsed()
+    }
+
+    fn log_lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stop_is_prompt_while_the_gnome_helper_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        let log = dir.path().join("log");
+        // Stuck behind the consent dialog: never answers and never reads again.
+        let lease = portal::tests::fake(
+            "import os\nlog.write(f'{os.getpid()}\\n')\nsys.stdin.readline()\ntime.sleep(60)",
+            &log,
+        );
+        let took =
+            stop_during_drag(&engine, Mouse::portal(lease), Duration::from_millis(300)).await;
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        let pid = log_lines(&log)[0].clone();
+        let gone = Instant::now() + Duration::from_secs(3);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(Instant::now() < gone, "stalled helper survived Stop");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_releases_a_held_drag_button() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        let log = dir.path().join("log");
+        let lease = portal::tests::fake(
+            r#"
+for line in sys.stdin:
+    log.write(json.dumps(json.loads(line)["op"]) + "\n")
+    if json.loads(line)["op"] == "start": send({"started": {"token": ""}})
+log.write("EOF\n")
+"#,
+            &log,
+        );
+        let took = stop_during_drag(&engine, Mouse::portal(lease), Duration::from_millis(60)).await;
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        let gone = Instant::now() + Duration::from_secs(3);
+        while log_lines(&log).last().map(String::as_str) != Some("EOF") {
+            assert!(Instant::now() < gone, "helper input never ended");
+            sleep(Duration::from_millis(20)).await;
+        }
+        let ops = log_lines(&log);
+        let press = ops.iter().position(|op| op == "\"button\"").unwrap();
+        assert_eq!(
+            ops[press + 1..]
+                .iter()
+                .filter(|op| *op == "\"button\"")
+                .count(),
+            0
+        );
+        assert_eq!(ops[ops.len() - 2], "\"release\"");
+    }
+
     #[test]
     fn invalid_replies_share_the_unsuccessful_attempt_limit() -> Result<()> {
         let mut progress = Progress::default();
@@ -1329,14 +1393,16 @@ mod tests {
 
     #[test]
     fn quick_guard_checks_unfocused_windows_on_active_workspace() {
-        let blocked =
-            json!({"workspace_id": 1, "id": 9, "app_id": "KeePassXC", "is_focused": false});
-        assert!(Scene::workspace_windows(vec![blocked.clone()], 1).is_err());
-        assert!(
-            Scene::workspace_windows(vec![blocked], 2)
-                .unwrap()
-                .is_empty()
-        );
+        let mut windows = focused_scene().windows;
+        windows[0].is_focused = false;
+        assert!(Scene::guard(windows.clone()).is_ok());
+        windows[0].app_id = "KeePassXC".into();
+        assert!(Scene::guard(windows).is_err());
+    }
+
+    fn output() -> Output {
+        serde_json::from_value(json!({"x": 0, "y": 0, "width": 1366, "height": 768, "scale": 1.0, "transform": "Normal"}))
+            .unwrap()
     }
 
     impl FrameSource for std::vec::IntoIter<Arc<Frame>> {
@@ -1362,7 +1428,7 @@ mod tests {
                 workspace: 1,
                 windows: vec![],
                 access: Access::default(),
-                outputs: Value::Null,
+                output: output(),
             },
             frame: frame(1),
         };
@@ -1454,7 +1520,7 @@ mod tests {
         let scene = Scene {
             workspace: 1,
             windows: vec![],
-            outputs: Value::Null,
+            output: output(),
             access: Access::from_value(data).unwrap(),
         };
         let context = scene.context("goal", &[], &[]);
@@ -1476,7 +1542,7 @@ mod tests {
                 layout: Value::Null,
             }],
             access: Access::default(),
-            outputs: json!({}),
+            output: output(),
         }
     }
 

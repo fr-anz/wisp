@@ -108,6 +108,36 @@ impl Drop for Cleanup<'_> {
         }
     }
 }
+/// Swaps in the permission prompt, then puts back the phase it interrupted.
+fn permission_state(
+    state: &mut ControlState,
+    before: &mut Option<(String, String)>,
+    asking: Option<bool>,
+) -> bool {
+    let shown = state.phase == "permission";
+    match asking {
+        Some(again) => {
+            if !shown {
+                *before = Some((state.phase.clone(), state.action.clone()));
+            }
+            state.phase = "permission".into();
+            state.action = if again {
+                "Still off. Turn on Allow Remote Interaction, then Share"
+            } else {
+                "Turn on Allow Remote Interaction, then Share"
+            }
+            .into();
+        }
+        None => {
+            let Some((phase, action)) = before.take().filter(|_| shown) else {
+                return false;
+            };
+            (state.phase, state.action) = (phase, action);
+        }
+    }
+    state.seq += 1;
+    true
+}
 impl Engine {
     pub fn new(path: PathBuf) -> Result<Self> {
         let mut provider = Provider::load(&path.with_file_name("provider.toml"));
@@ -190,6 +220,16 @@ impl Engine {
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
+    }
+    /// While GNOME waits for the user, the HUD says what to turn on. Wisp cannot do it for them.
+    async fn show_permission_dialog(&self, mut asking: watch::Receiver<Option<bool>>) {
+        let mut before = None;
+        while asking.changed().await.is_ok() {
+            let again = *asking.borrow_and_update();
+            self.control
+                .send_if_modified(|s| permission_state(s, &mut before, again));
+        }
+        std::future::pending::<()>().await;
     }
     fn invalidate(&self, state: &mut State) {
         state.current = None;
@@ -434,9 +474,17 @@ impl Engine {
             epoch,
             armed: hud,
         };
+        let mut sharing = drive::sharing_stopped();
+        let asking = drive::asking();
         let result = tokio::select! {
             biased;
             _=rx.changed()=>bail!("Cancelled"),
+            _=sharing.changed()=>{
+                // GNOME's stop button ends the task the same way `wisp stop` does.
+                self.invalidate(&mut self.state.lock().unwrap());
+                bail!("Stopped from GNOME's screen sharing indicator")
+            }
+            _=self.show_permission_dialog(asking)=>unreachable!(),
             result=self.run(command,epoch,delay_secs)=>result,
         };
         cleanup.armed = false;

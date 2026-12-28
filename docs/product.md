@@ -21,6 +21,6 @@ A live session remembers the last verified target so “the second one” can re
 
 ## Companion
 
-Use a translucent surface with an expressive animated core. Keep it hidden when idle by default. Expand into a live waveform and transcript when listening. During action, show the intended step and highlight the target without stealing keyboard focus. Expand for approvals, corrections and settings. Offer reduced motion and an opaque high-contrast appearance.
+Use a translucent surface with an expressive animated core. Keep it visible in a corner while Wisp runs, mostly still and without a label when idle. Expand into a live waveform and transcript when listening. During action, show the intended step and highlight the target without stealing keyboard focus. Expand for approvals, corrections and settings. Offer reduced motion and an opaque high-contrast appearance.
 
 Distinguish listening locally, sharing context with a provider, awaiting permission, acting, paused and complete with text as well as motion. Show completion only when verified.

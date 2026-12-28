@@ -377,10 +377,12 @@ const BINDS: &str = r#"Mod+Space repeat=false { spawn "wisp" "ptt"; }
 Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 Mod+Alt+Space repeat=false { spawn "wisp" "live"; }
 F8 repeat=false { spawn "wisp" "stop"; }"#;
-pub fn shortcuts(parent: &gtk::Box) {
+
+/// A heading with a Copy button over selectable code.
+fn snippet(parent: &gtk::Box, title: &str, text: &'static str, description: &str) {
     let copy = button("Copy");
-    copy.connect_clicked(|b| {
-        b.clipboard().set_text(BINDS);
+    copy.connect_clicked(move |b| {
+        b.clipboard().set_text(text);
         b.set_label("Copied");
         glib::timeout_add_local_once(
             std::time::Duration::from_secs(2),
@@ -391,17 +393,33 @@ pub fn shortcuts(parent: &gtk::Box) {
             ),
         );
     });
-    let group = section(parent, "Niri shortcuts", Some(&copy));
-    let code = label(BINDS, "code");
+    let group = section(parent, title, Some(&copy));
+    let code = label(text, "code");
     code.set_selectable(true);
     let scroll = gtk::ScrolledWindow::builder()
         .child(&code)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .build();
     group.add(&scroll);
-    group.set_description(Some(
-        "Paste into the binds block in ~/.config/niri/config.kdl.",
-    ));
+    group.set_description(Some(description));
+}
+
+pub fn shortcuts(parent: &gtk::Box) {
+    if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.contains("GNOME")) {
+        snippet(
+            parent,
+            "GNOME setup",
+            "wisp gnome install",
+            "Run once in a terminal. It installs the Wisp Shell extension, turns on toolkit accessibility and binds F8 to wisp stop, unless F8 already has a custom shortcut. Then log out and back in once.",
+        );
+    } else {
+        snippet(
+            parent,
+            "Niri shortcuts",
+            BINDS,
+            "Paste into the binds block in ~/.config/niri/config.kdl.",
+        );
+    }
     let startup = section(parent, "Startup", None);
     let toggle = adw::SwitchRow::builder()
         .title("Start Wisp on login")
