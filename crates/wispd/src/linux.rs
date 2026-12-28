@@ -1,16 +1,21 @@
 pub mod atspi;
 pub mod desktop;
 pub(crate) mod gnome;
+mod hyprland;
+mod kde;
 mod niri;
+mod sway;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use desktop::Desktop;
 use std::{
     env,
     os::unix::fs::{FileTypeExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
     time::Duration,
 };
@@ -264,11 +269,15 @@ pub(crate) fn audio_status() -> (bool, &'static str) {
 }
 
 pub fn capability_map() -> wisp_protocol::CapabilityMap {
+    capabilities(Desktop::current())
+}
+
+fn capabilities(desktop: Desktop) -> wisp_protocol::CapabilityMap {
     use wisp_protocol::{CapabilityItem, CapabilityMap, CapabilityState::*};
-    let desktop = Desktop::current();
     let tools: &[&str] = match desktop {
         Desktop::Niri => &["niri", "gio"],
-        Desktop::Gnome => &["gio"],
+        Desktop::Unknown => &[],
+        _ => &["gio"],
     };
     let missing: Vec<_> = tools.iter().copied().filter(|name| !tool(name)).collect();
     let missing = if missing.is_empty() {
@@ -287,60 +296,70 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
     let available = |ok| if ok { Available } else { Unavailable };
     // Static probes cannot confirm portal consent or compositor protocols.
     let unverified = |ok| if ok { Degraded } else { Unavailable };
-    let (desktop, summary) = match desktop {
-        Desktop::Niri => {
-            let socket = env::var_os("NIRI_SOCKET").is_some_and(|p| {
-                Path::new(&p)
-                    .metadata()
-                    .is_ok_and(|m| m.file_type().is_socket())
-            });
-            let status = if socket { "present" } else { "missing" };
-            item("desktop_ipc", available(socket), status);
-            let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
-            item(
-                "capture",
-                unverified(wayland),
-                "Wayland screencopy protocol untested",
-            );
-            item(
-                "virtual_input",
-                unverified(wayland),
-                "Native Wayland zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 untested",
-            );
+    let summary = if desktop.uses_wlr_protocols() {
+        let path = match desktop {
+            Desktop::Niri => env::var_os("NIRI_SOCKET").map(PathBuf::from),
+            Desktop::Hyprland => hyprland::socket().ok(),
+            Desktop::Sway => sway::socket().ok(),
+            _ => None,
+        };
+        let socket = path.is_some_and(|p| p.metadata().is_ok_and(|m| m.file_type().is_socket()));
+        let status = if socket { "present" } else { "missing" };
+        item("desktop_ipc", available(socket), status);
+        let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
+        item(
+            "capture",
+            unverified(wayland),
+            "Wayland screencopy protocol untested",
+        );
+        item(
+            "virtual_input",
+            unverified(wayland),
+            "Native Wayland zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 untested",
+        );
+        format!(
+            "Desktop control\n{} socket: {status} · Missing tools: {missing}",
+            desktop.name()
+        )
+    } else if desktop.uses_portal() {
+        let (key, label, installed, instructions) = if desktop == Desktop::Kde {
+            ("kwin_script", "KWin script", kde::installed(), kde::INSTALL)
+        } else {
             (
-                "niri",
-                format!("Desktop control\nNiri socket: {status} · Missing tools: {missing}"),
+                "gnome_extension",
+                "GNOME Shell extension",
+                data_dirs().iter().any(|d| {
+                    d.join("gnome-shell/extensions/wisp@fr-anz.github.io/metadata.json")
+                        .is_file()
+                }),
+                "Run `wisp gnome install`, then log out and back in.",
             )
+        };
+        let status = if installed {
+            "installed".into()
+        } else {
+            format!("missing or outdated. {instructions}")
+        };
+        item(key, available(installed), &status);
+        let portal = env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+        item(
+            "capture",
+            unverified(portal),
+            "Remote Desktop portal and PipeWire untested",
+        );
+        item(
+            "virtual_input",
+            unverified(portal),
+            "Native Remote Desktop portal input (EIS or Notify*) untested",
+        );
+        format!(
+            "Desktop control\n{label}: {status} · Screen and input: Remote Desktop portal · Missing tools: {missing}"
+        )
+    } else {
+        for name in ["desktop_ipc", "capture", "virtual_input"] {
+            item(name, Unavailable, Desktop::UNSUPPORTED);
         }
-        Desktop::Gnome => {
-            let installed = data_dirs().iter().any(|d| {
-                d.join("gnome-shell/extensions/wisp@fr-anz.github.io/metadata.json")
-                    .is_file()
-            });
-            let status = if installed {
-                "installed"
-            } else {
-                "missing (run `wisp gnome install`, then log out and back in)"
-            };
-            item("gnome_extension", available(installed), status);
-            let portal = env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
-            item(
-                "capture",
-                unverified(portal),
-                "GNOME Remote Desktop portal and PipeWire untested",
-            );
-            item(
-                "virtual_input",
-                unverified(portal),
-                "Native GNOME Remote Desktop portal input (EIS or Notify*) untested",
-            );
-            (
-                "gnome",
-                format!(
-                    "Desktop control\nGNOME Shell extension: {status} · Screen and input: GNOME Remote Desktop portal · Missing tools: {missing}"
-                ),
-            )
-        }
+        Desktop::UNSUPPORTED.to_owned()
     };
     item(
         "accessibility",
@@ -365,8 +384,20 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
         "Fixed prompts use native audio. Spoken text needs a synthesizer.",
     );
     CapabilityMap {
-        desktop: desktop.into(),
+        desktop: desktop.name().into(),
         summary: format!("{summary}\nAudio: {detail}"),
         items,
     }
+}
+
+#[test]
+fn unknown_desktop_disables_control_and_keeps_audio_diagnostics() {
+    let map = capabilities(Desktop::Unknown);
+    assert_eq!(map.desktop, "unknown");
+    assert!(map.summary.contains(Desktop::UNSUPPORTED));
+    for key in ["desktop_ipc", "capture", "virtual_input"] {
+        let item = map.items.iter().find(|item| item.name == key).unwrap();
+        assert_eq!(item.state, wisp_protocol::CapabilityState::Unavailable);
+    }
+    assert!(map.items.iter().any(|item| item.name == "audio_capture"));
 }

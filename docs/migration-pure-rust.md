@@ -1,7 +1,15 @@
 # Pure-Rust Single-Binary Migration Plan
 
-> **Status:** Proposed architecture & migration plan (baseline: `main` at `a06aa05`)
+> **Status:** Stages 1–9 are implemented on `feat/pure-rust-migration`. Live compositor and hardware validation remains open.
+>
+> The stage descriptions below record design goals and acceptance criteria. Container smoke tests cover settings and the software HUD. Live focus, capture, input, password protection, portal revocation, GPU rendering and audio still need verification on each supported desktop.
 > **License constraint:** All added crates and bundled assets must remain compatible with Wisp's `MIT OR Apache-2.0` dual license (see [`AGENTS.md`](../AGENTS.md)).
+
+## Stage 9 verification
+
+Every PR runs `python3 scripts/check-licenses.py` against locked Cargo metadata. The audit checks SPDX alternatives and required notices, including version-specific IJG and font terms. It does not verify downloaded model cards. Main pushes, version tags and manual runs also build on Ubuntu 22.04, Debian trixie, Fedora 41 and Arch. Ubuntu enforces the GLIBC 2.35 ceiling and builds the Debian package.
+
+See [packaging instructions](../README.md#development-and-packaging) for local builds. Tarballs include SHA-256 checksums. Signing, publication, nested compositor E2E and the optional AppImage remain release work.
 
 ## Goal
 

@@ -1,4 +1,5 @@
 mod gnome;
+mod install;
 mod models;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -14,6 +15,8 @@ const HELP: &str = "Wisp · local control
 
   wisp [--smoke-test]      Open settings on Wayland or run the headless UI check
   wisp daemon
+  wisp install --user       Install desktop files, user service and matching compositor bridge
+  wisp uninstall --user     Remove unchanged files installed by Wisp
   wisp hud [--software] [--smoke-test]
   wisp [--detached] [--delay 1..5] GOAL
   wisp login [--consent] | logout
@@ -94,7 +97,8 @@ fn parse(args: &[String]) -> Result<Command> {
             "app" | "setup" | "settings" | "onboarding" | "effort" | "reload-provider" | "ptt"
             | "hud" | "talk" | "live" | "login" | "logout" | "model" | "models" | "status"
             | "doctor" | "speech" | "stt" | "watch-control" | "watch-mic" | "mic" | "stop"
-            | "listen" | "release" | "reset" | "help" | "daemon" | "color",
+            | "listen" | "release" | "reset" | "help" | "daemon" | "color" | "install"
+            | "uninstall",
             ..,
         ] => bail!("{HELP}"),
         [_, ..]
@@ -130,6 +134,8 @@ enum Entry {
     Help,
     App(bool),
     Daemon,
+    Install,
+    Uninstall,
     Cli,
 }
 
@@ -142,6 +148,9 @@ fn entry(program: &str, words: &[&str], wayland: bool) -> Result<Entry> {
         ("wisp-app" | "wisp-setup", []) => Ok(Entry::App(false)),
         (_, args) if app_args(args) => Ok(Entry::App(args.last() == Some(&"--smoke-test"))),
         ("wispd" | "wisp-app" | "wisp-setup", _) => bail!("{HELP}"),
+        (_, ["install", "--user"]) => Ok(Entry::Install),
+        (_, ["uninstall", "--user"]) => Ok(Entry::Uninstall),
+        (_, ["install" | "uninstall", ..]) => bail!("{HELP}"),
         (_, []) if wayland => Ok(Entry::App(false)),
         (_, []) => Ok(Entry::Help),
         _ => Ok(Entry::Cli),
@@ -201,6 +210,8 @@ fn main() -> Result<()> {
     match entry(program, &words, wayland)? {
         Entry::Help => return print_line(HELP),
         Entry::App(smoke) => return wisp_ui::run_app(smoke),
+        Entry::Install => return install::install(),
+        Entry::Uninstall => return install::uninstall(),
         Entry::Cli => {}
         Entry::Daemon => {
             return tokio::runtime::Builder::new_multi_thread()
@@ -547,6 +558,23 @@ async fn request(command: Command, delay_secs: u8, ownership: RequestOwnership) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_install_commands_are_local_and_require_exact_arguments() {
+        for (verb, expected) in [("install", Entry::Install), ("uninstall", Entry::Uninstall)] {
+            assert_eq!(entry("wisp", &[verb, "--user"], true).unwrap(), expected);
+            for args in [
+                vec![verb],
+                vec![verb, "foo"],
+                vec![verb, "--system"],
+                vec![verb, "--user", "extra"],
+            ] {
+                assert!(entry("wisp", &args, false).is_err());
+                assert!(parse(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+            }
+            assert!(parse_request(&["--detached".into(), verb.into(), "foo".into()]).is_err());
+        }
+    }
 
     #[test]
     fn internal_worker_flags_are_exclusive() {

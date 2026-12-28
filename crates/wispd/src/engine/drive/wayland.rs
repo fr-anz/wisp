@@ -1,4 +1,4 @@
-//! Single-output capture and input: wlr protocols on Niri, the portal on GNOME.
+//! Single-output capture and input: direct wlr protocols or a portal lease.
 //! A watch slot overwrites queued frames even during inference.
 use super::portal::Lease;
 use crate::linux::desktop::Desktop;
@@ -273,7 +273,9 @@ impl Drop for Stream {
 }
 impl Stream {
     pub fn start(flip_y: bool) -> Result<Self> {
-        if Desktop::current() == Desktop::Gnome {
+        let desktop = Desktop::current();
+        ensure!(desktop.supports_automation(), Desktop::UNSUPPORTED);
+        if desktop.uses_portal() {
             let lease = Lease::acquire()?;
             return Ok(Self {
                 frames: lease.frames(),
@@ -513,14 +515,16 @@ enum Typist {
 impl Keyboard {
     /// Scene validation must not open a portal session to probe capabilities.
     pub fn check_text(text: &str) -> Result<()> {
-        if Desktop::current() == Desktop::Gnome && !Lease::current_supports_unicode_text() {
+        if Desktop::current().uses_portal() && !Lease::current_supports_unicode_text() {
             ascii_keysyms(text)?;
         }
         Ok(())
     }
 
     pub fn open() -> Result<Self> {
-        if Desktop::current() == Desktop::Gnome {
+        let desktop = Desktop::current();
+        ensure!(desktop.supports_automation(), Desktop::UNSUPPORTED);
+        if desktop.uses_portal() {
             return Ok(Self(Typist::Portal(Lease::acquire()?)));
         }
         let conn = Connection::connect_to_env()?;
@@ -732,7 +736,9 @@ enum Pointing {
 }
 impl Mouse {
     pub fn open() -> Result<Self> {
-        if Desktop::current() == Desktop::Gnome {
+        let desktop = Desktop::current();
+        ensure!(desktop.supports_automation(), Desktop::UNSUPPORTED);
+        if desktop.uses_portal() {
             return Ok(Self(Pointing::Portal(Lease::acquire()?)));
         }
         let conn = Connection::connect_to_env()?;

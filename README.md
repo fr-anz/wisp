@@ -6,7 +6,7 @@
   </picture>
 </h1>
 
-**A voice-and-vision desktop agent for Linux on Wayland, built for Niri, with GNOME support.**
+**A voice-and-vision desktop agent for Linux on Wayland, with support for Niri, GNOME, KDE Plasma 6, Hyprland and Sway.**
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
@@ -18,6 +18,12 @@ The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wis
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
 >
 > Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. If the AT-SPI worker fails, Wisp stops desktop control. Run `wisp doctor` to check access to the accessibility bus. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
+
+## Desktop integration
+
+Wisp uses native IPC on Niri, Hyprland and Sway, a Shell extension on GNOME and a KWin script on KDE Plasma 6. Unknown compositors fail closed for desktop control. Run `wisp doctor` before your first goal. Live hardware and compositor validation is still in progress.
+
+For a portable installation, put the extracted `wisp` executable in a permanent directory on your PATH, such as `~/.local/bin`. Run `wisp install --user` from your desktop session to install the launcher, icons, systemd user unit and matching compositor bridge. These files reference the executable at its current location. Enable the extension or script in your desktop settings where applicable. Run `wisp uninstall --user` to remove unchanged integration files.
 
 ## Quick start
 
@@ -138,6 +144,27 @@ packaging/arch/build.sh              # Build the x86-64 Arch package under targe
 ```
 
 On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `coreutils`, `gcc-libs` and `glibc`. It installs one executable, `wisp`, with compatibility symlinks for `wispd`, `wisp-setup` and `wisp-app`. It also includes the desktop entry, icons, GNOME Shell extension, documentation and `wispd.service` user unit.
+
+### Other distributions
+
+Use a current stable Rust toolchain, a C/C++ build toolchain, GNU tar, gzip, binutils and Python 3 for release builds. Python runs the build-time license audit.
+
+- **Portable Linux** — Run `scripts/build-release-tarball.sh --enforce-glibc-2.35` on Ubuntu 22.04 for the host architecture. Omit the flag to report the highest GLIBC symbol version without imposing a ceiling. From `target/dist/`, run `sha256sum -c *.sha256` before extracting. Archive timestamps default to zero and respect `SOURCE_DATE_EPOCH`.
+- **Debian/Ubuntu** — Run `packaging/debian/build-deb.sh` with dpkg installed on a GLIBC 2.35 build host. Install the resulting package with `sudo apt install ./target/dist/wisp_*.deb`.
+- **Nix** — Run `nix build .#`. For Home Manager, add Wisp as a flake input named `wisp`, import `inputs.wisp.homeManagerModules.default` and set `services.wisp.enable = true;`. Set `services.wisp.enableHud = true;` to start the HUD with your graphical session. Override `services.wisp.package` to select another build.
+- **Fedora/COPR** — Use [wisp.spec](packaging/fedora/wisp.spec) with the matching source archive and an offline vendor archive. In a clean checkout at the release tag, prepare the second source with the following commands, then supply both archives to the RPM build.
+
+```sh
+mkdir -p target/rpm/.cargo
+cargo vendor --locked target/rpm/vendor > target/rpm/.cargo/config.toml
+sed -i 's|target/rpm/vendor|vendor|g' target/rpm/.cargo/config.toml
+python3 scripts/check-licenses.py --notices target/rpm/THIRD-PARTY-NOTICES
+tar -C target/rpm -czf wisp-vendor-0.1.0.tar.gz vendor .cargo THIRD-PARTY-NOTICES
+```
+
+### Continuous integration
+
+Every PR checks locked SPDX expressions and required notices with `python3 scripts/check-licenses.py`. The audit permits the additional JPEG and font terms only for the reviewed versions of `jpeg-encoder` and `epaint_default_fonts`. Main pushes, `v*` tags and manual runs also build and smoke-test on Ubuntu 22.04, Debian trixie, Fedora 41 and Arch Linux.
 
 CI runs `cargo fmt`, `cargo clippy`, and `cargo test --locked --workspace` automatically on pushes and pull requests via [GitHub Actions](.github/workflows/ci.yml) — executing inside a [Daytona](https://daytona.io) sandbox when `DAYTONA_API_KEY` is configured and falling back to a `rust:1-trixie` container job on fork PRs. You can also run the Daytona CI script locally with `uv run --python 3.12 --with "daytona[v0-sdk]" python scripts/ci-daytona.py`.
 
