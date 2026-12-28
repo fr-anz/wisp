@@ -104,23 +104,43 @@ fn launch(qs: impl Fn(&[&str]) -> std::io::Result<Output>, reload: bool) -> Resu
     Ok("HUD launched".into())
 }
 
+/// Whether Wisp is in the middle of something the user may want to stop.
+pub fn working() -> bool {
+    crate::backend::cli(&["status"]).is_ok_and(|status| active(&status))
+}
+
+fn active(status: &str) -> bool {
+    let line = status.lines().next().unwrap_or_default();
+    ["Wisp busy", "Wisp listening"]
+        .iter()
+        .any(|state| line.starts_with(state))
+}
+
+pub fn close_hud() -> Result<()> {
+    overlay()?(&["kill"])?;
+    Ok(())
+}
+
 pub fn hud(reload: bool) -> Result<String> {
+    launch(overlay()?, reload)
+}
+
+/// Runs Quickshell on the installed overlay, or on the one in a source checkout.
+fn overlay() -> Result<impl Fn(&[&str]) -> std::io::Result<Output>> {
     let exe = std::env::current_exe()?;
     let installed = Path::new("/usr/share/wisp/overlay.qml");
-    let local;
     let path = if installed.is_file() {
-        installed
+        installed.to_path_buf()
     } else {
         let target = exe
             .ancestors()
             .nth(2)
             .filter(|p| p.ends_with("target"))
             .context("Install the Wisp HUD")?;
-        local = target
+        target
             .parent()
             .context("Missing project root")?
-            .join("ui/overlay.qml");
-        &local
+            .join("ui/overlay.qml")
     };
     ensure!(path.exists(), "Wisp overlay.qml is missing");
     // The HUD runs `wisp`, which a launcher's PATH may lack in a source checkout.
@@ -129,22 +149,32 @@ pub fn hud(reload: bool) -> Result<String> {
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
     let search = std::env::join_paths(dirs)?;
-    launch(
-        |args| {
-            helper("qs")
-                .arg("-p")
-                .arg(path)
-                .args(args)
-                .env("PATH", &search)
-                .output()
-        },
-        reload,
-    )
+    Ok(move |args: &[&str]| {
+        helper("qs")
+            .arg("-p")
+            .arg(&path)
+            .args(args)
+            .env("PATH", &search)
+            .output()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mascot_stays_while_wisp_works() {
+        for (status, stays) in [
+            ("Wisp idle\nChatGPT busy", false),
+            ("Wisp busy\nProvider busy", true),
+            ("Wisp listening\n", true),
+            ("Wisp capture failed · release for details", false),
+            ("", false),
+        ] {
+            assert_eq!(active(status), stays, "{status}");
+        }
+    }
 
     #[test]
     fn opening_keeps_a_running_hud_and_reports_failures() {
