@@ -13,7 +13,7 @@ use engine::Engine;
 use std::{
     env, fs,
     os::unix::fs::{FileTypeExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::{
@@ -29,6 +29,22 @@ use wisp_protocol::{
 };
 
 pub use linux::gnome::{GnomeShellProbe, probe_gnome_shell};
+
+pub fn run_stt_worker(model_dir: &Path, ort_lib: &Path) -> Result<()> {
+    voice::Stt::run_worker(model_dir, ort_lib)
+}
+
+pub fn stt_worker_args<'a>(args: &[&'a str]) -> Result<Option<(&'a Path, &'a Path)>> {
+    match args {
+        ["--internal-stt-worker", dir, lib] if !dir.is_empty() && !lib.is_empty() => {
+            Ok(Some((Path::new(*dir), Path::new(*lib))))
+        }
+        ["--internal-stt-worker", ..] => {
+            anyhow::bail!("Expected --internal-stt-worker MODEL_DIR ORT_LIBRARY")
+        }
+        _ => Ok(None),
+    }
+}
 
 pub async fn run_atspi_worker(doctor: bool) -> Result<()> {
     linux::atspi::run_worker(doctor).await

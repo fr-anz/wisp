@@ -96,10 +96,12 @@ Install PipeWire’s `pw-record` for capture and `pw-play` for feedback. For loc
 
 | Recognizer | Requirements | Install | Verify |
 | --- | --- | --- | --- |
-| Parakeet-TDT v3 INT8 + Silero VAD | `uv` or Python 3.12/3.13 with venv and pip | `wisp models install-parakeet` | `wisp models verify-parakeet` |
+| Parakeet-TDT v3 INT8 + Silero VAD | `tar` for ONNX Runtime 1.23.2 (installed automatically) | `wisp models install-parakeet` | `wisp models verify-parakeet` |
 | Whisper Tiny English + Silero VAD | `whisper-cli` on the daemon’s `PATH` | `wisp models install` | `wisp models verify` |
 
-Run `wisp stt` to inspect availability. The default `wisp stt auto` prefers Parakeet when its files and Python runtime pass checks, otherwise it tries Whisper. Pin a recognizer with `wisp stt parakeet` or `wisp stt whisper`. Parakeet keeps a local CPU worker warm between turns.
+Run `wisp stt` to inspect availability. The default `wisp stt auto` prefers Parakeet when its models and ONNX Runtime pass verification. Otherwise it tries Whisper. Pin a recognizer with `wisp stt parakeet` or `wisp stt whisper`.
+
+**Upgrading Parakeet?** Rerun `wisp models install-parakeet` to install the SHA-256-verified runtime. Wisp reuses verified models without downloading them again. The crash-isolated Rust worker streams PCM directly for transcription and unloads automatically when idle.
 
 Run `wisp mic` to list inputs with `pactl`. Select one with `wisp mic SOURCE` or follow the system input with `wisp mic default`. The change takes effect on the next recording without changing the desktop default.
 

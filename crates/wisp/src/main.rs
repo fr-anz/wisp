@@ -146,6 +146,9 @@ async fn check_atspi() -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Some((dir, lib)) = wispd::stt_worker_args(&words)? {
+        return wispd::run_stt_worker(dir, lib);
+    }
     if let Some(doctor) = wispd::atspi_worker_args(&words)? {
         return wispd::start_atspi_worker(doctor);
     }
@@ -503,6 +506,27 @@ mod tests {
 
     #[test]
     fn internal_worker_flags_are_exclusive() {
+        let stt = "--internal-stt-worker";
+        assert_eq!(
+            wispd::stt_worker_args(&[stt, "models", "/lib/ort"]).unwrap(),
+            Some((
+                std::path::Path::new("models"),
+                std::path::Path::new("/lib/ort")
+            ))
+        );
+        assert_eq!(wispd::stt_worker_args(&["daemon"]).unwrap(), None);
+        for words in [
+            &[stt][..],
+            &[stt, "models"],
+            &[stt, "", "lib"],
+            &[stt, "models", "lib", "extra"],
+        ] {
+            assert!(wispd::stt_worker_args(words).is_err());
+            assert!(
+                parse_request(&words.iter().copied().map(String::from).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
         let worker = "--internal-atspi-worker";
         assert_eq!(wispd::atspi_worker_args(&[worker]).unwrap(), Some(false));
         assert_eq!(

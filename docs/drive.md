@@ -15,7 +15,9 @@ wisp reset
 
 ## Voice and memory
 
-After [local audio setup](m4.md), press your talk shortcut once and speak. Silence ends recording automatically. Press again during recording to submit early or during execution to interrupt and redirect. For push-to-talk, tap `wisp ptt` once to record and again to submit, or bind `wisp listen` and `wisp release` separately. Live waits for feedback and listens again. Say “stop” during capture or press Ctrl-C to exit live.
+After [local audio setup](m4.md), press your talk shortcut once and speak. Silence ends recording automatically. Press again during recording to submit early or during execution to interrupt and redirect. For push-to-talk, tap `wisp ptt` once to record and again to submit, or bind `wisp listen` and `wisp release` separately. Local Live waits for feedback and listens again. Say “stop” while listening to exit local Live. Use `wisp stop` or Ctrl-C in either Live mode.
+
+With Parakeet selected, Wisp streams microphone PCM to a separate Rust worker for local speech detection and transcription. It writes no temporary WAV files and unloads the models when idle. Duplex Live bypasses the worker and streams audio and desktop images to the configured endpoint.
 
 The daemon keeps up to eight recent turns in memory, including short goals, summaries, status and action counts. Reset cancels work and clears memory. Logout and daemon exit also clear it.
 
