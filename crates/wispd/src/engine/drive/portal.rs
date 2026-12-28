@@ -1,0 +1,570 @@
+//! GNOME capture and input through one xdg-desktop-portal RemoteDesktop session,
+//! run by an isolated Python helper. The session lives only while a Stream,
+//! Mouse or Keyboard holds a lease, so GNOME's sharing indicator stays truthful.
+//! Nothing here blocks: input is queued for the helper, and every wait is async,
+//! so Stop never waits on the portal or a stalled helper.
+use super::wayland::{Frame, Slot, downscale, scaled_size};
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::{BufReader, Read, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
+
+const CONSENT: &str = "GNOME's \"Remote Desktop\" dialog got no answer within 90 s. \
+It may be hidden behind other windows. Choose Share and turn on Allow Remote Interaction.";
+const DEVICES: &str = "GNOME's \"Remote Desktop\" dialog was approved without Allow Remote \
+Interaction. Try again, and in that dialog (it may open behind other windows) turn on \
+Allow Remote Interaction.";
+const DENIED: &str = "Screen sharing was declined in GNOME's \"Remote Desktop\" dialog.";
+const CLOSED: &str = "Screen sharing was stopped from GNOME's top bar.";
+const EXITED: &str = "GNOME remote desktop helper exited";
+const MAX_JSON: usize = 65_536;
+const MAX_PAYLOAD: usize = 80_000_000;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Phase {
+    Starting,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Message {
+    Started {
+        token: String,
+    },
+    Failed {
+        code: String,
+        detail: Option<String>,
+    },
+    Frame {
+        width: u32,
+        height: u32,
+        time: u64,
+    },
+    Keep(u64),
+    Done {
+        id: u64,
+        error: Option<String>,
+    },
+    Closed,
+}
+
+/// `<u32 LE json length><u32 LE payload length><json><payload>`; `None` at a clean end.
+fn read_message(reader: &mut impl Read) -> Result<Option<(Message, Vec<u8>)>> {
+    let mut header = [0; 8];
+    let mut filled = 0;
+    while filled < header.len() {
+        match reader.read(&mut header[filled..])? {
+            0 if filled == 0 => return Ok(None),
+            0 => bail!("Truncated message from the GNOME helper"),
+            n => filled += n,
+        }
+    }
+    let json_len = u32::from_le_bytes(header[..4].try_into()?) as usize;
+    let payload_len = u32::from_le_bytes(header[4..].try_into()?) as usize;
+    if json_len > MAX_JSON || payload_len > MAX_PAYLOAD {
+        bail!("Oversized message from the GNOME helper");
+    }
+    let mut json = vec![0; json_len];
+    let mut payload = vec![0; payload_len];
+    reader
+        .read_exact(&mut json)
+        .and_then(|()| reader.read_exact(&mut payload))
+        .context("Truncated message from the GNOME helper")?;
+    let message = serde_json::from_slice(&json).context("Invalid message from the GNOME helper")?;
+    Ok(Some((message, payload)))
+}
+
+/// Convert a CLOCK_MONOTONIC stamp, never later than the stamp itself.
+fn instant(ns: u64) -> Instant {
+    let now = Instant::now();
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let clock = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
+    now.checked_sub(Duration::from_nanos(clock.saturating_sub(ns)))
+        .unwrap_or(now)
+}
+
+static CURRENT: Mutex<Weak<Session>> = Mutex::new(Weak::new());
+static STOPPED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+
+/// Changes when the user ends a held session with GNOME's stop button.
+pub fn stopped() -> watch::Receiver<u64> {
+    STOPPED.subscribe()
+}
+
+fn token_path() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(state.join("wisp/gnome-portal-token"))
+}
+
+fn save_token(path: &PathBuf, token: &str) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = path.parent().context("Missing state directory")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    // NamedTempFile is created with mode 0600 and replaces the token atomically.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(token.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
+struct Shared {
+    phase: watch::Sender<Phase>,
+    frames: watch::Sender<Slot>,
+    waiters: Mutex<HashMap<u64, oneshot::Sender<Result<(), String>>>>,
+    child: Mutex<Child>,
+    released: AtomicBool,
+    token: Option<PathBuf>,
+}
+
+impl Shared {
+    fn fail(&self, reason: &str) {
+        self.phase.send_if_modified(|phase| {
+            let first = !matches!(phase, Phase::Failed(_));
+            if first {
+                *phase = Phase::Failed(reason.into());
+            }
+            first
+        });
+        let reason = match &*self.phase.borrow() {
+            Phase::Failed(reason) => reason.clone(),
+            _ => reason.into(),
+        };
+        self.frames.send_replace(Some(Err(reason.clone())));
+        for (_, waiter) in self.waiters.lock().unwrap().drain() {
+            let _ = waiter.send(Err(reason.clone()));
+        }
+    }
+
+    fn kill(&self) {
+        let _ = self.child.lock().unwrap().kill();
+    }
+
+    fn handle(&self, message: Message, payload: Vec<u8>) -> Result<()> {
+        match message {
+            Message::Started { token } => {
+                if let Some(path) = &self.token
+                    && !token.is_empty()
+                {
+                    save_token(path, &token).context("Cannot save the GNOME restore token")?;
+                }
+                self.phase.send_replace(Phase::Ready);
+            }
+            Message::Failed { code, detail } => {
+                let detail = detail.unwrap_or_default();
+                let reason = match code.as_str() {
+                    "timeout" => CONSENT.into(),
+                    "denied" => DENIED.into(),
+                    "devices" => {
+                        // The remembered grant lacks input, so ask again next time.
+                        if let Some(path) = &self.token {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        DEVICES.into()
+                    }
+                    "missing" => format!(
+                        "GNOME desktop control needs PyGObject and GStreamer with its PipeWire plugin ({detail})"
+                    ),
+                    _ => format!("GNOME remote desktop failed ({code} {detail})"),
+                };
+                self.fail(&reason);
+            }
+            Message::Frame {
+                width,
+                height,
+                time,
+            } => {
+                if !(1..=8192).contains(&width)
+                    || !(1..=8192).contains(&height)
+                    || payload.len() != (width * height * 4) as usize
+                {
+                    bail!("Invalid frame from the GNOME helper");
+                }
+                let (w, h) = scaled_size(width, height);
+                self.frames.send_replace(Some(Ok(Arc::new(Frame {
+                    size: (w, h),
+                    rgb: downscale(&payload, width, height, w, h, false),
+                    started: instant(time),
+                }))));
+            }
+            Message::Keep(time) => {
+                let started = instant(time);
+                self.frames.send_if_modified(|slot| match slot {
+                    Some(Ok(frame)) if started > frame.started => {
+                        *frame = Arc::new(Frame {
+                            size: frame.size,
+                            rgb: frame.rgb.clone(),
+                            started,
+                        });
+                        true
+                    }
+                    _ => false,
+                });
+            }
+            Message::Done { id, error } => {
+                if let Some(waiter) = self.waiters.lock().unwrap().remove(&id) {
+                    let _ = waiter.send(error.map_or(Ok(()), Err));
+                }
+            }
+            Message::Closed => {
+                if !self.released.load(Ordering::SeqCst) {
+                    STOPPED.send_modify(|n| *n += 1);
+                }
+                self.fail(CLOSED);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_commands(mut stdin: ChildStdin, mut commands: mpsc::UnboundedReceiver<Vec<u8>>) {
+    while let Some(line) = commands.blocking_recv() {
+        if stdin.write_all(&line).is_err() {
+            return;
+        }
+    }
+}
+
+fn read_replies(stdout: ChildStdout, shared: &Shared) {
+    let mut reader = BufReader::with_capacity(1 << 20, stdout);
+    let reason = loop {
+        match read_message(&mut reader) {
+            Ok(Some((message, payload))) => {
+                if let Err(error) = shared.handle(message, payload) {
+                    shared.kill();
+                    break error.to_string();
+                }
+            }
+            Ok(None) => break EXITED.into(),
+            Err(error) => {
+                shared.kill();
+                break error.to_string();
+            }
+        }
+    };
+    shared.fail(&reason);
+}
+
+struct Session {
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedSender<Vec<u8>>,
+    ids: AtomicU64,
+}
+
+impl Session {
+    fn spawn(script: &str, token: Option<PathBuf>) -> Result<Arc<Self>> {
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Cannot start the GNOME remote desktop helper")?;
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let saved = token
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let shared = Arc::new(Shared {
+            phase: watch::channel(Phase::Starting).0,
+            frames: watch::channel(None).0,
+            waiters: Mutex::default(),
+            child: Mutex::new(child),
+            released: AtomicBool::new(false),
+            token,
+        });
+        let (commands, queue) = mpsc::unbounded_channel();
+        let session = Arc::new(Self {
+            shared: shared.clone(),
+            commands,
+            ids: AtomicU64::new(0),
+        });
+        session.send(json!({"op": "start", "token": saved.trim()}));
+        std::thread::spawn(move || write_commands(stdin, queue));
+        std::thread::spawn(move || read_replies(stdout, &shared));
+        Ok(session)
+    }
+
+    fn send(&self, command: Value) {
+        let mut line = command.to_string().into_bytes();
+        line.push(b'\n');
+        // A failed session reports its reason through `ready` and `sync`.
+        let _ = self.commands.send(line);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Dropping the queue ends the helper's input after anything already
+        // queued, such as a button release. It then closes the portal session.
+        // A helper that does not exit promptly is killed, which also ends the
+        // session and makes GNOME release any input it still holds.
+        self.shared.released.store(true, Ordering::SeqCst);
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if !matches!(shared.child.lock().unwrap().try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut child = shared.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct Lease(Arc<Session>);
+
+impl Lease {
+    pub fn acquire() -> Result<Self> {
+        let mut current = CURRENT.lock().unwrap();
+        if let Some(session) = current.upgrade()
+            && !matches!(*session.shared.phase.borrow(), Phase::Failed(_))
+        {
+            return Ok(Self(session));
+        }
+        let session = Session::spawn(include_str!("portal.py"), token_path())?;
+        *current = Arc::downgrade(&session);
+        Ok(Self(session))
+    }
+
+    pub fn frames(&self) -> watch::Receiver<Slot> {
+        self.0.shared.frames.subscribe()
+    }
+
+    /// Waits for the first-time dialog, which the helper bounds to 90 s.
+    pub async fn ready(&self) -> Result<()> {
+        let mut phase = self.0.shared.phase.subscribe();
+        let phase = timeout(
+            Duration::from_secs(95),
+            phase.wait_for(|p| *p != Phase::Starting),
+        )
+        .await
+        .context(CONSENT)??;
+        match &*phase {
+            Phase::Failed(reason) => bail!("{reason}"),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn send(&self, command: Value) {
+        self.0.send(command);
+    }
+
+    /// Resolves once the helper has sent everything queued before it.
+    pub async fn sync(&self) -> Result<()> {
+        self.ready().await?;
+        let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.0.shared.waiters.lock().unwrap().insert(id, tx);
+        if let Phase::Failed(reason) = &*self.0.shared.phase.borrow() {
+            bail!("{reason}");
+        }
+        self.0.send(json!({"op": "sync", "id": id}));
+        match timeout(Duration::from_secs(10), rx).await {
+            Err(_) => bail!("GNOME remote desktop helper stopped responding"),
+            Ok(Err(_)) => bail!(EXITED),
+            Ok(Ok(Err(error))) => match &*self.0.shared.phase.borrow() {
+                Phase::Failed(reason) => bail!("{reason}"),
+                _ => bail!("GNOME rejected desktop input ({error})"),
+            },
+            Ok(Ok(Ok(()))) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    fn message(json: &str, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = (json.len() as u32).to_le_bytes().to_vec();
+        bytes.extend((payload.len() as u32).to_le_bytes());
+        bytes.extend(json.as_bytes());
+        bytes.extend(payload);
+        bytes
+    }
+
+    #[test]
+    fn framing_rejects_truncated_and_oversized_messages() {
+        let mut stream = message(
+            r#"{"frame":{"width":1,"height":1,"time":5}}"#,
+            &[1, 2, 3, 4],
+        );
+        stream.extend(message(r#"{"closed":null}"#, &[]));
+        stream.extend(message(r#"{"done":{"id":3,"error":null}}"#, &[]));
+        let mut reader = stream.as_slice();
+        assert_eq!(
+            read_message(&mut reader).unwrap().unwrap(),
+            (
+                Message::Frame {
+                    width: 1,
+                    height: 1,
+                    time: 5
+                },
+                vec![1, 2, 3, 4]
+            )
+        );
+        assert_eq!(
+            read_message(&mut reader).unwrap().unwrap().0,
+            Message::Closed
+        );
+        assert_eq!(
+            read_message(&mut reader).unwrap().unwrap().0,
+            Message::Done { id: 3, error: None }
+        );
+        assert!(read_message(&mut reader).unwrap().is_none());
+
+        let whole = message(r#"{"keep":9}"#, &[7; 16]);
+        for cut in [3, 8, 12, whole.len() - 1] {
+            let error = read_message(&mut &whole[..cut]).unwrap_err();
+            assert!(error.to_string().contains("Truncated"), "{cut}: {error}");
+        }
+        let mut huge = ((MAX_JSON + 1) as u32).to_le_bytes().to_vec();
+        huge.extend(0u32.to_le_bytes());
+        assert!(
+            read_message(&mut huge.as_slice())
+                .unwrap_err()
+                .to_string()
+                .contains("Oversized")
+        );
+        let mut huge = 2u32.to_le_bytes().to_vec();
+        huge.extend(((MAX_PAYLOAD + 1) as u32).to_le_bytes());
+        assert!(
+            read_message(&mut huge.as_slice())
+                .unwrap_err()
+                .to_string()
+                .contains("Oversized")
+        );
+        assert!(read_message(&mut message("[1]", &[]).as_slice()).is_err());
+    }
+
+    /// A Python stand-in for the helper. It records every command it receives.
+    pub(in super::super) fn fake(body: &str, log: &std::path::Path) -> Lease {
+        let script = format!(
+            r#"
+import json, struct, sys, time
+def send(m, p=b""):
+    d = json.dumps(m).encode()
+    sys.stdout.buffer.write(struct.pack("<II", len(d), len(p)) + d + p); sys.stdout.buffer.flush()
+log = open({log:?}, "a", buffering=1)
+{body}
+"#
+        );
+        Lease(Session::spawn(&script, None).unwrap())
+    }
+
+    #[tokio::test]
+    async fn frames_and_keepalives_never_claim_newer_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = fake(
+            r#"
+sys.stdin.readline()
+send({"started": {"token": ""}})
+now = time.monotonic_ns()
+send({"frame": {"width": 2, "height": 1, "time": now - 50_000_000}}, bytes([0, 0, 255, 0] * 2))
+send({"keep": now - 80_000_000})
+time.sleep(0.05)
+send({"keep": time.monotonic_ns()})
+sys.stdin.readline()
+"#,
+            &dir.path().join("log"),
+        );
+        let mut frames = lease.frames();
+        lease.ready().await.unwrap();
+        let first = frames
+            .wait_for(|slot| matches!(slot, Some(Ok(_))))
+            .await
+            .unwrap()
+            .clone()
+            .unwrap()
+            .unwrap();
+        assert_eq!((first.size, &first.rgb[..3]), ((2, 1), &[255, 0, 0][..]));
+        assert!(first.started <= Instant::now() - Duration::from_millis(50));
+        frames.mark_unchanged();
+        // An older keepalive must not move the stamp; the newer one does.
+        frames.changed().await.unwrap();
+        let kept = frames.borrow().clone().unwrap().unwrap();
+        assert!(kept.started > first.started && kept.rgb == first.rgb);
+    }
+
+    #[tokio::test]
+    async fn sync_reports_errors_failures_and_a_dead_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let lease = fake(
+            r#"
+for line in sys.stdin:
+    op = json.loads(line)
+    if op["op"] == "start": send({"started": {"token": ""}})
+    if op["op"] == "sync" and op["id"] < 2: send({"done": {"id": op["id"], "error": "bad" if op["id"] else None}})
+    if op["op"] == "sync" and op["id"] == 2: send({"failed": {"code": "denied"}})
+"#,
+            &log,
+        );
+        lease.sync().await.unwrap();
+        assert!(lease.sync().await.unwrap_err().to_string().contains("bad"));
+        assert_eq!(lease.sync().await.unwrap_err().to_string(), DENIED);
+        assert_eq!(lease.ready().await.unwrap_err().to_string(), DENIED);
+
+        let dead = fake("sys.exit(0)", &log);
+        assert_eq!(dead.ready().await.unwrap_err().to_string(), EXITED);
+        let liar = fake(
+            r#"send({"frame": {"width": 2, "height": 2, "time": 0}}, b"\0" * 4); time.sleep(30)"#,
+            &log,
+        );
+        assert!(
+            liar.ready()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid frame")
+        );
+    }
+
+    #[test]
+    fn restore_token_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/wisp/gnome-portal-token");
+        save_token(&path, "secret").unwrap();
+        save_token(&path, "newer").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            path.parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+}

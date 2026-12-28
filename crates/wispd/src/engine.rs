@@ -434,9 +434,15 @@ impl Engine {
             epoch,
             armed: hud,
         };
+        let mut sharing = drive::sharing_stopped();
         let result = tokio::select! {
             biased;
             _=rx.changed()=>bail!("Cancelled"),
+            _=sharing.changed()=>{
+                // GNOME's stop button ends the task the same way `wisp stop` does.
+                self.invalidate(&mut self.state.lock().unwrap());
+                bail!("Stopped from GNOME's screen sharing indicator")
+            }
             result=self.run(command,epoch,delay_secs)=>result,
         };
         cleanup.armed = false;

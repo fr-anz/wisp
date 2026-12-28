@@ -21,6 +21,8 @@ def bounds(node, frame, layout, output):
             return None
         if layout.get("tile_pos_in_workspace_view") and layout["window_size"] == [outer.width, outer.height]:
             x, y = [a+b for a, b in zip(layout["tile_pos_in_workspace_view"], layout["window_offset_in_tile"])]
+        elif layout.get("buffer_size") == [outer.width, outer.height]:
+            x, y = layout["buffer_pos"]
         elif outer.x or outer.y:
             x, y = outer.x - output["x"], outer.y - output["y"]
         else:

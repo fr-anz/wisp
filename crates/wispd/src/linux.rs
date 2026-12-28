@@ -1,8 +1,10 @@
 pub mod atspi;
-pub mod niri;
+pub mod desktop;
+mod gnome;
+mod niri;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use desktop::Desktop;
 use std::{
     env,
     os::unix::fs::{FileTypeExt, PermissionsExt},
@@ -12,10 +14,6 @@ use std::{
 };
 use tokio::{process::Command, time::timeout};
 
-#[derive(Deserialize, PartialEq)]
-struct Window {
-    id: u64,
-}
 pub fn tool(name: &str) -> bool {
     env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
         p.join(name)
@@ -32,16 +30,6 @@ fn process(program: &str, args: &[&str]) -> Command {
     cmd
 }
 pub(crate) async fn query(program: &str, args: &[&str]) -> Result<String> {
-    if program == "niri"
-        && let ["msg", "-j", command] = args
-        && let Ok(data) = niri::read(command).await
-    {
-        return Ok(data);
-    }
-    query_process(program, args).await
-}
-
-async fn query_process(program: &str, args: &[&str]) -> Result<String> {
     let out = timeout(Duration::from_secs(2), process(program, args).output())
         .await
         .with_context(|| format!("{program} timed out"))?
@@ -53,11 +41,7 @@ async fn query_process(program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 pub async fn focus_id() -> Option<u64> {
-    focused().await.ok().map(|w| w.id)
-}
-async fn focused() -> Result<Window> {
-    let data = query("niri", &["msg", "-j", "focused-window"]).await?;
-    serde_json::from_str::<Option<Window>>(&data)?.context("No focused window")
+    desktop::focus_id().await
 }
 pub(crate) fn application(name: &str) -> Result<&'static [&'static str]> {
     Ok(match name {
@@ -148,24 +132,39 @@ pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
     )
 }
 pub fn capabilities() -> String {
-    let missing: Vec<_> = ["niri", "wtype", "gio"]
-        .into_iter()
-        .filter(|name| !tool(name))
-        .collect();
-    format!(
-        "Desktop control\nNiri socket: {} · Missing tools: {}",
-        if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
-            .metadata()
-            .is_ok_and(|m| m.file_type().is_socket()))
-        {
-            "present"
-        } else {
-            "missing"
-        },
-        if missing.is_empty() {
-            "none".into()
-        } else {
-            missing.join(", ")
-        }
-    )
+    let desktop = Desktop::current();
+    let tools: &[&str] = match desktop {
+        Desktop::Niri => &["niri", "wtype", "gio"],
+        Desktop::Gnome => &["busctl", "gio", "python3"],
+    };
+    let missing: Vec<_> = tools.iter().copied().filter(|name| !tool(name)).collect();
+    let missing = if missing.is_empty() {
+        "none".into()
+    } else {
+        missing.join(", ")
+    };
+    match desktop {
+        Desktop::Niri => format!(
+            "Desktop control\nNiri socket: {} · Missing tools: {missing}",
+            if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
+                .metadata()
+                .is_ok_and(|m| m.file_type().is_socket()))
+            {
+                "present"
+            } else {
+                "missing"
+            },
+        ),
+        Desktop::Gnome => format!(
+            "Desktop control\nGNOME Shell extension: {} · Screen and input: GNOME Remote Desktop portal · Missing tools: {missing}",
+            if data_dirs().iter().any(|d| {
+                d.join("gnome-shell/extensions/wisp@fr-anz.github.io/metadata.json")
+                    .is_file()
+            }) {
+                "installed"
+            } else {
+                "missing (run `wisp gnome install`, then log out and back in)"
+            },
+        ),
+    }
 }

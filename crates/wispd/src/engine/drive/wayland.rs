@@ -1,4 +1,7 @@
-//! Single-output wlr capture. A watch slot overwrites queued frames even during inference.
+//! Single-output capture and input: wlr protocols on Niri, the portal on GNOME.
+//! A watch slot overwrites queued frames even during inference.
+use super::portal::Lease;
+use crate::linux::desktop::Desktop;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::{
@@ -237,19 +240,32 @@ fn jpeg(rgb: &[u8], (w, h): (u32, u32), quality: u8) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-type Slot = Option<Result<Arc<Frame>, String>>;
+pub(super) type Slot = Option<Result<Arc<Frame>, String>>;
+enum Source {
+    Wlr(std::os::unix::net::UnixStream),
+    Portal(Lease),
+}
 pub struct Stream {
     frames: watch::Receiver<Slot>,
-    socket: std::os::unix::net::UnixStream,
+    source: Source,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
         // Interrupt a blocked dispatch if the output sleeps during capture.
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        if let Source::Wlr(socket) = &self.source {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 impl Stream {
     pub fn start(flip_y: bool) -> Result<Self> {
+        if Desktop::current() == Desktop::Gnome {
+            let lease = Lease::acquire()?;
+            return Ok(Self {
+                frames: lease.frames(),
+                source: Source::Portal(lease),
+            });
+        }
         let conn = Connection::connect_to_env()?;
         let socket = std::os::unix::net::UnixStream::from(conn.as_fd().try_clone_to_owned()?);
         let (tx, rx) = watch::channel(None);
@@ -258,7 +274,10 @@ impl Stream {
                 let _ = tx.send(Some(Err(e.to_string())));
             }
         });
-        Ok(Self { frames: rx, socket })
+        Ok(Self {
+            frames: rx,
+            source: Source::Wlr(socket),
+        })
     }
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.frames.borrow().as_ref()?.as_ref().ok().cloned()
@@ -297,8 +316,12 @@ impl Stream {
         }
     }
 
+    /// Pixels known current at or after the call. Never an older frame.
     pub async fn fresh(&mut self) -> Result<Arc<Frame>> {
         let after = Instant::now();
+        if let Source::Portal(lease) = &self.source {
+            lease.ready().await?;
+        }
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 self.frames.changed().await.context("Capture closed")?;
@@ -313,7 +336,7 @@ impl Stream {
         .context("No fresh desktop frame")?
     }
 }
-fn scaled_size(w: u32, h: u32) -> (u32, u32) {
+pub(super) fn scaled_size(w: u32, h: u32) -> (u32, u32) {
     if w <= 1280 && h <= 800 {
         (w, h)
     } else if w * 800 >= h * 1280 {
@@ -331,7 +354,14 @@ fn overlaps(index: u32, src: u32, dst: u32) -> impl Iterator<Item = (u32, u32)> 
     (start / dst..end.div_ceil(dst)).map(move |i| (i, end.min((i + 1) * dst) - start.max(i * dst)))
 }
 
-fn downscale(raw: &[u8], w: u32, h: u32, width: u32, height: u32, flip_y: bool) -> Vec<u8> {
+pub(super) fn downscale(
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    width: u32,
+    height: u32,
+    flip_y: bool,
+) -> Vec<u8> {
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
     if (w, h) == (width, height) {
         for y in 0..h {
@@ -445,13 +475,29 @@ delegate_noop!(State: ignore WlSeat);
 delegate_noop!(State: ignore KeyboardManager);
 delegate_noop!(State: ignore VirtualKeyboard);
 
-pub struct Keyboard {
-    device: VirtualKeyboard,
-    conn: Connection,
+pub struct Keyboard(Typist);
+enum Typist {
+    Wlr {
+        device: VirtualKeyboard,
+        conn: Connection,
+    },
+    Portal(Lease),
 }
 
 impl Keyboard {
+    /// GNOME types through keysyms, and mutter silently drops any keysym missing
+    /// from the active keymap. Refuse such text before typing any of it.
+    pub fn check_text(text: &str) -> Result<()> {
+        if Desktop::current() == Desktop::Gnome {
+            ascii_keysyms(text)?;
+        }
+        Ok(())
+    }
+
     pub fn open() -> Result<Self> {
+        if Desktop::current() == Desktop::Gnome {
+            return Ok(Self(Typist::Portal(Lease::acquire()?)));
+        }
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<State>(&conn)?;
         let q = &queue.handle();
@@ -462,7 +508,7 @@ impl Keyboard {
         let device = manager.create_virtual_keyboard(&seat, q, ());
         conn.roundtrip()
             .context("Compositor rejected virtual keyboard")?;
-        Ok(Self { device, conn })
+        Ok(Self(Typist::Wlr { device, conn }))
     }
 
     pub fn type_text(&self, text: &str) -> Result<()> {
@@ -470,6 +516,10 @@ impl Keyboard {
             !text.chars().any(char::is_control),
             "Control character in text"
         );
+        if let Typist::Portal(lease) = &self.0 {
+            lease.send(serde_json::json!({"op": "text", "keys": ascii_keysyms(text)?}));
+            return Ok(());
+        }
         let mut chars = text.chars().peekable();
         while chars.peek().is_some() {
             // XKB codes 9..=255 correspond to evdev keys 1..=247.
@@ -494,10 +544,31 @@ impl Keyboard {
 
     pub fn key_combo(&self, combo: &str) -> Result<()> {
         let (symbol, mask) = combo_symbol(combo)?;
+        if let Typist::Portal(lease) = &self.0 {
+            let mut keys: Vec<u32> = [(1, 0xffe1), (4, 0xffe3), (8, 0xffe9), (64, 0xffeb)]
+                .into_iter()
+                .filter(|(bit, _)| mask & bit != 0)
+                .map(|(_, keysym)| keysym)
+                .collect();
+            keys.push(keysym(symbol)?);
+            lease.send(serde_json::json!({"op": "keys", "keys": keys}));
+            return Ok(());
+        }
         self.send(&[symbol.to_owned()], &[1], mask)
     }
 
+    /// Resolves once every queued key has reached the compositor.
+    pub async fn finish(&self) -> Result<()> {
+        match &self.0 {
+            Typist::Wlr { .. } => Ok(()),
+            Typist::Portal(lease) => lease.sync().await,
+        }
+    }
+
     fn send(&self, symbols: &[String], keys: &[u32], mask: u32) -> Result<()> {
+        let Typist::Wlr { device, conn } = &self.0 else {
+            bail!("Not a Wayland virtual keyboard");
+        };
         let mut map = String::from("xkb_keymap { xkb_keycodes \"wisp\" { minimum=8; maximum=255;");
         for i in 0..symbols.len() {
             map.push_str(&format!("<K{i}>={};", i + 9));
@@ -514,19 +585,57 @@ impl Keyboard {
         map.push_str("}; };\0");
         let file = File::from(memfd_create("wisp-keymap", MemfdFlags::CLOEXEC)?);
         file.write_all_at(map.as_bytes(), 0)?;
-        self.device.keymap(1, file.as_fd(), map.len() as u32);
-        self.device.modifiers(mask, 0, 0, 0);
+        device.keymap(1, file.as_fd(), map.len() as u32);
+        device.modifiers(mask, 0, 0, 0);
         for &code in keys {
             let time = Mouse::time();
-            self.device.key(time, code, 1);
-            self.device.key(time, code, 0);
+            device.key(time, code, 1);
+            device.key(time, code, 0);
         }
-        self.device.modifiers(0, 0, 0, 0);
-        self.conn
-            .roundtrip()
+        device.modifiers(0, 0, 0, 0);
+        conn.roundtrip()
             .context("Virtual keyboard dispatch failed")?;
         Ok(())
     }
+}
+
+fn ascii_keysyms(text: &str) -> Result<Vec<u32>> {
+    // Printable ASCII keysyms equal their code points.
+    text.chars()
+        .map(|c| match c {
+            ' '..='~' => Ok(c as u32),
+            _ => bail!(
+                "GNOME can only type plain ASCII. Retype the text using ASCII characters only."
+            ),
+        })
+        .collect()
+}
+
+fn keysym(symbol: &str) -> Result<u32> {
+    Ok(match symbol {
+        "space" => 0x20,
+        "ISO_Left_Tab" => 0xfe20,
+        "BackSpace" => 0xff08,
+        "Tab" => 0xff09,
+        "Return" => 0xff0d,
+        "Escape" => 0xff1b,
+        "Home" => 0xff50,
+        "Left" => 0xff51,
+        "Up" => 0xff52,
+        "Right" => 0xff53,
+        "Down" => 0xff54,
+        "Page_Up" => 0xff55,
+        "Page_Down" => 0xff56,
+        "End" => 0xff57,
+        "Delete" => 0xffff,
+        _ => match symbol.strip_prefix('F').map(str::parse::<u32>) {
+            Some(Ok(n @ 1..=12)) => 0xffbe + n - 1,
+            _ => match symbol.as_bytes() {
+                [c] if c.is_ascii_alphanumeric() => u32::from(*c),
+                _ => bail!("Unsupported virtual key"),
+            },
+        },
+    })
 }
 
 // Only emit known XKB names into the keymap. Modifier bits follow XKB core order.
@@ -555,12 +664,16 @@ fn combo_symbol(combo: &str) -> Result<(&str, u32)> {
     Ok((symbol, mask))
 }
 
-pub struct Mouse {
-    pointer: Pointer,
-    conn: Connection,
+pub struct Mouse(Pointing);
+enum Pointing {
+    Wlr { pointer: Pointer, conn: Connection },
+    Portal(Lease),
 }
 impl Mouse {
     pub fn open() -> Result<Self> {
+        if Desktop::current() == Desktop::Gnome {
+            return Ok(Self(Pointing::Portal(Lease::acquire()?)));
+        }
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<State>(&conn)?;
         let q = &queue.handle();
@@ -568,55 +681,134 @@ impl Mouse {
         let manager: Manager = globals.bind(q, 2..=2, ())?;
         let pointer = manager.create_virtual_pointer(None, q, ());
         conn.flush()?;
-        Ok(Self { pointer, conn })
+        Ok(Self(Pointing::Wlr { pointer, conn }))
     }
     fn time() -> u32 {
         let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         (t.tv_sec * 1000 + t.tv_nsec / 1_000_000) as u32
     }
+    // Coordinates are thousandths of the output on both backends.
     pub fn motion(&self, x: u32, y: u32) -> Result<()> {
-        self.pointer
-            .motion_absolute(Self::time(), x * 2 + 1, y * 2 + 1, 2000, 2000);
+        match &self.0 {
+            Pointing::Wlr { pointer, .. } => {
+                pointer.motion_absolute(Self::time(), x * 2 + 1, y * 2 + 1, 2000, 2000)
+            }
+            Pointing::Portal(lease) => {
+                lease.send(serde_json::json!({"op": "motion", "x": x, "y": y}))
+            }
+        }
         self.flush()
     }
     pub fn button(&self, code: u32, down: bool) -> Result<()> {
         use wl_pointer::ButtonState::*;
-        self.pointer
-            .button(Self::time(), code, if down { Pressed } else { Released });
+        match &self.0 {
+            Pointing::Wlr { pointer, .. } => {
+                pointer.button(Self::time(), code, if down { Pressed } else { Released })
+            }
+            Pointing::Portal(lease) => {
+                lease.send(serde_json::json!({"op": "button", "code": code, "down": down}))
+            }
+        }
         self.flush()
     }
     pub fn scroll(&self, steps: i32) -> Result<()> {
-        self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
-        self.pointer.axis_discrete(
-            Self::time(),
-            wl_pointer::Axis::VerticalScroll,
-            steps as f64 * 15.,
-            steps,
-        );
+        match &self.0 {
+            Pointing::Wlr { pointer, .. } => {
+                pointer.axis_source(wl_pointer::AxisSource::Wheel);
+                pointer.axis_discrete(
+                    Self::time(),
+                    wl_pointer::Axis::VerticalScroll,
+                    steps as f64 * 15.,
+                    steps,
+                );
+            }
+            Pointing::Portal(lease) => {
+                lease.send(serde_json::json!({"op": "scroll", "steps": steps}))
+            }
+        }
         self.flush()
     }
     // Closing the socket after flush alone can discard the last release or wheel
     // event. Keep the connection alive until the compositor acknowledges it.
     pub async fn finish(&self) -> Result<()> {
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || conn.roundtrip()).await??;
-        Ok(())
+        match &self.0 {
+            Pointing::Wlr { conn, .. } => {
+                let conn = conn.clone();
+                tokio::task::spawn_blocking(move || conn.roundtrip()).await??;
+                Ok(())
+            }
+            Pointing::Portal(lease) => lease.sync().await,
+        }
     }
     pub fn emergency_release(&self) {
-        let _ = self.button(0x110, false);
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || conn.roundtrip());
+        match &self.0 {
+            Pointing::Wlr { conn, .. } => {
+                let _ = self.button(0x110, false);
+                let conn = conn.clone();
+                tokio::task::spawn_blocking(move || conn.roundtrip());
+            }
+            // The helper releases every button it holds, even after a stop.
+            Pointing::Portal(lease) => lease.send(serde_json::json!({"op": "release"})),
+        }
     }
     fn flush(&self) -> Result<()> {
-        self.pointer.frame();
-        self.conn.flush()?;
+        if let Pointing::Wlr { pointer, conn } = &self.0 {
+            pointer.frame();
+            conn.flush()?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Mouse {
+    pub(super) fn portal(lease: Lease) -> Self {
+        Self(Pointing::Portal(lease))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gnome_refuses_untypeable_text_before_typing_any_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let lease = super::super::portal::tests::fake(
+            r#"
+for line in sys.stdin:
+    op = json.loads(line)
+    log.write(line)
+    if op["op"] == "start": send({"started": {"token": ""}})
+    if op["op"] == "sync": send({"done": {"id": op["id"], "error": None}})
+"#,
+            &log,
+        );
+        let keyboard = Keyboard(Typist::Portal(lease));
+        for text in ["héllo", "naïve", "日本", "tab\there"] {
+            assert!(keyboard.type_text(text).is_err(), "{text}");
+        }
+        keyboard.type_text("Hi ~").unwrap();
+        keyboard.key_combo("Shift+Tab").unwrap();
+        keyboard.key_combo("Ctrl+F5").unwrap();
+        keyboard.finish().await.unwrap();
+        let sent: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            sent[1..],
+            [
+                serde_json::json!({"op": "text", "keys": [72, 105, 32, 126]}),
+                serde_json::json!({"op": "keys", "keys": [0xffe1, 0xfe20]}),
+                serde_json::json!({"op": "keys", "keys": [0xffe3, 0xffc2]}),
+                serde_json::json!({"op": "sync", "id": 0}),
+            ]
+        );
+    }
+
     #[test]
     fn keyboard_symbols_and_modifiers() {
         assert_eq!(combo_symbol("Ctrl+Shift+z").unwrap(), ("z", 5));
@@ -674,7 +866,7 @@ mod tests {
         let (tx, frames) = watch::channel(Some(Ok(baseline.clone())));
         let mut stream = Stream {
             frames,
-            socket: std::os::unix::net::UnixStream::pair().unwrap().0,
+            source: Source::Wlr(std::os::unix::net::UnixStream::pair().unwrap().0),
         };
         assert!(Arc::ptr_eq(&stream.latest().unwrap(), &baseline));
         let next = make(vec![17, 0, 0, 0, 0, 0]);
