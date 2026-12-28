@@ -42,8 +42,32 @@ pub fn rail(status: &gtk::Label, nav: &gtk::ListBox) -> gtk::Box {
     let mark = gtk::Image::from_paintable(Some(&texture));
     mark.set_pixel_size(40);
     brand.append(&mark);
+    // Rendered at twice its shown size, so it is sharp at 100% and 200% scale.
+    let svg = glib::Bytes::from_static(include_bytes!("../../../assets/brand/wordmark-dark.svg"));
+    let pixels = gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &gio::MemoryInputStream::from_bytes(&svg),
+        100,
+        -1,
+        true,
+        gio::Cancellable::NONE,
+    )
+    .expect("Wisp wordmark");
+    let (width, height) = (pixels.width() as f32 / 2., pixels.height() as f32 / 2.);
+    let half = gtk::Snapshot::new();
+    half.append_texture(
+        &gtk::gdk::Texture::for_pixbuf(&pixels),
+        &gtk::graphene::Rect::new(0., 0., width, height),
+    );
+    let title = gtk::Picture::new();
+    title.set_paintable(
+        half.to_paintable(Some(&gtk::graphene::Size::new(width, height)))
+            .as_ref(),
+    );
+    title.set_content_fit(gtk::ContentFit::ScaleDown);
+    title.set_halign(gtk::Align::Start);
+    title.set_alternative_text(Some("Wisp"));
     let wordmark = gtk::Box::new(Vertical, 2);
-    wordmark.append(&label("Wisp", "wordmark"));
+    wordmark.append(&title);
     wordmark.append(status);
     brand.append(&wordmark);
     rail.append(&gtk::WindowHandle::builder().child(&brand).build());

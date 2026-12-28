@@ -1,4 +1,10 @@
-# Wisp
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/lockup.svg" />
+    <img alt="Wisp" src="assets/brand/lockup.svg" height="60" />
+  </picture>
+</h1>
 
 **A voice-and-vision desktop agent for Linux on Wayland, built for Niri, with GNOME support.**
 
@@ -125,7 +131,7 @@ On Arch, run the build script as a regular user with `base-devel` and Cargo inst
 
 CI runs `cargo fmt`, `cargo clippy`, and `cargo test --locked --workspace` automatically on pushes and pull requests via [GitHub Actions](.github/workflows/ci.yml) — executing inside a [Daytona](https://daytona.io) sandbox when `DAYTONA_API_KEY` is configured and falling back to a `rust:1-trixie` container job on fork PRs. You can also run the Daytona CI script locally with `uv run --python 3.12 --with "daytona[v0-sdk]" python scripts/ci-daytona.py`.
 
-[Desktop control and limits](docs/drive.md) · [Provider configuration](docs/providers.md) · [Audio and Arch setup](docs/m4.md)
+[Desktop control and limits](docs/drive.md) · [Provider configuration](docs/providers.md) · [Audio and Arch setup](docs/m4.md) · [Brand guidelines](BRANDING.md)
 
 ## License
 
@@ -134,3 +140,5 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Wisp by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 Optional local speech models are downloaded on demand at runtime by `wisp models install*` and are not redistributed with Wisp: Whisper Tiny (`MIT`), Silero VAD (`MIT`), and NVIDIA Parakeet-TDT v3 (`CC-BY-4.0`).
+
+The bundled brand wordmark font [Lilita One Regular](assets/brand/fonts/LilitaOne-Regular.ttf) is licensed under the [SIL Open Font License, Version 1.1](assets/brand/fonts/OFL.txt).
