@@ -106,3 +106,91 @@ async fn main() -> Result<()> {
     fs::remove_file(path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use wisp_protocol::Command;
+
+    fn setup() -> Result<(tempfile::TempDir, Arc<Server>)> {
+        let dir = tempfile::tempdir()?;
+        let server = Server {
+            engine: Engine::new(dir.path().join("config.toml"))?,
+            session: Uuid::new_v4(),
+        };
+        Ok((dir, Arc::new(server)))
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_delayed_drive() -> Result<()> {
+        let (_dir, server) = setup()?;
+        let (mut client, peer) = UnixStream::pair()?;
+        let task = tokio::spawn(serve(peer, server.clone()));
+        write(
+            &mut client,
+            &Request {
+                version: VERSION,
+                id: Uuid::new_v4(),
+                command: Command::Drive {
+                    goal: "open files".into(),
+                },
+                delay_secs: 5,
+            },
+        )
+        .await?;
+        // Synchronize with the delay so EOF cannot win before dispatch.
+        timeout(Duration::from_secs(1), async {
+            while !server.engine.is_busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let budget = Duration::from_millis(200);
+        let start = Instant::now();
+        drop(client);
+        timeout(budget, task).await???;
+        assert!(start.elapsed() < budget);
+        server.engine.assert_idle(1);
+        Ok(())
+    }
+
+    async fn stop_request(version: u8, budget: Duration) -> Result<Reply> {
+        let (_dir, server) = setup()?;
+        let (mut client, peer) = UnixStream::pair()?;
+        let req = Request {
+            version,
+            id: Uuid::new_v4(),
+            command: Command::Stop,
+            delay_secs: 0,
+        };
+        let task = tokio::spawn(serve(peer, server.clone()));
+        let start = Instant::now();
+        let reply: Reply = timeout(budget, async {
+            write(&mut client, &req).await?;
+            read(&mut client).await
+        })
+        .await??;
+        assert!(start.elapsed() < budget);
+        timeout(budget, task).await???;
+        assert_eq!(reply.version, VERSION);
+        assert_eq!(reply.id, req.id);
+        assert_eq!(reply.session, server.session);
+        Ok(reply)
+    }
+
+    #[tokio::test]
+    async fn stop_round_trip_under_25_ms() -> Result<()> {
+        let reply = stop_request(VERSION, Duration::from_millis(25)).await?;
+        assert!(reply.ok, "{}", reply.message);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_protocol_version() -> Result<()> {
+        let reply = stop_request(VERSION + 1, Duration::from_secs(1)).await?;
+        assert!(!reply.ok);
+        assert!(reply.message.contains("Unsupported protocol version"));
+        Ok(())
+    }
+}

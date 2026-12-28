@@ -33,12 +33,23 @@ def bounds(node, frame, layout, output):
             return None
         return [max(0, min(999, round(1000 * p / size))) for p, size in
                 zip((x, y, x+rect.width, y+rect.height), (output["width"], output["height"])*2)]
-    except (GLib.Error, AttributeError):
-        return None
+    except (GLib.Error, AttributeError) as exc:
+        raise Incomplete("AT-SPI window inspection failed") from exc
 
 
 class Sensitive(Exception):
     pass
+
+
+class Incomplete(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    pass
+
+
+PROBE_ERRORS = (GLib.Error, AttributeError, TypeError, IndexError)
 
 
 def inspect(window, frame, output, controls):
@@ -66,57 +77,73 @@ def inspect(window, frame, output, controls):
                 if name and len(name) <= 512:
                     controls.append(dict(role=node.get_role_name(), name=name, focused=focused,
                                          bounds=bounds(node, frame, window["layout"], output)))
-        budget -= node.get_child_count()
+        count = node.get_child_count()
+        if count < 0:
+            raise Incomplete("AT-SPI window inspection failed")
+        budget -= count
         if budget < 0:
-            break
-        stack.extend(child for child in node if child)
+            raise Incomplete("AT-SPI traversal budget exceeded")
+        children = list(node)
+        if len(children) != count or any(child is None for child in children):
+            raise Incomplete("AT-SPI window inspection failed")
+        stack.extend(children)
     return editable
 
 
 def observe(scene):
     # Refresh cached child lists and state flags between requests.
-    desktop = A.get_desktop(0)
-    desktop.clear_cache()
-    output = scene["output"]
-    apps = {}
-    for app in desktop:
-        try:
-            if app:
-                apps[app.get_process_id()] = app
-        except GLib.Error:
-            continue
-    accessible = False
-    controls = []
-    editable = False
+    try:
+        desktop = A.get_desktop(0)
+        if desktop is None:
+            raise Unavailable("AT-SPI desktop unavailable")
+        desktop.clear_cache()
+    except PROBE_ERRORS as exc:
+        raise Unavailable("AT-SPI desktop unavailable") from exc
 
-    for window in scene["windows"]:
-        try:
-            app = apps.get(window["pid"])
-            if app is None:
-                continue
-            for frame in app:
-                if (frame and frame.get_role() in (A.Role.FRAME, A.Role.DIALOG, A.Role.ALERT)
-                        and frame.get_name() == window["title"]):
-                    accessible |= window["is_focused"]
-                    editable |= inspect(window, frame, output, controls)
-        except (GLib.Error, AttributeError, TypeError, IndexError):
-            continue
-    return dict(controls=controls, editable=editable, accessible=accessible)
+    windows = scene["windows"]
+    accessible = editable = False
+    controls = []
+    try:
+        apps = {}
+        if windows:
+            for app in desktop:
+                pid = app.get_process_id()
+                if not pid or pid < 0:
+                    raise Incomplete("AT-SPI window inspection failed")
+                apps.setdefault(pid, []).append(app)
+        for window in windows:
+            for app in apps.get(window["pid"], []):
+                for frame in app:
+                    if (frame.get_role() in (A.Role.FRAME, A.Role.DIALOG, A.Role.ALERT)
+                            and frame.get_name() == window["title"]):
+                        accessible |= window["is_focused"]
+                        editable |= inspect(window, frame, scene["output"], controls)
+    except PROBE_ERRORS as exc:
+        raise Incomplete("AT-SPI window inspection failed") from exc
+    return dict(status="safe", controls=controls, editable=editable, accessible=accessible)
+
+
+def reply_for(scene):
+    try:
+        return observe(scene)
+    except Sensitive:
+        return {"status": "sensitive", "sensitive": True}
+    except Incomplete as exc:
+        return {"status": "incomplete", "reason": str(exc)}
+    except Unavailable as exc:
+        return {"status": "unavailable", "reason": str(exc)}
 
 
 if "--doctor" in sys.argv:
-    observe({"output": {}, "windows": []})
+    sys.exit(0 if reply_for({"output": {}, "windows": []})["status"] == "safe" else 1)
 elif "--loop" in sys.argv:
     for line in sys.stdin:
         try:
-            reply = observe(json.loads(line))
-        except Sensitive:
-            reply = {"sensitive": True}
+            reply = reply_for(json.loads(line))
         except Exception:
             reply = {"error": "AT-SPI observation failed"}
         print(json.dumps(reply), flush=True)
 else:
-    try:
-        print(json.dumps(observe(json.load(sys.stdin))))
-    except Sensitive:
-        sys.exit(10)
+    reply = reply_for(json.load(sys.stdin))
+    print(json.dumps(reply))
+    sys.exit({"safe": 0, "sensitive": 10}.get(reply["status"], 1))

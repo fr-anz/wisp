@@ -256,9 +256,22 @@ pub fn uninstall() -> Result<String> {
     Ok(report.join("\n"))
 }
 
-/// One line each for the extension and toolkit accessibility.
-pub fn doctor() -> [String; 2] {
-    let extension = match run(
+// gdbus prints the single JSON string as a GVariant tuple. Never include
+// the snapshot (which contains window titles) in diagnostic errors.
+fn snapshot_pinning(reply: &str) -> Result<Option<bool>> {
+    let tuple = reply.trim().strip_prefix('(').context("missing tuple")?;
+    let (json, rest) = parse_string(tuple)?;
+    ensure!(rest.trim() == ",)", "invalid tuple");
+    let snapshot: serde_json::Value = serde_json::from_str(&json)?;
+    ensure!(snapshot["version"] == 1, "unsupported snapshot version");
+    snapshot
+        .get("hud_pinning")
+        .map(|value| value.as_bool().context("invalid HUD capability"))
+        .transpose()
+}
+
+pub fn doctor() -> [String; 3] {
+    let (extension, pinning) = match run(
         "gdbus",
         &[
             "call",
@@ -273,9 +286,22 @@ pub fn doctor() -> [String; 2] {
             "dev.wisp.Shell.Snapshot",
         ],
     ) {
-        Ok(_) => "GNOME Shell extension: answering".into(),
-        Err(error) => format!(
-            "GNOME Shell extension: not answering ({error}). Run wisp gnome install, then log out and back in."
+        Ok(reply) => {
+            let status = match snapshot_pinning(&reply) {
+                Ok(Some(true)) => "supported",
+                Ok(Some(false)) => "unavailable (Mutter 48 lacks public window type changes)",
+                Ok(None) => {
+                    "unknown (legacy extension). Run wisp gnome install, then log out and back in."
+                }
+                Err(_) => "unknown (invalid extension reply)",
+            };
+            ("GNOME Shell extension: answering".into(), status)
+        }
+        Err(error) => (
+            format!(
+                "GNOME Shell extension: not answering ({error}). Run wisp gnome install, then log out and back in."
+            ),
+            "unknown (extension unavailable)",
         ),
     };
     let accessibility = match get(INTERFACE, "toolkit-accessibility") {
@@ -283,7 +309,11 @@ pub fn doctor() -> [String; 2] {
         Ok(_) => "Toolkit accessibility: off. Browsers hide password fields from Wisp's safety check. Run wisp gnome install.".into(),
         Err(error) => format!("Toolkit accessibility: unknown ({error})"),
     };
-    [extension, accessibility]
+    [
+        extension,
+        format!("GNOME HUD pinning: {pinning}"),
+        accessibility,
+    ]
 }
 
 #[cfg(test)]
@@ -292,6 +322,25 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn reads_gdbus_snapshot_capability() {
+        for supported in [true, false] {
+            let json = serde_json::json!({"version": 1, "hud_pinning": supported,
+                "windows": [{"title": "It's \"quoted\""}]});
+            let reply = format!("({},)\n", format_str(&json.to_string()));
+            assert_eq!(snapshot_pinning(&reply).unwrap(), Some(supported));
+        }
+        assert_eq!(snapshot_pinning(r#"('{"version":1}',)"#).unwrap(), None);
+        for bad in [
+            r#"('{"version":2,"hud_pinning":true}',)"#,
+            r#"('{"version":1,"hud_pinning":"true"}',)"#,
+            r#"('{"version":1}', 'extra')"#,
+            "('invalid',)",
+        ] {
+            assert!(snapshot_pinning(bad).is_err());
+        }
     }
 
     #[test]

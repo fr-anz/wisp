@@ -83,7 +83,7 @@ Scope {
     }
     Timer { id: reconnectControl; interval: 2000; onTriggered: control.running = true }
 
-    // GNOME has no layer shell. The Wisp Shell extension pins a plain window titled wisp-cursor
+    // GNOME has no layer shell. The Wisp Shell extension pins the registered Quickshell window
     // above the others without focus. Unpinned, that window would take focus and cover the screen,
     // so it maps only after the extension answers for this showing.
     readonly property bool gnome: (Quickshell.env("XDG_CURRENT_DESKTOP") || "").includes("GNOME")
@@ -100,13 +100,31 @@ Scope {
     Timer { interval: 2000; repeat: true; running: root.gnome && root.shown && !root.pinned; onTriggered: extension.running = true }
     Process {
         id: extension
-        command: ["gdbus", "call", "--session", "--dest", "org.gnome.Shell", "--object-path", "/dev/wisp/Shell",
-                  "--method", "dev.wisp.Shell.Snapshot"]
+        // Keep gdbus a direct child. Shell checks its parent against our PID.
+        command: ["gdbus", "call", "--session", "--timeout", "2", "--dest", "org.gnome.Shell",
+                  "--object-path", "/dev/wisp/Shell", "--method", "dev.wisp.Shell.RegisterHudParent",
+                  "wisp-cursor", String(Quickshell.processId)]
+        property bool supported: false
+        stdout: SplitParser {
+            onRead: data => {
+                // The fixed registration fields contain no GVariant escapes.
+                const tuple = /^\('(.+)',\)$/.exec(data.trim())
+                if (!tuple) return
+                try {
+                    const reply = JSON.parse(tuple[1])
+                    extension.supported = reply.version === 1 && reply.pid === Quickshell.processId
+                        && reply.app_id === "wisp-cursor" && reply.hud_pinning_supported === true
+                } catch (error) {
+                    extension.supported = false
+                }
+            }
+        }
         onExited: code => {
-            root.pinned = code === 0 && root.shown
-            if (code !== 0 && !root.warned)
-                console.warn("Wisp HUD hidden: the GNOME Shell extension wisp@fr-anz.github.io is not running. Run `wisp gnome install`, then log out and back in.")
-            root.warned = code !== 0
+            root.pinned = code === 0 && supported && root.shown && Qt.platform.pluginName.startsWith("wayland")
+            supported = false
+            if (root.shown && !root.pinned && !root.warned)
+                console.warn("Wisp HUD hidden: GNOME registration or pinning unavailable. Run `wisp doctor`.")
+            root.warned = root.shown && !root.pinned
         }
     }
     // The compositor applies a new input region only with the next frame. Without one, a still

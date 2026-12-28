@@ -102,6 +102,20 @@ pub struct Frame {
     pub rgb: Vec<u8>,
     pub started: Instant,
 }
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: each exclusive reference points to a live, aligned byte.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.rgb);
+    }
+}
+
 impl Frame {
     fn annotated_rgb(&self, last_point: Option<[u32; 2]>) -> Vec<u8> {
         let mut rgb = self.rgb.clone();
@@ -279,6 +293,7 @@ impl Stream {
             source: Source::Wlr(socket),
         })
     }
+    #[cfg(test)]
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.frames.borrow().as_ref()?.as_ref().ok().cloned()
     }
@@ -476,6 +491,17 @@ delegate_noop!(State: ignore KeyboardManager);
 delegate_noop!(State: ignore VirtualKeyboard);
 
 pub struct Keyboard(Typist);
+
+pub(super) enum PreparedKeys {
+    Portal(serde_json::Value),
+    Wlr {
+        file: File,
+        len: u32,
+        keys: Vec<u32>,
+        mask: u32,
+    },
+}
+
 enum Typist {
     Wlr {
         device: VirtualKeyboard,
@@ -511,64 +537,54 @@ impl Keyboard {
         Ok(Self(Typist::Wlr { device, conn }))
     }
 
-    pub fn type_text(&self, text: &str) -> Result<()> {
+    pub(super) fn text(&self, text: &str) -> Result<PreparedKeys> {
         ensure!(
             !text.chars().any(char::is_control),
             "Control character in text"
         );
-        if let Typist::Portal(lease) = &self.0 {
-            lease.send(serde_json::json!({"op": "text", "keys": ascii_keysyms(text)?}));
-            return Ok(());
+        if matches!(self.0, Typist::Portal(_)) {
+            return Ok(PreparedKeys::Portal(
+                serde_json::json!({"op": "text", "keys": ascii_keysyms(text)?}),
+            ));
         }
-        let mut chars = text.chars().peekable();
-        while chars.peek().is_some() {
-            // XKB codes 9..=255 correspond to evdev keys 1..=247.
-            let mut symbols = Vec::new();
-            let mut keys = Vec::new();
-            let mut codes = std::collections::HashMap::new();
-            while let Some(&ch) = chars.peek() {
-                if codes.len() == 247 && !codes.contains_key(&ch) {
-                    break;
-                }
-                let code = codes.entry(ch).or_insert_with(|| {
-                    symbols.push(format!("U{:04X}", ch as u32));
-                    symbols.len() as u32
-                });
-                keys.push(*code);
-                chars.next();
-            }
-            self.send(&symbols, &keys, 0)?;
-        }
-        Ok(())
+        // The caller splits input at focus checks. XKB codes 9..=255 are usable.
+        let symbols: Vec<_> = text
+            .chars()
+            .map(|ch| format!("U{:04X}", ch as u32))
+            .collect();
+        ensure!(symbols.len() <= 247, "Too many keys");
+        Self::keymap(&symbols, (1..=symbols.len() as u32).collect(), 0)
     }
 
-    pub fn key_combo(&self, combo: &str) -> Result<()> {
+    pub(super) fn combo(&self, combo: &str) -> Result<PreparedKeys> {
         let (symbol, mask) = combo_symbol(combo)?;
-        if let Typist::Portal(lease) = &self.0 {
+        if matches!(self.0, Typist::Portal(_)) {
             let mut keys: Vec<u32> = [(1, 0xffe1), (4, 0xffe3), (8, 0xffe9), (64, 0xffeb)]
                 .into_iter()
                 .filter(|(bit, _)| mask & bit != 0)
                 .map(|(_, keysym)| keysym)
                 .collect();
             keys.push(keysym(symbol)?);
-            lease.send(serde_json::json!({"op": "keys", "keys": keys}));
-            return Ok(());
+            return Ok(PreparedKeys::Portal(
+                serde_json::json!({"op": "keys", "keys": keys}),
+            ));
         }
-        self.send(&[symbol.to_owned()], &[1], mask)
+        Self::keymap(&[symbol.to_owned()], vec![1], mask)
     }
 
     /// Resolves once every queued key has reached the compositor.
     pub async fn finish(&self) -> Result<()> {
         match &self.0 {
-            Typist::Wlr { .. } => Ok(()),
+            Typist::Wlr { conn, .. } => {
+                let conn = conn.clone();
+                tokio::task::spawn_blocking(move || conn.roundtrip()).await??;
+                Ok(())
+            }
             Typist::Portal(lease) => lease.sync().await,
         }
     }
 
-    fn send(&self, symbols: &[String], keys: &[u32], mask: u32) -> Result<()> {
-        let Typist::Wlr { device, conn } = &self.0 else {
-            bail!("Not a Wayland virtual keyboard");
-        };
+    fn keymap(symbols: &[String], keys: Vec<u32>, mask: u32) -> Result<PreparedKeys> {
         let mut map = String::from("xkb_keymap { xkb_keycodes \"wisp\" { minimum=8; maximum=255;");
         for i in 0..symbols.len() {
             map.push_str(&format!("<K{i}>={};", i + 9));
@@ -585,7 +601,32 @@ impl Keyboard {
         map.push_str("}; };\0");
         let file = File::from(memfd_create("wisp-keymap", MemfdFlags::CLOEXEC)?);
         file.write_all_at(map.as_bytes(), 0)?;
-        device.keymap(1, file.as_fd(), map.len() as u32);
+        Ok(PreparedKeys::Wlr {
+            file,
+            len: map.len() as u32,
+            keys,
+            mask,
+        })
+    }
+
+    pub(super) fn send(&self, prepared: &PreparedKeys) -> Result<()> {
+        let (device, conn, file, len, keys, mask) = match (&self.0, prepared) {
+            (Typist::Portal(lease), PreparedKeys::Portal(message)) => {
+                lease.send(message.clone());
+                return Ok(());
+            }
+            (
+                Typist::Wlr { device, conn },
+                PreparedKeys::Wlr {
+                    file,
+                    len,
+                    keys,
+                    mask,
+                },
+            ) => (device, conn, file, *len, keys, *mask),
+            _ => bail!("Keyboard backend changed"),
+        };
+        device.keymap(1, file.as_fd(), len);
         device.modifiers(mask, 0, 0, 0);
         for &code in keys {
             let time = Mouse::time();
@@ -593,8 +634,7 @@ impl Keyboard {
             device.key(time, code, 0);
         }
         device.modifiers(0, 0, 0, 0);
-        conn.roundtrip()
-            .context("Virtual keyboard dispatch failed")?;
+        conn.flush().context("Virtual keyboard dispatch failed")?;
         Ok(())
     }
 }
@@ -761,6 +801,13 @@ impl Mouse {
 }
 
 #[cfg(test)]
+impl Keyboard {
+    pub(super) fn portal(lease: Lease) -> Self {
+        Self(Typist::Portal(lease))
+    }
+}
+
+#[cfg(test)]
 impl Mouse {
     pub(super) fn portal(lease: Lease) -> Self {
         Self(Pointing::Portal(lease))
@@ -787,11 +834,13 @@ for line in sys.stdin:
         );
         let keyboard = Keyboard(Typist::Portal(lease));
         for text in ["héllo", "naïve", "日本", "tab\there"] {
-            assert!(keyboard.type_text(text).is_err(), "{text}");
+            assert!(keyboard.text(text).is_err(), "{text}");
         }
-        keyboard.type_text("Hi ~").unwrap();
-        keyboard.key_combo("Shift+Tab").unwrap();
-        keyboard.key_combo("Ctrl+F5").unwrap();
+        keyboard.send(&keyboard.text("Hi ~").unwrap()).unwrap();
+        keyboard
+            .send(&keyboard.combo("Shift+Tab").unwrap())
+            .unwrap();
+        keyboard.send(&keyboard.combo("Ctrl+F5").unwrap()).unwrap();
         keyboard.finish().await.unwrap();
         let sent: Vec<serde_json::Value> = std::fs::read_to_string(&log)
             .unwrap()
@@ -807,6 +856,18 @@ for line in sys.stdin:
                 serde_json::json!({"op": "sync", "id": 0}),
             ]
         );
+    }
+
+    #[test]
+    fn frame_wipes_every_byte_before_deallocation() {
+        let mut bytes: Vec<_> = (0..=255).collect();
+        zeroize_bytes(&mut bytes);
+        assert_eq!(bytes, [0; 256]);
+        drop(Frame {
+            size: (1, 1),
+            rgb: vec![255; 3],
+            started: Instant::now(),
+        });
     }
 
     #[test]

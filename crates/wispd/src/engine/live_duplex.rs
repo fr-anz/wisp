@@ -184,10 +184,7 @@ impl Engine {
             let mut last_sent: Option<(std::sync::Arc<drive::Frame>, Instant)> = None;
             loop {
                 ticker.tick().await;
-                let frame = match stream.latest() {
-                    Some(frame) => frame,
-                    None => stream.fresh().await?,
-                };
+                let frame = drive::capture_for_live(&mut stream, &atspi).await?;
                 let changed = match &last_sent {
                     None => true,
                     Some((prev, at)) => {
@@ -197,7 +194,6 @@ impl Engine {
                 if !changed {
                     continue;
                 }
-                drive::read_scene_for_live(&atspi).await?;
                 if let Ok(jpeg) = frame.annotated_jpeg(None, 65) {
                     video_sender.send_video_jpeg(&jpeg).await?;
                     last_sent = Some((frame, Instant::now()));
