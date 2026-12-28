@@ -158,6 +158,7 @@ pub struct Control {
     pub values: [gtk::Label; 5],
     daemon: gtk::Button,
     connected: Rc<Cell<bool>>,
+    feedback: gtk::Label,
 }
 
 /// Pick the HUD mascot color. The overlay updates as soon as it is saved.
@@ -303,7 +304,8 @@ impl Control {
         ));
         let mascot = mascot(&feedback);
         let hud = button("Launch / Reload");
-        hud.connect_clicked(move |b| execute(b, &feedback, system::hud));
+        let result = feedback.clone();
+        hud.connect_clicked(move |b| execute(b, &result, || system::hud(true)));
         for (title, b) in [("Wisp daemon", &daemon), ("Desktop HUD", &hud)] {
             let row = adw::ActionRow::builder().title(title).build();
             row.add_suffix(b);
@@ -314,7 +316,14 @@ impl Control {
             values,
             daemon,
             connected,
+            feedback,
         }
+    }
+
+    pub fn problem(&self, text: &str) {
+        let text: String = text.chars().take(240).collect();
+        self.feedback.set_label(&text);
+        self.feedback.set_visible(true);
     }
 
     pub fn set_connected(&self, connected: bool) {

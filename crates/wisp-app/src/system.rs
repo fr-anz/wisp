@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, ensure};
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output},
+};
 
 // Bound short-lived helpers. The CLI handles its own IPC deadlines and live sessions.
 pub fn helper(program: &str) -> Command {
@@ -70,7 +75,36 @@ pub fn daemon(restart: bool) -> Result<String> {
     Ok("Daemon start requested".into())
 }
 
-pub fn hud() -> Result<String> {
+/// Opening the app brings Wisp up: the daemon if nothing answers, and the mascot, which hides without it.
+pub fn open() -> Result<()> {
+    let daemon = match crate::backend::cli(&["status"]) {
+        Ok(_) => Ok(String::new()),
+        Err(_) => daemon(false),
+    };
+    hud(false)?;
+    daemon.map(drop)
+}
+
+/// Starts the HUD. A running one is kept unless `reload` is set.
+fn launch(qs: impl Fn(&[&str]) -> std::io::Result<Output>, reload: bool) -> Result<String> {
+    if reload {
+        qs(&["kill"])?;
+    }
+    let result = qs(&["-d", "-n"])?;
+    // timeout(1) reports a missing program as 127.
+    ensure!(
+        result.status.code() != Some(127),
+        "Install Quickshell to see the mascot"
+    );
+    ensure!(
+        result.status.success(),
+        "Could not launch the HUD. {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok("HUD launched".into())
+}
+
+pub fn hud(reload: bool) -> Result<String> {
     let exe = std::env::current_exe()?;
     let installed = Path::new("/usr/share/wisp/overlay.qml");
     let local;
@@ -89,26 +123,56 @@ pub fn hud() -> Result<String> {
         &local
     };
     ensure!(path.exists(), "Wisp overlay.qml is missing");
-    let qs = || {
-        let mut command = helper("qs");
-        command.arg("-p").arg(path);
-        command
-    };
-    qs().arg("kill")
-        .output()
-        .context("Install Quickshell to use the HUD")?;
-    let result = qs().args(["-d", "-n"]).output()?;
-    ensure!(
-        result.status.success(),
-        "Could not launch the HUD. {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok("HUD launched".into())
+    // The HUD runs `wisp`, which a launcher's PATH may lack in a source checkout.
+    let mut dirs: Vec<_> = exe.parent().map(Path::to_path_buf).into_iter().collect();
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let search = std::env::join_paths(dirs)?;
+    launch(
+        |args| {
+            helper("qs")
+                .arg("-p")
+                .arg(path)
+                .args(args)
+                .env("PATH", &search)
+                .output()
+        },
+        reload,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_keeps_a_running_hud_and_reports_failures() {
+        use std::{cell::RefCell, os::unix::process::ExitStatusExt, process::ExitStatus};
+        let calls = RefCell::new(Vec::new());
+        let run = |code: i32, reload: bool| {
+            calls.borrow_mut().clear();
+            launch(
+                |args| {
+                    calls.borrow_mut().push(args.join(" "));
+                    Ok(Output {
+                        status: ExitStatus::from_raw(code << 8),
+                        stdout: vec![],
+                        stderr: b"broken".to_vec(),
+                    })
+                },
+                reload,
+            )
+        };
+        run(0, false).unwrap();
+        assert_eq!(*calls.borrow(), ["-d -n"]);
+        run(0, true).unwrap();
+        assert_eq!(*calls.borrow(), ["kill", "-d -n"]);
+        let error = |code| run(code, false).unwrap_err().to_string();
+        assert!(error(127).contains("Install Quickshell"));
+        assert!(error(1).contains("broken"));
+    }
+
     #[test]
     fn login_entry_is_idempotent_and_preserves_custom_files() {
         let dir = tempfile::tempdir().unwrap();
