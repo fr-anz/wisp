@@ -246,12 +246,29 @@ pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
     )
 }
 
+pub(crate) fn audio_status() -> (bool, &'static str) {
+    let backend = wisp_audio::probe_backend();
+    if backend.pipewire_library {
+        (true, "native audio (PipeWire, device access untested)")
+    } else if backend.pulseaudio_fallback {
+        (
+            true,
+            "native audio (PulseAudio fallback, device access untested)",
+        )
+    } else {
+        (
+            false,
+            "native audio unavailable (no PipeWire library or PulseAudio socket)",
+        )
+    }
+}
+
 pub fn capability_map() -> wisp_protocol::CapabilityMap {
     use wisp_protocol::{CapabilityItem, CapabilityMap, CapabilityState::*};
     let desktop = Desktop::current();
     let tools: &[&str] = match desktop {
         Desktop::Niri => &["niri", "wtype", "gio"],
-        Desktop::Gnome => &["gio", "python3"],
+        Desktop::Gnome => &["gio"],
     };
     let missing: Vec<_> = tools.iter().copied().filter(|name| !tool(name)).collect();
     let missing = if missing.is_empty() {
@@ -306,11 +323,11 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
                 "missing (run `wisp gnome install`, then log out and back in)"
             };
             item("gnome_extension", available(installed), status);
-            let portal = tool("python3") && env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+            let portal = env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
             item(
                 "capture",
                 unverified(portal),
-                "GNOME Remote Desktop portal and GStreamer untested",
+                "GNOME Remote Desktop portal and PipeWire untested",
             );
             item(
                 "virtual_input",
@@ -330,17 +347,9 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
         Degraded,
         "Native Rust AT-SPI worker. Run wisp doctor to check the at-spi2-core bus.",
     );
-    item(
-        "audio_capture",
-        available(tool("pw-record")),
-        "pw-record (device access untested)",
-    );
-    let playback = tool("pw-play");
-    item(
-        "audio_playback",
-        available(playback),
-        "pw-play (device access untested)",
-    );
+    let (playback, detail) = audio_status();
+    item("audio_capture", available(playback), detail);
+    item("audio_playback", available(playback), detail);
     let tts = tool("espeak-ng")
         || tool("spd-say")
         || (tool("piper") && env::var_os("WISP_PIPER_MODEL").is_some());
@@ -353,11 +362,11 @@ pub fn capability_map() -> wisp_protocol::CapabilityMap {
         } else {
             Degraded
         },
-        "Fixed prompts use pw-play. Spoken text needs a synthesizer.",
+        "Fixed prompts use native audio. Spoken text needs a synthesizer.",
     );
     CapabilityMap {
         desktop: desktop.into(),
-        summary,
+        summary: format!("{summary}\nAudio: {detail}"),
         items,
     }
 }

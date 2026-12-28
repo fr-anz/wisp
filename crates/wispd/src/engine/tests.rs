@@ -157,6 +157,14 @@ async fn microphone_preference_and_override() {
         "Microphone: clear_voice_laptop"
     );
     assert!(e.handle(set("bad name")).await.is_err());
+    assert!(e.handle(set("12")).await.is_err());
+    let status = e
+        .handle(Speech {
+            mode: SpeechMode::Always,
+        })
+        .await
+        .unwrap();
+    assert!(status.contains("native audio"));
     e.handle(Speech {
         mode: SpeechMode::Off,
     })
@@ -213,22 +221,20 @@ async fn stt_persists_across_restarts() {
     }
 }
 
-// Scope fake PipeWire and Whisper executables to a child test process so other
-// tests never inherit a modified PATH or touch an actual microphone.
+// Isolate the Whisper fixture and model overrides from other tests.
 #[tokio::test]
 async fn ptt_toggle_release_and_discard() {
     use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("WISP_TEST_PTT_CHILD").is_none() {
         let fixture = tempfile::tempdir().unwrap();
         let dir = fixture.path();
-        for (name, script) in [
-            ("pw-record", "printf '%02560d' 1; exec /usr/bin/sleep 10"),
-            ("whisper-cli", "/usr/bin/cat >/dev/null; echo 'Never mind.'"),
-        ] {
-            let file = dir.join(name);
-            fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let file = dir.join("whisper-cli");
+        fs::write(
+            &file,
+            "#!/bin/sh\n/usr/bin/cat >/dev/null; echo 'Never mind.'\n",
+        )
+        .unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "engine::tests::ptt_toggle_release_and_discard"])
             .env("WISP_TEST_PTT_CHILD", "1")

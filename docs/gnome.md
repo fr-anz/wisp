@@ -9,13 +9,15 @@ The CLI and daemon talk to the extension directly over D-Bus using `zbus`, witho
 ## Set up on Fedora
 
 ```sh
-sudo dnf install quickshell python3-gobject at-spi2-core pipewire-gstreamer gstreamer1-plugins-base
+sudo dnf install quickshell at-spi2-core pipewire-libs
 cargo build --locked --workspace
 export PATH="$PWD/target/debug:$PATH"
 wisp gnome install
 ```
 
-Wisp’s built-in Rust AT-SPI worker uses `at-spi2-core` for accessibility checks. GNOME screen capture still needs Python, `python3-gobject` and GStreamer’s PipeWire plugin.
+Wisp’s built-in Rust AT-SPI worker uses `at-spi2-core` for accessibility checks.
+
+The Rust worker `wisp --internal-capture-worker` uses `zbus 5` to open a combined ScreenCast and RemoteDesktop portal session. It loads `libpipewire-0.3.so.0` on demand to read frames from shared memory (SHM), linear DMA-BUFs or tiled DMA-BUFs imported through EGL.
 
 Building the app also needs `gtk4-devel` and `libadwaita-devel`. To build just the CLI and daemon, run `cargo build --locked -p wisp`.
 

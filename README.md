@@ -19,7 +19,7 @@ The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what W
 
 ## Quick start
 
-**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO, GNU coreutils and `wtype`. Add Quickshell for the HUD and `at-spi2-core` for accessibility checks. Desktop control on Niri needs no Python. From the checkout, run these commands in your Niri session.
+**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO, GNU coreutils and `wtype`. Add Quickshell for the HUD and `at-spi2-core` for accessibility checks. Wisp runs on both desktops without Python or GStreamer. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace
@@ -92,7 +92,9 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 
 ## Voice and Live
 
-Install PipeWire’s `pw-record` for capture and `pw-play` for feedback. For local transcription, choose either recognizer below. Both installers use `curl` and verify downloaded model files against pinned SHA-256 hashes. **Gemini Live duplex streams audio and desktop images instead of using a local recognizer.**
+Wisp loads PipeWire’s `libpipewire-0.3.so.0` on demand for microphone discovery, recording and playback. If PipeWire is unavailable, a pure-Rust client connects to a PulseAudio-compatible server.
+
+For local transcription, choose either recognizer below. Both installers use `curl` and verify downloaded model files against pinned SHA-256 hashes. **Gemini Live duplex streams audio and desktop images instead of using a local recognizer.**
 
 | Recognizer | Requirements | Install | Verify |
 | --- | --- | --- | --- |
@@ -103,7 +105,7 @@ Run `wisp stt` to inspect availability. The default `wisp stt auto` prefers Para
 
 **Upgrading Parakeet?** Rerun `wisp models install-parakeet` to install the SHA-256-verified runtime. Wisp reuses verified models without downloading them again. The crash-isolated Rust worker streams PCM directly for transcription and unloads automatically when idle.
 
-Run `wisp mic` to list inputs with `pactl`. Select one with `wisp mic SOURCE` or follow the system input with `wisp mic default`. The change takes effect on the next recording without changing the desktop default.
+Run `wisp mic` to list inputs by stable name. Select one with `wisp mic SOURCE` or follow the system input with `wisp mic default`. The change takes effect on the next recording without changing the desktop default.
 
 ### Choose how to speak
 

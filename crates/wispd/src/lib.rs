@@ -46,6 +46,29 @@ pub fn stt_worker_args<'a>(args: &[&'a str]) -> Result<Option<(&'a Path, &'a Pat
     }
 }
 
+pub use wisp_audio::probe_backend;
+
+pub async fn run_capture_worker() -> Result<()> {
+    wisp_capture::run_capture_worker().await
+}
+
+pub fn capture_worker_args(args: &[&str]) -> Result<bool> {
+    match args {
+        ["--internal-capture-worker"] => Ok(true),
+        ["--internal-capture-worker", ..] => {
+            anyhow::bail!("Expected --internal-capture-worker without arguments")
+        }
+        _ => Ok(false),
+    }
+}
+
+pub fn start_capture_worker() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_capture_worker())
+}
+
 pub async fn run_atspi_worker(doctor: bool) -> Result<()> {
     linux::atspi::run_worker(doctor).await
 }

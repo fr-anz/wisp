@@ -30,3 +30,5 @@ atspi.workspace = true
 ort.workspace = true
 ndarray.workspace = true
 parakeet-rs.workspace = true
+wisp-audio.workspace = true
+wisp-capture.workspace = true

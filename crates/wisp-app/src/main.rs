@@ -110,6 +110,7 @@ struct Ui {
     chat_effort: RefCell<String>,
     smoke: bool,
     polling: Cell<bool>,
+    sources_requested: Cell<bool>,
     pending_poll: Cell<bool>,
     live_mode: Cell<Option<DaemonMode>>,
     signed: Cell<bool>,
@@ -306,6 +307,7 @@ fn build(app: &adw::Application, smoke: bool) {
         chat_effort: RefCell::new(settings.reasoning_effort.clone()),
         smoke,
         polling: Cell::new(false),
+        sources_requested: Cell::new(false),
         pending_poll: Cell::new(false),
         live_mode: Cell::new(None),
         signed: Cell::new(false),
@@ -496,21 +498,6 @@ fn build(app: &adw::Application, smoke: bool) {
         );
     } else {
         watch(Rc::downgrade(&ui), closed.clone());
-        let audio_ui = ui.clone();
-        glib::spawn_future_local(async move {
-            if let Ok(Ok(out)) = gio::spawn_blocking(|| {
-                system::helper("pactl")
-                    .args(["list", "sources", "short"])
-                    .output()
-            })
-            .await
-            {
-                audio_ui.sources(
-                    &String::from_utf8_lossy(&out.stdout),
-                    &selected(&audio_ui.mic),
-                );
-            }
-        });
         ui.poll();
         let opened = Rc::downgrade(&ui);
         glib::spawn_future_local(async move {
@@ -767,6 +754,17 @@ impl Ui {
             }
             let connected = result.is_ok();
             ui.control.set_connected(connected);
+            // A newly started daemon may not have bound its socket when open() returns.
+            if !ui.sources_requested.replace(connected) && connected {
+                let ui = ui.clone();
+                glib::spawn_future_local(async move {
+                    match gio::spawn_blocking(|| send(Command::AudioSource { source: None })).await
+                    {
+                        Ok(Ok(output)) => ui.sources(&output, &selected(&ui.mic)),
+                        _ => ui.sources_requested.set(false),
+                    }
+                });
+            }
             let signed = if let Ok(snap) = result {
                 ui.status
                     .set_label(badge(ui.live_mode.get().unwrap_or(snap.mode)));

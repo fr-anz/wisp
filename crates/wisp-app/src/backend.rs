@@ -295,13 +295,14 @@ pub fn models(output: &str, chat: bool) -> Vec<String> {
 
 pub fn microphones(output: &str, current: &str) -> Vec<String> {
     let mut sources = vec!["default".to_owned()];
-    for name in std::iter::once(current).chain(
-        output
-            .lines()
-            .filter_map(|line| line.split_whitespace().nth(1)),
-    ) {
-        if !matches!(name, "" | "none")
-            && !name.starts_with("Unavailable")
+    let names = output
+        .split_once("\nAvailable microphones:\n")
+        .filter(|(_, names)| !names.starts_with("Unavailable ("))
+        .map_or("", |(_, names)| names);
+    for name in std::iter::once(current).chain(names.lines()) {
+        if name != "none"
+            && !name.ends_with(".monitor")
+            && wisp_audio::validate_source_name(name).is_ok()
             && !sources.iter().any(|s| s == name)
         {
             sources.push(name.into());
@@ -623,6 +624,17 @@ mod tests {
     }
 
     #[test]
+    fn preserves_selected_microphone_when_discovery_fails() {
+        for reply in [
+            "",
+            "Microphone: usb\nAvailable microphones:\nnone",
+            "Microphone: usb\nAvailable microphones:\nUnavailable (no device)\ndiagnostic",
+        ] {
+            assert_eq!(microphones(reply, "usb"), ["default", "usb"]);
+        }
+    }
+
+    #[test]
     fn maps_voice_and_effort() {
         for options in [EFFORT, STT, SPEECH] {
             for (i, name) in options.iter().enumerate() {
@@ -634,7 +646,7 @@ mod tests {
         assert_eq!(index(SPEECH, "contextual"), 1);
         assert_eq!(
             microphones(
-                "1\tclear_voice_laptop\tPipeWire\n2\tusb\tPipeWire\n3\tnone",
+                "Microphone: usb\nAvailable microphones:\nclear_voice_laptop\nusb\nnone\n123\nsink.monitor\nbad name",
                 "usb"
             ),
             ["default", "usb", "clear_voice_laptop"]

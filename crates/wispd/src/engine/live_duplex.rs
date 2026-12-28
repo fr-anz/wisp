@@ -8,10 +8,9 @@ use crate::{
     speech::plain,
 };
 use anyhow::{Context, Result, ensure};
-use std::{process::Stdio, time::Duration};
+use std::time::Duration;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
+    io::{AsyncRead, AsyncReadExt},
     task::JoinSet,
     time::{Instant, interval},
 };
@@ -19,51 +18,27 @@ use wisp_protocol::ControlState;
 
 const AUDIO_CHUNK_BYTES: usize = 16_000 * 2 / 10; // 100 ms of 16 kHz mono s16le
 
-struct Player(Option<Child>);
+struct Player(Option<wisp_audio::PlaybackStream>);
 impl Player {
     fn new() -> Self {
         Self(None)
     }
     fn stop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.start_kill();
+        if let Some(mut stream) = self.0.take() {
+            stream.stop();
         }
     }
-    async fn write(&mut self, pcm: &[u8]) {
+    async fn write(&mut self, pcm: &[u8]) -> Result<()> {
         if pcm.is_empty() {
-            return;
+            return Ok(());
         }
-        let needs_spawn = match self.0.as_mut() {
-            Some(child) => child.try_wait().ok().flatten().is_some(),
-            None => true,
+        let stream = match &mut self.0 {
+            Some(stream) => stream,
+            None => self.0.insert(
+                tokio::task::spawn_blocking(|| wisp_audio::open_playback(24_000, 40)).await??,
+            ),
         };
-        if needs_spawn {
-            self.0 = Command::new("pw-play")
-                .args([
-                    "--raw",
-                    "--rate",
-                    "24000",
-                    "--channels",
-                    "1",
-                    "--format",
-                    "s16",
-                    "--latency",
-                    "40ms",
-                    "-",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .ok();
-        }
-        if let Some(child) = self.0.as_mut()
-            && let Some(stdin) = child.stdin.as_mut()
-            && stdin.write_all(pcm).await.is_err()
-        {
-            self.stop();
-        }
+        stream.write(pcm).await
     }
 }
 impl Drop for Player {
@@ -72,20 +47,10 @@ impl Drop for Player {
     }
 }
 
-fn spawn_recorder(command: &mut Command) -> Result<Child> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Cannot start PipeWire capture")
-}
-
-async fn forward_audio(mut stdout: impl AsyncRead + Unpin, sender: GeminiSender) -> Result<()> {
+async fn forward_audio(mut stream: impl AsyncRead + Unpin, sender: GeminiSender) -> Result<()> {
     let mut buf = vec![0u8; AUDIO_CHUNK_BYTES];
     loop {
-        let n = stdout
+        let n = stream
             .read(&mut buf)
             .await
             .map_err(|e| anyhow::anyhow!("Microphone read failed: {e}"))?;
@@ -100,28 +65,20 @@ async fn forward_audio(mut stdout: impl AsyncRead + Unpin, sender: GeminiSender)
 }
 
 impl Engine {
-    fn start_duplex_audio(&self, mut child: Child, sender: GeminiSender) -> JoinSet<anyhow::Error> {
-        let stdout = child.stdout.take().unwrap();
+    fn start_duplex_audio(
+        &self,
+        stream: impl AsyncRead + Unpin + Send + 'static,
+        sender: GeminiSender,
+    ) -> JoinSet<anyhow::Error> {
         let mic = crate::voice::Mic::new(self.microphones.clone());
         // Stop can drop the whole request without reaching session cleanup.
-        // Dropping the set aborts even a worker blocked on a silent pipe.
+        // Dropping the set aborts even a worker blocked on a silent stream.
         let mut audio = JoinSet::new();
         audio.spawn(async move {
             let _mic = mic;
-            match forward_audio(stdout, sender).await {
+            match forward_audio(stream, sender).await {
+                Ok(()) => anyhow::anyhow!("Microphone stream ended unexpectedly"),
                 Err(error) => error,
-                Ok(()) => {
-                    // EOF can precede process exit, or the recorder may close only stdout.
-                    match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
-                        Ok(Ok(status)) => {
-                            anyhow::anyhow!("Microphone recorder exited unexpectedly ({status})")
-                        }
-                        Ok(Err(error)) => {
-                            anyhow::anyhow!("Microphone recorder wait failed: {error}")
-                        }
-                        Err(_) => anyhow::anyhow!("Microphone stream ended unexpectedly"),
-                    }
-                }
             }
         });
         audio
@@ -155,25 +112,9 @@ impl Engine {
             };
         });
 
-        let mut mic_cmd = Command::new("pw-record");
-        if let Some(name) = source.as_deref() {
-            crate::voice::validate_source(name)?;
-            mic_cmd.args(["--target", name]);
-        }
-        mic_cmd.args([
-            "--raw",
-            "--rate",
-            "16000",
-            "--channels",
-            "1",
-            "--format",
-            "s16",
-            "--latency",
-            "20ms",
-            "-",
-        ]);
         let mut stream = drive::start_stream(flip_y)?;
-        let mut audio = self.start_duplex_audio(spawn_recorder(&mut mic_cmd)?, session.sender());
+        let microphone = crate::voice::open_microphone(source).await?;
+        let mut audio = self.start_duplex_audio(microphone, session.sender());
 
         let period = Duration::from_secs_f32((1.0 / cfg.fps).clamp(0.25, 5.0));
         let video_task = async move {
@@ -247,7 +188,9 @@ impl Engine {
                             });
                         }
                         LiveEvent::AudioChunk { pcm, .. } => {
-                            player.write(&pcm).await;
+                            if let Err(error) = player.write(&pcm).await {
+                                break Err(error.context("Live audio playback failed"));
+                            }
                         }
                         LiveEvent::TurnComplete => {
                             reply_buf.clear();
@@ -313,7 +256,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::timeout;
     use wisp_protocol::Command::{Mic, Stop};
 
     #[tokio::test]
@@ -321,11 +264,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let engine = Engine::new(dir.path().join("config.toml"))?;
         let mut cancel = engine.cancel.subscribe();
-        let child = spawn_recorder(Command::new("sleep").arg("30"))?;
-        let process = std::path::PathBuf::from(format!("/proc/{}", child.id().unwrap()));
-        let mut audio = engine.start_duplex_audio(child, GeminiSender::default());
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let mut audio = engine.start_duplex_audio(stream, GeminiSender::default());
         tokio::task::yield_now().await;
-        assert!(process.exists());
         assert_eq!(engine.handle(Mic { after: None }).await?, "on");
 
         timeout(Duration::from_secs(3), async {
@@ -336,9 +277,7 @@ mod tests {
                 _ = async move { audio.join_next().await } => panic!("silent recorder exited early"),
             }
             assert_eq!(engine.handle(Mic { after: Some(true) }).await?, "off");
-            while process.exists() {
-                sleep(Duration::from_millis(10)).await;
-            }
+            assert_eq!(peer.read(&mut [0]).await?, 0);
             Ok::<_, anyhow::Error>(())
         }).await?
     }
@@ -347,20 +286,12 @@ mod tests {
     async fn recorder_exit_is_an_error_even_on_clean_eof() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let engine = Engine::new(dir.path().join("config.toml"))?;
-        for (command, status) in [("true", 0), ("false", 1)] {
-            let child = spawn_recorder(&mut Command::new(command))?;
-            let mut audio = engine.start_duplex_audio(child, GeminiSender::default());
-            let error = timeout(Duration::from_secs(2), audio.join_next())
-                .await?
-                .unwrap()?;
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("exit status: {status}")),
-                "{error}"
-            );
-            assert_eq!(*engine.microphones.borrow(), 0);
-        }
+        let mut audio = engine.start_duplex_audio(tokio::io::empty(), GeminiSender::default());
+        let error = timeout(Duration::from_secs(2), audio.join_next())
+            .await?
+            .unwrap()?;
+        assert_eq!(error.to_string(), "Microphone stream ended unexpectedly");
+        assert_eq!(*engine.microphones.borrow(), 0);
         Ok(())
     }
 
@@ -391,8 +322,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let engine = Engine::new(dir.path().join("config.toml"))?;
         let other = crate::voice::Mic::new(engine.microphones.clone());
-        let child = spawn_recorder(Command::new("sleep").arg("30"))?;
-        let mut audio = engine.start_duplex_audio(child, GeminiSender::default());
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut audio = engine.start_duplex_audio(stream, GeminiSender::default());
         assert_eq!(*engine.microphones.borrow(), 2);
         audio.shutdown().await;
         assert_eq!(*engine.microphones.borrow(), 1);

@@ -1,4 +1,4 @@
-//! Local push-to-talk and endpointed PipeWire recording.
+//! Local push-to-talk and endpointed microphone recording.
 mod parakeet;
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, path::PathBuf, process::Stdio, time::Duration};
@@ -99,11 +99,7 @@ impl Stt {
             |_| "available".into(),
         );
         let wh = wh.map_or_else(|e| format!("unavailable ({e})"), |_| "available".into());
-        let capture = if crate::linux::tool("pw-record") {
-            "configured (device access untested)"
-        } else {
-            "missing pw-record"
-        };
+        let capture = crate::linux::audio_status().1;
         wisp_protocol::SttStatus {
             preference,
             active: (active != "none").then(|| active.into()),
@@ -147,35 +143,10 @@ impl Recording {
     pub fn start(
         recognizer: Recognizer,
         active: watch::Sender<usize>,
-        source: Option<&str>,
+        stream: impl AsyncRead + Unpin + Send + 'static,
         automatic: bool,
         mut meter: impl FnMut(Option<f32>) + Send + 'static,
-    ) -> Result<Self> {
-        let mut command = Command::new("pw-record");
-        if let Some(name) = source {
-            validate_source(name)?;
-            command.args(["--target", name]);
-        }
-        let mut child = command
-            .args([
-                "--raw",
-                "--rate",
-                "16000",
-                "--channels",
-                "1",
-                "--format",
-                "s16",
-                "--latency",
-                "20ms",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Cannot start PipeWire capture")?;
-        let stream = child.stdout.take().unwrap();
+    ) -> Self {
         let (release, rx) = oneshot::channel();
         let (onset_tx, onset_rx) = oneshot::channel();
         let mic = Mic::new(active);
@@ -193,23 +164,18 @@ impl Recording {
                     meter(None);
                     result?
                 };
-                ensure!(
-                    child.try_wait()?.is_none(),
-                    "PipeWire capture ended unexpectedly"
-                );
-                let _ = child.kill().await;
                 drop(mic);
                 result
             };
             let (audio, focus) = tokio::join!(capture, crate::linux::focus_id());
             Ok((audio?, focus))
         });
-        Ok(Self {
+        Self {
             onset: automatic.then_some(onset_rx),
             release: Some(release),
             worker,
             recognizer,
-        })
+        }
     }
     /// Available once for automatic recordings, including after speech begins.
     pub fn on_speech(&mut self) -> Option<oneshot::Receiver<()>> {
@@ -269,32 +235,25 @@ impl Recording {
     }
 }
 
-pub fn validate_source(name: &str) -> Result<()> {
-    ensure!(
-        (1..=128).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
-        "Invalid microphone name. Use 1–128 letters, digits or ._:-"
-    );
-    Ok(())
+pub use wisp_audio::validate_source_name as validate_source;
+
+#[cfg(not(test))]
+pub(crate) async fn open_microphone(source: Option<String>) -> Result<wisp_audio::CaptureStream> {
+    tokio::task::spawn_blocking(move || wisp_audio::open_capture(source.as_deref(), 16_000, 20))
+        .await?
 }
 
-pub fn source_list(output: &str) -> String {
-    let names: Vec<_> = output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next()?.parse::<u32>().ok()?;
-            let name = fields.next()?;
-            (!name.ends_with(".monitor") && validate_source(name).is_ok()).then_some(name)
-        })
-        .collect();
-    if names.is_empty() {
-        "none".into()
-    } else {
-        names.join("\n")
+#[cfg(test)]
+pub(crate) async fn open_microphone(
+    source: Option<String>,
+) -> Result<impl AsyncRead + Unpin + Send> {
+    if let Some(name) = source {
+        validate_source(&name)?;
     }
+    // Feed one meter update and keep the peer alive until Release or Stop.
+    let (reader, mut writer) = tokio::io::duplex(4 * FRAME);
+    writer.write_all(&[1; 4 * FRAME]).await?;
+    Ok(reader.chain(writer))
 }
 
 fn transcript(raw: &str) -> Result<String> {
@@ -532,7 +491,7 @@ async fn collect_utterance(
                 ensure!(endpoint.started,"No speech detected");
                 break;
             }
-            read=stream.read_exact(&mut frame)=>{read.context("PipeWire capture ended unexpectedly")?;}
+            read=stream.read_exact(&mut frame)=>{read.context("Microphone stream ended unexpectedly")?;}
         }
         filter.apply(&mut frame);
         let power = rms(&frame);
@@ -609,8 +568,8 @@ async fn collect(
                 return Ok(samples);
             }
             read = timeout(Duration::from_secs(2),stream.read(&mut chunk)) => {
-                let n = read.context("No PipeWire data. Check microphone access.")??;
-                if n == 0 { bail!("PipeWire capture ended unexpectedly"); }
+                let n = read.context("No audio data. Check microphone access.")??;
+                if n == 0 { bail!("Microphone stream ended unexpectedly"); }
                 ensure!(samples.len()+n <= LIMIT,"Recording too long. Discarded.");
                 let before = samples.len() / (4 * FRAME);
                 samples.extend_from_slice(&chunk[..n]);
@@ -754,10 +713,19 @@ mod tests {
         for name in ["", "name\n", "a b", "a/b", "$(cmd)", "é", &"a".repeat(129)] {
             assert!(validate_source(name).is_err());
         }
+        let sources = [
+            "sink.monitor",
+            "Micstream",
+            "alsa_input.hw:1",
+            "123",
+            "bad name",
+        ]
+        .map(|name| wisp_audio::AudioSourceInfo {
+            name: name.into(),
+            description: String::new(),
+        });
         assert_eq!(
-            source_list(
-                "1\tsink.monitor\tPipeWire\n2 Micstream PipeWire\n3  alsa_input.hw:1  RUNNING\nmalformed"
-            ),
+            wisp_audio::format_source_list(&sources),
             "Micstream\nalsa_input.hw:1"
         );
     }

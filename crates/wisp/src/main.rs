@@ -146,6 +146,9 @@ async fn check_atspi() -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if wispd::capture_worker_args(&words)? {
+        return wispd::start_capture_worker();
+    }
     if let Some((dir, lib)) = wispd::stt_worker_args(&words)? {
         return wispd::run_stt_worker(dir, lib);
     }
@@ -219,37 +222,38 @@ async fn doctor(json_output: bool) -> Result<()> {
         ),
     };
     lines.push(atspi_summary.clone());
+    let backend = wispd::probe_backend();
+    let availability = |available| {
+        if available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    };
+    lines.push(format!(
+        "Audio backend (native PipeWire / PulseAudio fallback): {} / {}",
+        availability(backend.pipewire_library),
+        availability(backend.pulseaudio_fallback)
+    ));
     let gnome = if gnome::is_gnome() {
         let [extension, hud, accessibility] = gnome::doctor().await;
         lines.extend([extension.clone(), hud.clone(), accessibility.clone()]);
-        // GStreamer may build its plugin registry on first use.
-        let mut inspect = tokio::process::Command::new("gst-inspect-1.0");
-        inspect.arg("pipewiresrc");
-        let capture = check_helper(inspect, Duration::from_secs(10)).await;
-        lines.push(match &capture {
-            Ok(()) => "Screen capture (GStreamer pipewiresrc): working".into(),
-            Err(error) => format!("Screen capture (GStreamer pipewiresrc): failed ({error}). Install gst-inspect-1.0 and the PipeWire GStreamer plugin."),
-        });
+        lines.push(format!(
+            "Screen capture (native PipeWire dlopen): {}",
+            availability(backend.pipewire_library)
+        ));
         Some(json!({
             "extension": extension,
             "hud": hud,
             "accessibility": accessibility,
-            "pipewiresrc": capture.is_ok(),
-            "capture_error": capture.err().map(|e| e.to_string()),
+            "pipewire_library": backend.pipewire_library,
+            "capture_error": (!backend.pipewire_library).then_some("libpipewire-0.3.so.0 unavailable"),
         }))
     } else {
         None
     };
     let mut tools = serde_json::Map::new();
-    for name in [
-        "curl",
-        "sha256sum",
-        "qs",
-        "pw-record",
-        "pactl",
-        "pw-play",
-        "whisper-cli",
-    ] {
+    for name in ["curl", "sha256sum", "qs", "whisper-cli"] {
         use std::os::unix::fs::PermissionsExt;
         let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|p| {
             p.join(name)
@@ -285,6 +289,7 @@ async fn doctor(json_output: bool) -> Result<()> {
         return print_line(
             &json!({
                 "atspi":{"ok":atspi.is_ok(),"summary":atspi_summary,"error":atspi.err().map(|e|e.to_string())},
+                "audio":{"pipewire_library":backend.pipewire_library,"pulseaudio_fallback":backend.pulseaudio_fallback},
                 "gnome":gnome, "tools":tools, "models":models,
                 "daemon_online":daemon.is_ok(), "daemon":daemon.as_ref().ok(),
                 "daemon_error":daemon.as_ref().err().map(|e|format!("{e:#}")),
@@ -506,6 +511,13 @@ mod tests {
 
     #[test]
     fn internal_worker_flags_are_exclusive() {
+        let capture = "--internal-capture-worker";
+        assert!(wispd::capture_worker_args(&[capture]).unwrap());
+        assert!(!wispd::capture_worker_args(&["doctor"]).unwrap());
+        for extra in ["foo", "--doctor", "--detached"] {
+            assert!(wispd::capture_worker_args(&[capture, extra]).is_err());
+            assert!(parse_request(&[capture.into(), extra.into()]).is_err());
+        }
         let stt = "--internal-stt-worker";
         assert_eq!(
             wispd::stt_worker_args(&[stt, "models", "/lib/ort"]).unwrap(),

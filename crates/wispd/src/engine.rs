@@ -388,8 +388,8 @@ impl Engine {
             };
             if source.is_none() {
                 message.push_str("\nAvailable microphones:\n");
-                match crate::linux::query("pactl", &["list", "sources", "short"]).await {
-                    Ok(output) => message.push_str(&voice::source_list(&output)),
+                match wisp_audio::list_sources().await {
+                    Ok(sources) => message.push_str(&wisp_audio::format_source_list(&sources)),
                     Err(e) => message.push_str(&format!("Unavailable ({e})")),
                 }
             }
@@ -486,10 +486,6 @@ impl Engine {
                     return Ok("Stopped. Already dispatched actions cannot be undone.".into());
                 }
                 Speech { mode } => {
-                    ensure!(
-                        mode == SpeechMode::Off || crate::linux::tool("pw-play"),
-                        "Install pw-play for local speech"
-                    );
                     let settings = Settings {
                         speech: mode,
                         ..state.settings.clone()
@@ -636,20 +632,29 @@ impl Engine {
             while self.state.lock().unwrap().speech.busy() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let mut recording = {
-                let mut state = self.state.lock().unwrap();
+            let source = {
+                let state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
                 ensure!(
                     state.recording.as_ref().is_none_or(Recording::finished),
                     "Release or stop first"
                 );
+                self.audio_source(&state).map(str::to_owned)
+            };
+            let stream = voice::open_microphone(source).await?;
+            let mut recording = {
+                let mut state = self.state.lock().unwrap();
+                ensure!(state.epoch == epoch, "Cancelled");
                 let control = self.control.clone();
                 let mut seq = self.control.borrow().seq + 1;
-                let initial = seq;
+                self.control.send_replace(ControlState {
+                    phase: "listening".into(),
+                    ..ControlState::idle(seq)
+                });
                 let mut recording = Recording::start(
                     recognizer,
                     self.microphones.clone(),
-                    self.audio_source(&state),
+                    stream,
                     automatic,
                     move |level| {
                         control.send_if_modified(|s| {
@@ -666,11 +671,7 @@ impl Engine {
                             true
                         });
                     },
-                )?;
-                self.control.send_replace(ControlState {
-                    phase: "listening".into(),
-                    ..ControlState::idle(initial)
-                });
+                );
                 if !automatic {
                     state.recording = Some(recording);
                     return Ok("Listening locally for up to 30 seconds. Use ptt or release to submit, stop to discard.".into());

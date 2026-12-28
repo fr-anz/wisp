@@ -1,5 +1,5 @@
 //! GNOME capture and input through one xdg-desktop-portal RemoteDesktop session,
-//! run by an isolated Python helper. The session lives only while a Stream,
+//! run by an isolated native worker. The session lives only while a Stream,
 //! Mouse or Keyboard holds a lease, so GNOME's sharing indicator stays truthful.
 //! Nothing here blocks: input is queued for the helper, and every wait is async,
 //! so Stop never waits on the portal or a stalled helper.
@@ -30,7 +30,7 @@ const DENIED: &str = "Screen sharing was declined in GNOME's \"Remote Desktop\" 
 const CLOSED: &str = "Screen sharing was stopped from GNOME's top bar.";
 const EXITED: &str = "GNOME remote desktop helper exited";
 const MAX_JSON: usize = 65_536;
-const MAX_PAYLOAD: usize = 80_000_000;
+const MAX_PAYLOAD: usize = 8192 * 8192 * 4;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
@@ -118,7 +118,11 @@ fn token_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(state.join("wisp/gnome-portal-token"))
+    Some(
+        state
+            .join("wisp")
+            .join(wisp_capture::portal_dbus::token_filename("gnome")),
+    )
 }
 
 fn save_token(path: &PathBuf, token: &str) -> Result<()> {
@@ -180,6 +184,9 @@ impl Shared {
                 self.phase.send_replace(Phase::Ready);
             }
             Message::Asking(again) => {
+                if again && let Some(path) = &self.token {
+                    let _ = std::fs::remove_file(path);
+                }
                 ASKING.send_replace(Some(again));
                 // Wake `ready`, which gives each dialog its own time limit.
                 self.phase.send_modify(|_| ());
@@ -196,9 +203,9 @@ impl Shared {
                         }
                         DEVICES.into()
                     }
-                    "missing" => format!(
-                        "GNOME desktop control needs PyGObject and GStreamer with its PipeWire plugin ({detail})"
-                    ),
+                    "missing" => {
+                        format!("Desktop screen capture needs libpipewire-0.3.so.0 ({detail})")
+                    }
                     _ => format!("GNOME remote desktop failed ({code} {detail})"),
                 };
                 self.fail(&reason);
@@ -286,9 +293,8 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(script: &str, token: Option<PathBuf>) -> Result<Arc<Self>> {
-        let mut child = Command::new("/usr/bin/python3")
-            .args(["-I", "-c", script])
+    fn spawn(command: &mut Command, token: Option<PathBuf>) -> Result<Arc<Self>> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -361,7 +367,10 @@ impl Lease {
         {
             return Ok(Self(session));
         }
-        let session = Session::spawn(include_str!("portal.py"), token_path())?;
+        let session = Session::spawn(
+            Command::new(std::env::current_exe()?).arg("--internal-capture-worker"),
+            token_path(),
+        )?;
         *current = Arc::downgrade(&session);
         Ok(Self(session))
     }
@@ -489,7 +498,13 @@ log = open({log:?}, "a", buffering=1)
 {body}
 "#
         );
-        Lease(Session::spawn(&script, None).unwrap())
+        Lease(
+            Session::spawn(
+                Command::new("/usr/bin/python3").args(["-I", "-c", &script]),
+                None,
+            )
+            .unwrap(),
+        )
     }
 
     #[tokio::test]

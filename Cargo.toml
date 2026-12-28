@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/wisp", "crates/wispd", "crates/wisp-app"]
+members = ["crates/protocol", "crates/audio", "crates/capture", "crates/wisp", "crates/wispd", "crates/wisp-app"]
 
 [workspace.package]
 edition = "2024"
@@ -18,3 +18,8 @@ atspi = { version = "0.30", default-features = false, features = ["proxies", "co
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-22"] }
 ndarray = "0.17"
 parakeet-rs = { version = "0.5", default-features = false, features = ["cpu"] }
+libloading = "0.9"
+libc = "0.2"
+pulseaudio = "0.3"
+wisp-audio = { path = "crates/audio" }
+wisp-capture = { path = "crates/capture" }
