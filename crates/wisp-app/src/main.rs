@@ -39,7 +39,39 @@ fn main() -> glib::ExitCode {
         );
         build(app, smoke);
     });
+    if !smoke {
+        // Ctrl+C in a terminal closes the window like its button. A second one quits at once.
+        for signal in [2, 15] {
+            let app = app.downgrade();
+            glib::unix_signal_add_local(signal, move || {
+                if let Some(app) = app.upgrade() {
+                    match app.active_window() {
+                        Some(window) => window.close(),
+                        None => app.quit(),
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+    }
     app.run_with_args(&["wisp-app"])
+}
+
+/// The mascot leaves with the app, but not in the middle of a task, because it holds the Stop button.
+async fn close_mascot(app: adw::Application, _running: gio::ApplicationHoldGuard) {
+    let mut idle = 0;
+    // Local Live is idle for a moment between turns, so one idle answer is not enough.
+    while idle < 2 {
+        let working = gio::spawn_blocking(system::working)
+            .await
+            .expect("worker panicked");
+        idle = if working { 0 } else { idle + 1 };
+        glib::timeout_future(Duration::from_millis(400)).await;
+        if app.active_window().is_some() {
+            return; // Opened again.
+        }
+    }
+    let _ = gio::spawn_blocking(system::close_hud).await;
 }
 
 fn combo(group: &adw::PreferencesGroup, title: &str, options: &[&str]) -> adw::ComboRow {
@@ -494,8 +526,14 @@ fn build(app: &adw::Application, smoke: bool) {
         );
     }
     // The window owns the controller. Widget callbacks hold only weak references.
+    let app = app.downgrade();
     window.connect_destroy(move |_| {
         ui.lookup_id.set(ui.lookup_id.get() + 1);
+        if !smoke && let Some(app) = app.upgrade() {
+            // Held here, because the app quits before a spawned future first runs.
+            let running = app.hold();
+            glib::spawn_future_local(close_mascot(app, running));
+        }
     });
 }
 
