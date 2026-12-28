@@ -8,9 +8,7 @@ use std::{
     env, fs,
     net::IpAddr,
     path::{Path, PathBuf},
-    time::Duration,
 };
-use tokio::{process::Command, time::timeout};
 
 use wisp_protocol::LIVE_ENDPOINT as ENDPOINT;
 
@@ -120,17 +118,7 @@ impl LiveConfig {
 
     async fn api_key(&self) -> Result<String> {
         let key = if self.keyring {
-            let output = timeout(
-                Duration::from_secs(10),
-                Command::new("secret-tool")
-                    .args(["lookup", "application", "wisp", "live", "gemini"])
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .context("Keyring timeout")??;
-            ensure!(output.status.success(), "Gemini key lookup failed");
-            String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("Invalid Gemini key"))?
+            crate::provider::lookup_key("live", "gemini").await?
         } else {
             env::var("GEMINI_API_KEY").map_err(|_| anyhow::anyhow!("Missing GEMINI_API_KEY"))?
         };

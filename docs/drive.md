@@ -1,6 +1,6 @@
 # Desktop control and voice
 
-Use one unrotated Niri output. Start the daemon with `wisp daemon` (`wispd` remains a compatibility alias in the Arch package). Configure a [multimodal provider](providers.md), install GIO, and bind `wisp stop` to a shortcut. Run `wisp hud` for a floating mascot with a clickable **Stop** button.
+Use one unrotated Niri output. Run `wisp` or `wisp app` to open settings and start the daemon and HUD. For command-line use, start the daemon with `wisp daemon`. Configure a [multimodal provider](providers.md), install GIO, and bind `wisp stop` to a shortcut. Run `wisp hud` separately for a floating mascot with a clickable **Stop** button.
 
 The HUD uses `wlr-layer-shell` on Niri, KDE Plasma, Sway and Hyprland. HUD support alone does not enable desktop control. On [GNOME](gnome.md), the Shell extension places the overlay.
 

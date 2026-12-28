@@ -20,6 +20,10 @@ pub fn helper(program: &str) -> Command {
 
 const AUTOSTART: &str = "[Desktop Entry]\nType=Application\nName=Wisp\nExec=systemctl --user start wispd.service\nTerminal=false\n";
 
+pub fn autostart_dir() -> Result<PathBuf> {
+    Ok(crate::app_backend::config_home()?.join("autostart"))
+}
+
 pub fn enabled(path: &Path) -> Result<bool> {
     match wisp_protocol::read_settings(path) {
         Ok(contents) => {
@@ -91,7 +95,7 @@ pub fn daemon(restart: bool) -> Result<String> {
 
 /// Opening the app brings Wisp up: the daemon if nothing answers, and the mascot, which hides without it.
 pub fn open() -> Result<()> {
-    let daemon = if crate::backend::status().is_ok() {
+    let daemon = if crate::app_backend::status().is_ok() {
         Ok(())
     } else {
         daemon(false).map(drop)
@@ -102,7 +106,31 @@ pub fn open() -> Result<()> {
 
 /// Whether Wisp is in the middle of something the user may want to stop.
 pub fn working() -> bool {
-    crate::backend::status().is_ok_and(|snap| snap.mode.is_active())
+    crate::app_backend::status().is_ok_and(|snap| snap.mode.is_active())
+}
+
+/// Run on a worker after the settings window closes. A reopened window
+/// takes ownership of the HUD, even during the final grace period.
+pub fn wait_until_idle_then_close_hud(reopened: impl FnMut() -> bool) -> Result<()> {
+    wait_for_idle(reopened, working, std::thread::sleep, close_hud)
+}
+
+fn wait_for_idle(
+    mut reopened: impl FnMut() -> bool,
+    mut active: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+    close: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Local Live can be briefly idle between turns.
+    let mut idle = 0;
+    while idle < 2 {
+        if reopened() {
+            return Ok(());
+        }
+        idle = if active() { 0 } else { idle + 1 };
+        sleep(Duration::from_millis(400));
+    }
+    if reopened() { Ok(()) } else { close() }
 }
 
 fn hud_dir() -> Result<PathBuf> {
@@ -222,6 +250,41 @@ pub fn hud(reload: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_resets_the_idle_count() -> Result<()> {
+        let mut samples = [false, true, true, false, false].into_iter();
+        let mut waits = vec![];
+        let mut closed = false;
+        wait_for_idle(
+            || false,
+            || samples.next().unwrap(),
+            |delay| waits.push(delay),
+            || {
+                closed = true;
+                Ok(())
+            },
+        )?;
+        assert!(closed);
+        assert_eq!(waits, [Duration::from_millis(400); 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_cancels_close_even_during_final_wait() -> Result<()> {
+        use std::cell::Cell;
+        for reopen_after in 0..=2 {
+            let waits = Cell::new(0);
+            wait_for_idle(
+                || waits.get() == reopen_after,
+                || false,
+                |_| waits.set(waits.get() + 1),
+                || panic!("window reopened"),
+            )?;
+            assert_eq!(waits.get(), reopen_after);
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_mascot_stays_while_wisp_works() {

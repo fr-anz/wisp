@@ -1,9 +1,49 @@
 use crate::chatgpt::Account;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use secret_service::{EncryptionType, SecretService};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
+
+pub(crate) async fn lookup_key(attribute: &str, value: &str) -> Result<String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let service = SecretService::connect(EncryptionType::Dh)
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot access Secret Service"))?;
+        let matches = service
+            .search_items(HashMap::from([("application", "wisp"), (attribute, value)]))
+            .await
+            .map_err(|_| anyhow::anyhow!("Secret Service search failed"))?;
+        let item = if let Some(item) = matches.unlocked.first() {
+            item
+        } else {
+            let item = matches
+                .locked
+                .first()
+                .context("Missing key in Secret Service")?;
+            item.unlock()
+                .await
+                .map_err(|_| anyhow::anyhow!("Cannot unlock key"))?;
+            item
+        };
+        let bytes = item
+            .get_secret()
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot read key"))?;
+        decode_key(&bytes)
+    })
+    .await
+    .context("Secret Service timed out")?
+}
+
+fn decode_key(bytes: &[u8]) -> Result<String> {
+    let key = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("Invalid key encoding"))?
+        .trim();
+    ensure!(!key.is_empty(), "Empty key in Secret Service");
+    Ok(key.to_owned())
+}
 
 pub fn safe(s: &str, max: usize) -> bool {
     !s.trim().is_empty()
@@ -230,30 +270,7 @@ impl Compatible {
         if self.config.keyring {
             let key = self
                 .key
-                .get_or_try_init(|| async {
-                    let out = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        tokio::process::Command::new("secret-tool")
-                            .args([
-                                "lookup",
-                                "application",
-                                "wisp",
-                                "endpoint",
-                                self.url.as_str(),
-                            ])
-                            .kill_on_drop(true)
-                            .output(),
-                    )
-                    .await
-                    .context("Secret Service timed out")?
-                    .context("Cannot access Secret Service")?;
-                    let key = std::str::from_utf8(&out.stdout)?.trim();
-                    ensure!(
-                        out.status.success() && !key.is_empty(),
-                        "Missing key for configured endpoint"
-                    );
-                    Ok::<_, anyhow::Error>(key.to_owned())
-                })
+                .get_or_try_init(|| lookup_key("endpoint", self.url.as_str()))
                 .await?;
             req = req.bearer_auth(key);
         }
@@ -547,6 +564,15 @@ pub(crate) async fn retry_delay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyring_keys_are_trimmed_and_invalid_values_are_redacted() {
+        assert_eq!(decode_key(b"  token\n").unwrap(), "token");
+        assert!(decode_key(b" \t\n").is_err());
+        let error = decode_key(b"private-token\xff").unwrap_err();
+        assert_eq!(format!("{error:?}"), "Invalid key encoding");
+    }
+
     #[test]
     fn only_display_replies_normalize_line_breaks() -> Result<()> {
         for kind in ["answer", "clarify"] {

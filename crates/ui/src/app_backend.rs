@@ -5,10 +5,10 @@ use std::{
     io::{Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{self, Stdio},
     time::Duration,
 };
 
+use crate::keyring;
 use uuid::Uuid;
 use wisp_protocol::{
     Command, ControlState, ProviderKind, ProviderStatus, SpeechMode, StatusSnapshot,
@@ -89,7 +89,7 @@ pub fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-fn write(path: &Path, provider: Option<&Provider>) -> Result<()> {
+pub fn write(path: &Path, provider: Option<&Provider>) -> Result<()> {
     let Some(provider) = provider else {
         return match fs::remove_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -161,20 +161,20 @@ impl LiveMode {
 
     pub fn start(self) -> Result<String> {
         match self {
-            Self::Local => local_live(send),
+            Self::Local => run_local_live(send),
             Self::Duplex(origin) => send(Command::LiveDuplexAt { origin }),
         }
     }
 }
 
 #[derive(Debug, PartialEq)]
-enum LiveTurn {
+pub enum LiveTurn {
     Stop(String),
     Silence,
     Continue,
 }
 
-fn live_turn(result: Result<String>) -> Result<LiveTurn> {
+pub fn classify_live_turn(result: Result<String>) -> Result<LiveTurn> {
     match result {
         Ok(message) if message == "Cancelled" || message.ends_with("\nCancelled") => {
             Ok(LiveTurn::Stop(message))
@@ -190,11 +190,11 @@ fn live_turn(result: Result<String>) -> Result<LiveTurn> {
     }
 }
 
-fn local_live(mut run: impl FnMut(Command) -> Result<String>) -> Result<String> {
+pub fn run_local_live(mut run: impl FnMut(Command) -> Result<String>) -> Result<String> {
     let token: Uuid = run(Command::LiveToken)?.parse()?;
     loop {
         // The control watcher displays replies and task errors as they arrive.
-        match live_turn(run(Command::LiveTurn { token }))? {
+        match classify_live_turn(run(Command::LiveTurn { token }))? {
             LiveTurn::Stop(message) => return Ok(message),
             LiveTurn::Silence => continue,
             LiveTurn::Continue => std::thread::sleep(Duration::from_millis(500)),
@@ -215,41 +215,28 @@ pub fn watch_control(after_seq: Option<u64>) -> Result<ControlState> {
     wisp_protocol::watch_control_sync(after_seq)
 }
 
-fn config_dir() -> Result<PathBuf> {
+pub(crate) fn config_home() -> Result<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|dir| dir.join("wisp"))
         .context("Set HOME or XDG_CONFIG_HOME")
+}
+
+pub fn config_dir() -> Result<PathBuf> {
+    Ok(config_home()?.join("wisp"))
 }
 
 pub fn mascot_color(value: Option<&str>) -> Result<String> {
     wisp_protocol::mascot_color(&config_dir()?, value)
 }
 
-fn secret(action: &str, url: &str) -> process::Command {
-    let mut cmd = crate::system::helper("secret-tool");
-    cmd.arg(action);
-    if action == "store" {
-        cmd.arg("--label=Wisp model provider");
-    }
-    cmd.args(["application", "wisp", "endpoint", url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
-
 pub fn stored(url: &str) -> bool {
-    secret("lookup", url).status().is_ok_and(|s| s.success())
+    keyring::has_secret(url)
 }
 
 pub fn clear(url: &str) -> Result<()> {
-    ensure!(
-        secret("clear", url).status()?.success(),
-        "Could not clear the saved key"
-    );
+    keyring::clear_secret(url)?;
     send(Command::ReloadProvider)
         .context("Key cleared. Restart the daemon to discard any cached key.")?;
     Ok(())
@@ -259,20 +246,7 @@ fn store(url: &str, key: &str) -> Result<()> {
     if key.is_empty() {
         ensure!(stored(url), "Enter an API key or unlock the system keyring");
     } else {
-        ensure!(
-            key.len() <= 4096 && key.bytes().all(|c| c.is_ascii_graphic()),
-            "Invalid API key format"
-        );
-        let mut child = secret("store", url)
-            .stdin(Stdio::piped())
-            .spawn()
-            .context("Install secret-tool to store API keys")?;
-        let written = child.stdin.take().unwrap().write_all(key.as_bytes());
-        let status = child.wait()?;
-        ensure!(
-            written.is_ok() && status.success(),
-            "Could not save key. Unlock the system keyring."
-        );
+        keyring::store_secret(url, key)?;
     }
     Ok(())
 }
@@ -294,12 +268,34 @@ pub fn models(output: &str, chat: bool) -> Vec<String> {
 }
 
 pub fn microphones(output: &str, current: &str) -> Vec<String> {
-    let mut sources = vec!["default".to_owned()];
     let names = output
         .split_once("\nAvailable microphones:\n")
         .filter(|(_, names)| !names.starts_with("Unavailable ("))
         .map_or("", |(_, names)| names);
-    for name in std::iter::once(current).chain(names.lines()) {
+    microphone_names(names.lines(), current)
+}
+
+pub fn microphones_from_sources(
+    sources: &[wisp_audio::AudioSourceInfo],
+    current: &str,
+) -> Vec<String> {
+    microphone_names(sources.iter().map(|source| source.name.as_str()), current)
+}
+
+/// Run on a blocking settings worker. Retain the selection on discovery failure.
+pub fn list_microphones(current: &str) -> Vec<String> {
+    let sources = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .and_then(|runtime| runtime.block_on(wisp_audio::list_sources()).ok())
+        .unwrap_or_default();
+    microphones_from_sources(&sources, current)
+}
+
+fn microphone_names<'a>(names: impl Iterator<Item = &'a str>, current: &'a str) -> Vec<String> {
+    let mut sources = vec!["default".to_owned()];
+    for name in std::iter::once(current).chain(names) {
         if name != "none"
             && !name.ends_with(".monitor")
             && wisp_audio::validate_source_name(name).is_ok()
@@ -324,16 +320,11 @@ pub fn catalog(url: &str, keyring: bool, key: String) -> Result<Vec<String>> {
     let mut request = client.get(reqwest::Url::parse(url)?.join("../models")?);
     if keyring {
         let token = if key.is_empty() {
-            let output = secret("lookup", url).stdout(Stdio::piped()).output()?;
-            ensure!(
-                output.status.success(),
-                "Enter an API key or unlock the system keyring"
-            );
-            String::from_utf8(output.stdout)?.trim().to_owned()
+            keyring::lookup_secret(url)?
         } else {
             key
         };
-        ensure!(!token.is_empty(), "Missing API key");
+        keyring::validate_api_key(&token)?;
         request = request.bearer_auth(token);
     }
     let response = request
@@ -358,7 +349,7 @@ pub fn catalog(url: &str, keyring: bool, key: String) -> Result<Vec<String>> {
         .collect())
 }
 
-fn valid_model(s: &str) -> bool {
+pub fn valid_model(s: &str) -> bool {
     !s.trim().is_empty()
         && s.len() <= 128
         && !s
@@ -386,8 +377,9 @@ pub fn apply(
             valid_model(&p.model),
             "Enter a model name of up to 128 bytes"
         );
+        let canonical = endpoint(&p.endpoint)?;
         if p.keyring {
-            store(&p.endpoint, key)?;
+            store(&canonical, key)?;
         }
     }
     write(path, provider)?;
@@ -543,16 +535,16 @@ mod tests {
     fn live_classifies_turns_without_retrying_transport_or_capture_errors() {
         for message in ["Cancelled", "Heard: stop\nCancelled"] {
             assert_eq!(
-                live_turn(Ok(message.into())).unwrap(),
+                classify_live_turn(Ok(message.into())).unwrap(),
                 LiveTurn::Stop(message.into())
             );
         }
         assert_eq!(
-            live_turn(Ok("Heard: hi\nHello".into())).unwrap(),
+            classify_live_turn(Ok("Heard: hi\nHello".into())).unwrap(),
             LiveTurn::Continue
         );
         assert_eq!(
-            live_turn(Err(anyhow::anyhow!("Heard: open files: failed"))).unwrap(),
+            classify_live_turn(Err(anyhow::anyhow!("Heard: open files: failed"))).unwrap(),
             LiveTurn::Continue
         );
         for message in [
@@ -561,7 +553,7 @@ mod tests {
             "Transcription failed",
         ] {
             assert_eq!(
-                live_turn(Err(anyhow::anyhow!(message)))
+                classify_live_turn(Err(anyhow::anyhow!(message)))
                     .unwrap_err()
                     .to_string(),
                 message
@@ -572,7 +564,7 @@ mod tests {
     #[test]
     fn local_live_reuses_token_after_silence_and_stops_on_cancel() {
         let mut calls = 0;
-        let result = local_live(|command| {
+        let result = run_local_live(|command| {
             calls += 1;
             match (calls, command) {
                 (1, Command::LiveToken) => Ok(Uuid::nil().to_string()),
@@ -585,7 +577,7 @@ mod tests {
         });
         assert_eq!(result.unwrap(), "Cancelled");
         assert!(
-            local_live(|cmd| {
+            run_local_live(|cmd| {
                 assert!(matches!(cmd, Command::LiveToken));
                 Ok("invalid".into())
             })
@@ -631,6 +623,37 @@ mod tests {
             "Microphone: usb\nAvailable microphones:\nUnavailable (no device)\ndiagnostic",
         ] {
             assert_eq!(microphones(reply, "usb"), ["default", "usb"]);
+        }
+    }
+
+    #[test]
+    fn typed_microphones_keep_selection_and_filter_invalid_sources() {
+        let sources = [
+            "usb",
+            "usb",
+            "none",
+            "bad name",
+            "sink.monitor",
+            "123",
+            "mic",
+        ]
+        .map(|name| wisp_audio::AudioSourceInfo {
+            name: name.into(),
+            description: String::new(),
+        });
+        assert_eq!(
+            microphones_from_sources(&sources, "mic"),
+            ["default", "mic", "usb"]
+        );
+        assert_eq!(microphones_from_sources(&[], "usb"), ["default", "usb"]);
+    }
+
+    #[test]
+    fn model_names_reject_control_and_direction_overrides() {
+        assert!(valid_model(&"a".repeat(128)));
+        assert!(valid_model("vendor/模型"));
+        for name in [" ", "bad\n", "a\u{202e}b", "a\u{2066}b", &"a".repeat(129)] {
+            assert!(!valid_model(name));
         }
     }
 

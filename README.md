@@ -10,6 +10,8 @@
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
+Wisp ships as a **single pure-Rust executable**. It provides settings (`wisp` or `wisp app`), the background daemon (`wisp daemon`), the mascot HUD (`wisp hud`), voice and desktop commands, and isolated worker processes. It runs without GTK, Qt or Python.
+
 The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**.
 
 > [!WARNING]
@@ -19,13 +21,13 @@ The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wis
 
 ## Quick start
 
-**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO and GNU coreutils. Add `at-spi2-core` for accessibility checks. Wisp runs on both desktops without Python or GStreamer. From the checkout, run these commands in your Niri session.
+**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GIO and GNU coreutils. Add `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace
 export PATH="$PWD/target/debug:$PATH"
 wisp daemon &
-wisp hud &  # Mutter 49+
+wisp hud &
 wisp doctor
 ```
 
@@ -43,14 +45,14 @@ Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 
 ### Open the desktop app
 
-Launch **Wisp** from the desktop launcher after installation, or run `wisp app` from the checkout. Opening it starts the daemon and the mascot if they aren’t running. Closing it also closes the mascot, once any current task ends. The daemon keeps running, so shortcuts still work. The native GTK4 and Libadwaita app (`wisp-app`) has four tabs.
+Launch **Wisp** from the desktop launcher after installation, or run `wisp` or `wisp app`. Opening it starts the daemon and the mascot if they aren’t running. Closing it also closes the mascot, once any current task ends. The daemon keeps running, so shortcuts still work. The settings window has four tabs.
 
 - **Control** shows live status, runs typed goals and offers **Start Live**, **Push-to-Talk** and **Stop**. Start or restart the daemon, launch or reload the HUD and pick the mascot color here.
 - **Provider & Models** starts ChatGPT browser sign-in with one click. Choose SubQ AI, OpenAI API, OpenRouter, Local (Ollama or LM Studio) or Custom for compatible endpoints. Refresh the live model picker or enter a model, then set thinking effort.
 - **Voice & Audio** selects the microphone, local recognizer and spoken feedback.
 - **Shortcuts & System** provides Niri bindings to copy and an option to start the daemon at login via the installed user service.
 
-**Test Connection** checks the model catalog without sending screenshots. **Save & Apply** reloads the provider and cancels active work. API keys use GNOME Keyring or another Secret Service via `secret-tool` from libsecret.
+**Test Connection** checks the model catalog without sending screenshots. **Save & Apply** reloads the provider and cancels active work. Wisp’s pure-Rust Secret Service client stores API keys in GNOME Keyring or another compatible keyring over D-Bus.
 
 ### Choose a vision provider from the CLI
 
@@ -80,7 +82,7 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 
 | Command | Purpose |
 | --- | --- |
-| `wisp app`, `wisp setup`, `wisp settings` | Open the desktop app. |
+| `wisp`, `wisp app`, `wisp setup`, `wisp settings` | Open the desktop app. |
 | `wisp daemon` | Start the daemon. The Arch package also provides `wispd` as a compatibility alias. |
 | `wisp hud [--software]` | Start the mascot overlay. Use `--software` to render on the CPU. |
 | `wisp model [SLUG]` | List models or select one. |
@@ -135,7 +137,7 @@ WISP_DRIVE=1 probes/desktop.sh       # Disposable nested Niri session, requires 
 packaging/arch/build.sh              # Build the x86-64 Arch package under target/arch/
 ```
 
-On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `gtk4>=4.14`, `libadwaita>=1.6` and GNU coreutils. It installs `wisp`, the `wispd` symlink, `wisp-app`, the Wisp desktop entry and icon, and the `wispd.service` user unit. Run `wisp hud` to start the built-in overlay.
+On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `coreutils`, `gcc-libs` and `glibc`. It installs one executable, `wisp`, with compatibility symlinks for `wispd`, `wisp-setup` and `wisp-app`. It also includes the desktop entry, icons, GNOME Shell extension, documentation and `wispd.service` user unit.
 
 CI runs `cargo fmt`, `cargo clippy`, and `cargo test --locked --workspace` automatically on pushes and pull requests via [GitHub Actions](.github/workflows/ci.yml) — executing inside a [Daytona](https://daytona.io) sandbox when `DAYTONA_API_KEY` is configured and falling back to a `rust:1-trixie` container job on fork PRs. You can also run the Daytona CI script locally with `uv run --python 3.12 --with "daytona[v0-sdk]" python scripts/ci-daytona.py`.
 

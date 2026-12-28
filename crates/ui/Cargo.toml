@@ -7,16 +7,26 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
 fontdue.workspace = true
 libc.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 rustix = { version = "1", features = ["fs", "time"] }
+secret-service.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tiny-skia.workspace = true
 tokio.workspace = true
+toml = "1"
+uuid.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
 wgpu.workspace = true
+winit.workspace = true
+wisp-audio.workspace = true
 wisp-protocol.workspace = true
 zbus.workspace = true

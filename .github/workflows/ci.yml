@@ -22,6 +22,11 @@ jobs:
     outputs:
       use_daytona: ${{ steps.detect.outputs.use_daytona }}
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Test CI scripts
+        run: python3 -m unittest discover -s scripts -v
+
       - name: Detect Daytona credentials
         id: detect
         env:
@@ -45,9 +50,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Test CI scripts
-        run: python3 -m unittest discover -s scripts -v
-
       - name: Install Daytona SDK
         run: python3 -m pip install --upgrade pip "daytona[v0-sdk]"
 
@@ -68,16 +70,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install GTK 4 and Libadwaita 1.6+ dev packages
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            libgtk-4-dev \
-            libadwaita-1-dev \
-            python3 \
-            pkg-config
-          rm -rf /var/lib/apt/lists/*
-          rustup component add rustfmt clippy
+      - name: Install Rust components
+        run: rustup component add rustfmt clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@v4
@@ -90,9 +84,6 @@ jobs:
           key: ${{ runner.os }}-trixie-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-trixie-cargo-
-
-      - name: Test CI scripts
-        run: python3 -m unittest discover -s scripts -v
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -107,6 +98,11 @@ jobs:
         run: |
           cargo build --locked -p wisp
           ./scripts/check-elf.sh target/debug/wisp
+
+      - name: Run headless HUD and settings smoke tests
+        run: |
+          ./target/debug/wisp --smoke-test
+          ./target/debug/wisp hud --software --smoke-test
 
   # Single stable status check for branch protection regardless of backend.
   ci:

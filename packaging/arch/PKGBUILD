@@ -1,15 +1,14 @@
 # Local development package. Run packaging/arch/build.sh from the checkout.
 pkgname=wisp-local
 pkgver=0.1.0
-pkgrel=14
+pkgrel=15
 pkgdesc='Local desktop control for Niri and GNOME with optional push-to-talk'
 arch=('x86_64')
 license=('MIT OR Apache-2.0')
-depends=('coreutils' 'gcc-libs' 'glibc' 'gtk4>=4.14' 'libadwaita>=1.6')
+depends=('coreutils' 'gcc-libs' 'glibc')
 makedepends=('cargo')
 optdepends=(
   'at-spi2-core: desktop accessibility and password detection'
-  'libsecret: optional provider key storage'
   'niri: focused window and workspace control'
   'gnome-shell: GNOME desktop control through the Wisp Shell extension'
   'libpipewire: optional native PipeWire audio and portal screen capture (loaded lazily at runtime)'
@@ -34,9 +33,10 @@ check() {
 
 package() {
     cd "wisp-$pkgver"
-    install -Dm755 target/release/{wisp,wisp-app} -t "$pkgdir/usr/bin"
+    install -Dm755 target/release/wisp -t "$pkgdir/usr/bin"
     ln -s wisp "$pkgdir/usr/bin/wispd"
-    ln -s wisp-app "$pkgdir/usr/bin/wisp-setup"
+    ln -s wisp "$pkgdir/usr/bin/wisp-setup"
+    ln -s wisp "$pkgdir/usr/bin/wisp-app"
     install -Dm644 assets/wisp.desktop "$pkgdir/usr/share/applications/wisp.desktop"
     install -Dm644 assets/wisp.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/wisp.svg"
     install -Dm644 assets/wisp-symbolic.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/wisp-symbolic.svg"

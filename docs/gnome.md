@@ -8,6 +8,8 @@ The CLI and daemon talk to the extension directly over D-Bus using `zbus`, witho
 
 ## Set up on Fedora
 
+With Rust and Cargo installed, build the single `wisp` executable from the checkout. It includes settings, the daemon, the HUD, the CLI and isolated workers.
+
 ```sh
 sudo dnf install at-spi2-core pipewire-libs
 cargo build --locked --workspace
@@ -21,11 +23,9 @@ The Rust worker `wisp --internal-capture-worker` uses `zbus 5` to open a combine
 
 For keyboard and pointer input, Wisp calls `ConnectToEIS` and uses the pure-Rust `reis` client. If EIS is unavailable, Wisp closes the session and opens a new one for the portal’s `Notify*` methods. It never mixes the two input methods in one session.
 
-Building the app also needs `gtk4-devel` and `libadwaita-devel`. To build the CLI, daemon and HUD without the settings app, run `cargo build --locked -p wisp`.
-
 `wisp gnome install` adds the extension for your user, turns on toolkit accessibility and binds **F8** to `wisp stop`. It leaves your other extensions and shortcuts alone. If F8 already runs a custom shortcut, it tells you how to add another one.
 
-**Log out and back in once.** GNOME on Wayland loads new extensions only at login. Then check the setup and start Wisp.
+**Log out and back in once.** GNOME on Wayland loads new extensions only at login. Then open settings with `wisp` or `wisp app`, or start Wisp from the command line as shown below.
 
 ```sh
 wisp doctor

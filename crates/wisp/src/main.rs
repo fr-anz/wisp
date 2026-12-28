@@ -12,6 +12,7 @@ use wisp_protocol::{
 
 const HELP: &str = "Wisp · local control
 
+  wisp [--smoke-test]      Open settings on Wayland or run the headless UI check
   wisp daemon
   wisp hud [--software] [--smoke-test]
   wisp [--detached] [--delay 1..5] GOAL
@@ -124,6 +125,29 @@ fn app_args(words: &[&str]) -> bool {
     )
 }
 
+#[derive(Debug, PartialEq)]
+enum Entry {
+    Help,
+    App(bool),
+    Daemon,
+    Cli,
+}
+
+fn entry(program: &str, words: &[&str], wayland: bool) -> Result<Entry> {
+    if matches!(words.first(), Some(&("-h" | "--help"))) {
+        return Ok(Entry::Help);
+    }
+    match (program, words) {
+        ("wispd", []) | (_, ["daemon"]) => Ok(Entry::Daemon),
+        ("wisp-app" | "wisp-setup", []) => Ok(Entry::App(false)),
+        (_, args) if app_args(args) => Ok(Entry::App(args.last() == Some(&"--smoke-test"))),
+        ("wispd" | "wisp-app" | "wisp-setup", _) => bail!("{HELP}"),
+        (_, []) if wayland => Ok(Entry::App(false)),
+        (_, []) => Ok(Entry::Help),
+        _ => Ok(Entry::Cli),
+    }
+}
+
 async fn check_helper(mut helper: tokio::process::Command, timeout: Duration) -> Result<()> {
     helper
         .stdin(std::process::Stdio::null())
@@ -168,22 +192,23 @@ fn main() -> Result<()> {
     if let Some(doctor) = wispd::atspi_worker_args(&words)? {
         return wispd::start_atspi_worker(doctor);
     }
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        print_line(HELP)?;
-        return Ok(());
-    }
-    if app_args(&words) {
-        use std::os::unix::process::CommandExt;
-        let sibling = std::env::current_exe()?.with_file_name("wisp-app");
-        let program = if sibling.is_file() {
-            sibling
-        } else {
-            "wisp-app".into()
-        };
-        return Err(std::process::Command::new(program)
-            .args(words.last().filter(|arg| **arg == "--smoke-test"))
-            .exec())
-        .context("Launch Wisp. Install wisp-app or build the workspace");
+    let exe = std::env::args_os().next().unwrap_or_default();
+    let program = std::path::Path::new(&exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    match entry(program, &words, wayland)? {
+        Entry::Help => return print_line(HELP),
+        Entry::App(smoke) => return wisp_ui::run_app(smoke),
+        Entry::Cli => {}
+        Entry::Daemon => {
+            return tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?
+                .block_on(wispd::run_daemon());
+        }
     }
     match words.as_slice() {
         ["stop"] => {
@@ -199,13 +224,6 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()?
                 .block_on(wisp_ui::run_hud(options));
-        }
-        ["daemon"] => {
-            return tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?
-                .block_on(wispd::run_daemon());
         }
         ["daemon", ..] => bail!("{HELP}"),
         ["models", "verify"] => return print_line(&models::run(false, None)?),
@@ -668,6 +686,32 @@ mod tests {
         ] {
             assert!(hud_options(&flags).is_err());
         }
+    }
+
+    #[test]
+    fn desktop_and_compatibility_entry_points() -> Result<()> {
+        assert_eq!(entry("wisp", &[], false)?, Entry::Help);
+        assert_eq!(entry("wisp", &[], true)?, Entry::App(false));
+        assert_eq!(entry("wispd", &[], true)?, Entry::Daemon);
+        assert_eq!(entry("wisp", &["daemon"], false)?, Entry::Daemon);
+        for name in ["wisp-setup", "wisp-app", "wisp"] {
+            for flag in ["-h", "--help"] {
+                assert_eq!(entry(name, &[flag], true)?, Entry::Help);
+            }
+            assert_eq!(entry(name, &["--smoke-test"], false)?, Entry::App(true));
+            if name != "wisp" {
+                assert_eq!(entry(name, &[], false)?, Entry::App(false));
+                assert!(entry(name, &["oops"], true).is_err());
+            }
+        }
+        for alias in ["app", "setup", "settings", "onboarding"] {
+            assert_eq!(entry("wisp", &[alias], false)?, Entry::App(false));
+            assert_eq!(
+                entry("wisp", &[alias, "--smoke-test"], false)?,
+                Entry::App(true)
+            );
+        }
+        Ok(())
     }
 
     #[test]
