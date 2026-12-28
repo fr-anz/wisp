@@ -43,5 +43,5 @@ Run `wisp app` (aliases `setup`, `settings` and `onboarding`) to open the native
 For hosted providers, enable the system keyring and enter a key once. Leave the field blank to reuse an existing key for that exact URL. Test Connection reads the model catalog with the entered or saved key. It sends no screenshots or inference requests. A catalog response does not guarantee vision or schema support. If the server lacks a catalog, type the model name manually.
 
 - `wisp model` marks the active model with `*`. Compatible endpoints use GET on the sibling `/models` route with an eight-second timeout and 1 MiB limit. Only the configured model appears if discovery fails.
-- `wisp model SLUG` selects a ChatGPT session model or atomically persists a compatible model in `provider.toml`.
+- `wisp model SLUG` selects and saves a model. A compatible model is stored in `provider.toml`. A ChatGPT model is stored as `chatgpt_model` in `config.toml`, and letter case does not matter. Remove that key to go back to the first model OpenAI lists for your account, which Wisp also uses if your saved model is no longer available.
 - `wisp effort` prints the current setting. Choose `low`, `medium`, `high`, `max` or `xhigh` if supported. Use `wisp effort default` to omit the request field. The ChatGPT preference lives in `config.toml`, separate from endpoint settings.
