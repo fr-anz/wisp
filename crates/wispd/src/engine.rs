@@ -11,7 +11,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{oneshot, watch};
@@ -85,7 +88,19 @@ pub struct Engine {
     cancel: watch::Sender<u64>,
     microphones: watch::Sender<usize>,
     control: watch::Sender<ControlState>,
+    hud_frozen: watch::Sender<(u64, u64)>,
+    hud_watchers: AtomicUsize,
     busy: tokio::sync::Mutex<()>,
+}
+
+const HUD_FREEZE_TIMEOUT: Duration = Duration::from_millis(80);
+
+struct HudWatcher<'a>(&'a AtomicUsize);
+
+impl Drop for HudWatcher<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The last cancellation check and process spawn share the stop lock.
@@ -198,6 +213,8 @@ impl Engine {
             cancel: watch::channel(0).0,
             microphones: watch::channel(0).0,
             control: watch::channel(ControlState::idle(0)).0,
+            hud_frozen: watch::channel((0, 0)).0,
+            hud_watchers: AtomicUsize::new(0),
             busy: tokio::sync::Mutex::new(()),
         })
     }
@@ -253,6 +270,38 @@ impl Engine {
         state.epoch += 1;
         self.cancel.send_replace(state.epoch);
     }
+    pub(super) async fn freeze_hud_for_capture(&self, epoch: u64, step: u32) -> Result<()> {
+        let mut cancel = self.cancel.subscribe();
+        let mut request = None;
+        {
+            let state = self.state.lock().unwrap();
+            ensure!(state.epoch == epoch, "Cancelled");
+            self.control.send_modify(|s| {
+                s.seq += 1;
+                // The control sequence stays monotonic across idle resets.
+                s.freeze_epoch = s.seq;
+                s.phase = "observing".into();
+                s.step = step;
+                s.action.clear();
+                s.points.clear();
+                // Snapshot before waking long polls, which drop their guards on reply.
+                if self.hud_watchers.load(Ordering::Relaxed) != 0 {
+                    request = Some((s.freeze_epoch, s.seq));
+                }
+            });
+        }
+        let Some((freeze_epoch, seq)) = request else {
+            return Ok(());
+        };
+        let mut frozen = self.hud_frozen.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => bail!("Cancelled"),
+            _ = tokio::time::timeout(HUD_FREEZE_TIMEOUT,
+                frozen.wait_for(|&(e, s)| e >= freeze_epoch && s >= seq)) => Ok(()),
+        }
+    }
+
     pub async fn handle(&self, command: Command) -> Result<String> {
         self.handle_delayed(command, 0).await
     }
@@ -262,7 +311,17 @@ impl Engine {
             delay_secs == 0 || (delay_secs <= 5 && matches!(command, Drive { .. })),
             "Invalid command delay"
         );
+        if let HudFrozen { epoch, seq } = command {
+            self.hud_frozen.send_modify(|cur| {
+                if (epoch, seq) > *cur {
+                    *cur = (epoch, seq);
+                }
+            });
+            return Ok("ok".into());
+        }
         if let WatchControlJson { after_seq } = command {
+            self.hud_watchers.fetch_add(1, Ordering::Relaxed);
+            let _watcher = HudWatcher(&self.hud_watchers);
             let mut rx = self.control.subscribe();
             let _ = tokio::time::timeout(
                 Duration::from_secs(8),
@@ -800,6 +859,120 @@ impl Engine {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hud_tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::time::Instant;
+
+    fn setup() -> Result<(tempfile::TempDir, Engine)> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        engine.control.send_modify(|s| {
+            s.active = true;
+            s.phase = "acting".into();
+            s.seq = 3;
+        });
+        Ok((dir, engine))
+    }
+
+    // Poll in a fixed order without scheduler sleeps or a live socket.
+    fn watch(engine: &Engine) -> impl Future<Output = Result<String>> + '_ {
+        let mut poll = Box::pin(engine.handle(Command::WatchControlJson {
+            after_seq: Some(engine.control.borrow().seq),
+        }));
+        assert!(poll.as_mut().now_or_never().is_none());
+        assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 1);
+        poll
+    }
+
+    #[tokio::test]
+    async fn headless_freeze_never_yields_after_disconnect() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        drop(watch(&engine));
+        assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 0);
+        let start = Instant::now();
+        engine
+            .freeze_hud_for_capture(0, 1)
+            .now_or_never()
+            .unwrap()?;
+        assert!(start.elapsed() < Duration::from_millis(10));
+        let first = engine.control.borrow().clone();
+        assert_eq!(first.seq, 4);
+        assert!(first.freeze_epoch > 0);
+        engine
+            .control
+            .send_replace(ControlState::idle(first.seq + 1));
+        engine
+            .freeze_hud_for_capture(0, 2)
+            .now_or_never()
+            .unwrap()?;
+        assert!(engine.control.borrow().freeze_epoch > first.freeze_epoch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn freeze_waits_for_both_coordinates_while_busy() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let _busy = engine.busy.lock().await;
+        let _provider = engine.provider.lock().await;
+        let watcher = watch(&engine);
+        let mut freeze = std::pin::pin!(engine.freeze_hud_for_capture(0, 2));
+        assert!(freeze.as_mut().now_or_never().is_none());
+        let state: ControlState = serde_json::from_str(&watcher.now_or_never().unwrap()?)?;
+        assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 0);
+        assert_eq!((state.phase.as_str(), state.step), ("observing", 2));
+        let (epoch, seq) = (state.freeze_epoch, state.seq);
+        for (epoch, seq) in [(epoch - 1, seq), (epoch, seq - 1)] {
+            engine.handle(Command::HudFrozen { epoch, seq }).await?;
+            assert!(freeze.as_mut().now_or_never().is_none());
+        }
+        let start = Instant::now();
+        assert_eq!(
+            engine
+                .handle(Command::HudFrozen { epoch, seq })
+                .now_or_never()
+                .unwrap()?,
+            "ok"
+        );
+        freeze.now_or_never().unwrap()?;
+        assert!(start.elapsed() < Duration::from_millis(20));
+        engine
+            .handle(Command::HudFrozen { epoch: 0, seq: 0 })
+            .await?;
+        assert_eq!(*engine.hud_frozen.borrow(), (epoch, seq));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_stalled_hud() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let _watcher = watch(&engine);
+        let mut freeze = std::pin::pin!(engine.freeze_hud_for_capture(0, 1));
+        assert!(freeze.as_mut().now_or_never().is_none());
+        let start = Instant::now();
+        engine.handle(Command::Stop).await?;
+        assert_eq!(
+            freeze.now_or_never().unwrap().unwrap_err().to_string(),
+            "Cancelled"
+        );
+        assert!(start.elapsed() < Duration::from_millis(25));
+        assert!(engine.freeze_hud_for_capture(0, 2).await.is_err());
+        assert_eq!(engine.control.borrow().freeze_epoch, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_hud_times_out_without_stop() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let _watcher = watch(&engine);
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), engine.freeze_hud_for_capture(0, 1)).await??;
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod ipc_tests {

@@ -4,12 +4,12 @@ Wisp runs on GNOME Shell 48 to 51 on Wayland with **one unrotated monitor**. Tes
 
 GNOME’s own permission dialog controls screen capture, mouse and keyboard. A small Shell extension lists windows, changes focus and switches workspaces. The extension never captures the screen or sends input.
 
-The CLI and daemon talk to the extension directly over D-Bus using `zbus`, without launching `busctl` or `gdbus`. The extension authenticates the HUD process using the D-Bus sender’s PID and `/proc`, then checks whether Mutter supports pinning the mascot above other windows without taking focus. Mutter 49+ supports pinning. On Mutter 48 the HUD stays hidden, so use **F8** or `wisp stop`.
+The CLI and daemon talk to the extension directly over D-Bus using `zbus`, without launching `busctl` or `gdbus`. The extension authenticates the `dev.wisp.Hud` process using the D-Bus sender’s PID and `/proc`, then checks whether Mutter supports pinning the mascot above other windows without taking focus. Mutter 49+ supports pinning. On Mutter 48 the HUD stays hidden, so use **F8** or `wisp stop`.
 
 ## Set up on Fedora
 
 ```sh
-sudo dnf install quickshell at-spi2-core pipewire-libs
+sudo dnf install at-spi2-core pipewire-libs
 cargo build --locked --workspace
 export PATH="$PWD/target/debug:$PATH"
 wisp gnome install
@@ -21,7 +21,7 @@ The Rust worker `wisp --internal-capture-worker` uses `zbus 5` to open a combine
 
 For keyboard and pointer input, Wisp calls `ConnectToEIS` and uses the pure-Rust `reis` client. If EIS is unavailable, Wisp closes the session and opens a new one for the portal’s `Notify*` methods. It never mixes the two input methods in one session.
 
-Building the app also needs `gtk4-devel` and `libadwaita-devel`. To build just the CLI and daemon, run `cargo build --locked -p wisp`.
+Building the app also needs `gtk4-devel` and `libadwaita-devel`. To build the CLI, daemon and HUD without the settings app, run `cargo build --locked -p wisp`.
 
 `wisp gnome install` adds the extension for your user, turns on toolkit accessibility and binds **F8** to `wisp stop`. It leaves your other extensions and shortcuts alone. If F8 already runs a custom shortcut, it tells you how to add another one.
 
@@ -30,7 +30,7 @@ Building the app also needs `gtk4-devel` and `libadwaita-devel`. To build just t
 ```sh
 wisp doctor
 wisp daemon &
-qs -p ui/overlay.qml &
+wisp hud &  # Mutter 49+
 wisp "Open Calculator"
 ```
 

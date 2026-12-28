@@ -225,20 +225,20 @@ mod tests {
     }
 
     #[test]
-    fn quickshell_requires_a_matching_registration_before_mapping() {
-        let qml = include_str!("../../../../ui/overlay.qml");
+    fn hud_requires_a_matching_registration_before_mapping() {
+        let hud = include_str!("../../../ui/src/hud_wayland.rs");
         for required in [
-            "dev.wisp.Shell.RegisterHudParent",
-            "String(Quickshell.processId)",
-            "reply.version === 1",
-            "reply.pid === Quickshell.processId",
-            r#"reply.app_id === "wisp-cursor""#,
-            "reply.hud_pinning_supported === true",
-            "root.pinned = code === 0 && supported && root.shown",
+            r#""dev.wisp.Shell""#,
+            r#""RegisterHud""#,
+            r#""dev.wisp.Hud""#,
+            "reply.version == 1",
+            "reply.pid == std::process::id()",
+            "reply.app_id == APP_ID",
+            "reply.hud_pinning_supported",
+            "set_app_id(APP_ID",
         ] {
-            assert!(qml.contains(required), "missing {required}");
+            assert!(hud.contains(required), "missing {required}");
         }
-        assert!(!qml.contains("dev.wisp.Shell.Snapshot"));
     }
 
     #[test]

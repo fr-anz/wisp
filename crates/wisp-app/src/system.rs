@@ -2,8 +2,13 @@ use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     io::Write,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::MetadataExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 // Bound short-lived helpers. The protocol handles IPC deadlines separately.
@@ -95,71 +100,123 @@ pub fn open() -> Result<()> {
     daemon
 }
 
-/// Starts the HUD. A running one is kept unless `reload` is set.
-fn launch(qs: impl Fn(&[&str]) -> std::io::Result<Output>, reload: bool) -> Result<String> {
-    if reload {
-        qs(&["kill"])?;
-    }
-    let result = qs(&["-d", "-n"])?;
-    // timeout(1) reports a missing program as 127.
-    ensure!(
-        result.status.code() != Some(127),
-        "Install Quickshell to see the mascot"
-    );
-    ensure!(
-        result.status.success(),
-        "Could not launch the HUD. {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok("HUD launched".into())
-}
-
 /// Whether Wisp is in the middle of something the user may want to stop.
 pub fn working() -> bool {
     crate::backend::status().is_ok_and(|snap| snap.mode.is_active())
 }
 
-pub fn close_hud() -> Result<()> {
-    overlay()?(&["kill"])?;
+fn hud_dir() -> Result<PathBuf> {
+    Ok(wisp_protocol::socket_path()?.parent().unwrap().to_owned())
+}
+
+fn running(dir: &Path) -> Result<bool> {
+    let file = match fs::File::open(dir.join("hud.lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+// Verify the lock belongs to this process, including during PID publication or reuse.
+fn owns_lock(dir: &Path, pid: i32) -> Result<bool> {
+    let lock = fs::metadata(dir.join("hud.lock"))?;
+    for entry in fs::read_dir(format!("/proc/{pid}/fd"))?.flatten() {
+        if let Ok(meta) = fs::metadata(entry.path())
+            && (meta.dev(), meta.ino()) == (lock.dev(), lock.ino())
+            && let Ok(info) = fs::read_to_string(
+                PathBuf::from(format!("/proc/{pid}/fdinfo")).join(entry.file_name()),
+            )
+            && info.lines().any(|line| {
+                line.starts_with("lock:") && line.contains("FLOCK") && line.contains("WRITE")
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn signal_owner(dir: &Path) -> Result<()> {
+    // Pin the process before inspecting /proc. A numeric kill after the check
+    // could signal a different process if the HUD exited in between.
+    unsafe extern "C" {
+        fn pidfd_open(pid: i32, flags: u32) -> i32;
+        fn pidfd_send_signal(fd: i32, sig: i32, info: *const std::ffi::c_void, flags: u32) -> i32;
+    }
+    let pid: i32 = wisp_protocol::read_settings(&dir.join("hud.pid"))?
+        .trim()
+        .parse()?;
+    ensure!(pid > 1, "Invalid HUD PID");
+    // SAFETY: pidfd_open returns a fresh owned descriptor or -1.
+    let raw = unsafe { pidfd_open(pid, 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    ensure!(owns_lock(dir, pid)?, "HUD PID does not own hud.lock");
+    // SAFETY: fd is live and null requests kernel-generated SIGTERM info.
+    if unsafe { pidfd_send_signal(fd.as_raw_fd(), 15, std::ptr::null(), 0) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(())
 }
 
-pub fn hud(reload: bool) -> Result<String> {
-    launch(overlay()?, reload)
+fn terminate(dir: &Path) -> Result<()> {
+    // The owner publishes the PID just after acquiring the lock and removes
+    // it just before unlocking. Allow either transition to finish.
+    let publication = Instant::now() + Duration::from_millis(150);
+    while running(dir)? {
+        match signal_owner(dir) {
+            Ok(()) => break,
+            Err(_) if Instant::now() < publication => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while running(dir)? {
+        ensure!(Instant::now() < deadline, "HUD did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
-/// Runs Quickshell on the installed overlay, or on the one in a source checkout.
-fn overlay() -> Result<impl Fn(&[&str]) -> std::io::Result<Output>> {
-    let exe = std::env::current_exe()?;
-    let installed = Path::new("/usr/share/wisp/overlay.qml");
-    let path = if installed.is_file() {
-        installed.to_path_buf()
+pub fn close_hud() -> Result<()> {
+    terminate(&hud_dir()?)
+}
+
+fn launch(dir: &Path, program: &Path, reload: bool) -> Result<String> {
+    if reload {
+        terminate(dir)?;
+    } else if running(dir)? {
+        return Ok("HUD already running".into());
+    }
+    let mut child = Command::new(program)
+        .arg("hud")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Could not launch wisp hud")?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok("HUD launched".into())
+}
+
+pub fn hud(reload: bool) -> Result<String> {
+    let sibling = std::env::current_exe()?.with_file_name("wisp");
+    let program = if sibling.is_file() {
+        &sibling
     } else {
-        let target = exe
-            .ancestors()
-            .nth(2)
-            .filter(|p| p.ends_with("target"))
-            .context("Install the Wisp HUD")?;
-        target
-            .parent()
-            .context("Missing project root")?
-            .join("ui/overlay.qml")
+        Path::new("wisp")
     };
-    ensure!(path.exists(), "Wisp overlay.qml is missing");
-    // The HUD runs `wisp`, which a launcher's PATH may lack in a source checkout.
-    let mut dirs: Vec<_> = exe.parent().map(Path::to_path_buf).into_iter().collect();
-    dirs.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let search = std::env::join_paths(dirs)?;
-    Ok(move |args: &[&str]| {
-        helper("qs")
-            .arg("-p")
-            .arg(&path)
-            .args(args)
-            .env("PATH", &search)
-            .output()
-    })
+    launch(&hud_dir()?, program, reload)
 }
 
 #[cfg(test)]
@@ -194,30 +251,51 @@ mod tests {
     }
 
     #[test]
-    fn opening_keeps_a_running_hud_and_reports_failures() {
-        use std::{cell::RefCell, os::unix::process::ExitStatusExt, process::ExitStatus};
-        let calls = RefCell::new(Vec::new());
-        let run = |code: i32, reload: bool| {
-            calls.borrow_mut().clear();
-            launch(
-                |args| {
-                    calls.borrow_mut().push(args.join(" "));
-                    Ok(Output {
-                        status: ExitStatus::from_raw(code << 8),
-                        stdout: vec![],
-                        stderr: b"broken".to_vec(),
-                    })
-                },
-                reload,
-            )
-        };
-        run(0, false).unwrap();
-        assert_eq!(*calls.borrow(), ["-d -n"]);
-        run(0, true).unwrap();
-        assert_eq!(*calls.borrow(), ["kill", "-d -n"]);
-        let error = |code| run(code, false).unwrap_err().to_string();
-        assert!(error(127).contains("Install Quickshell"));
-        assert!(error(1).contains("broken"));
+    fn opening_keeps_a_running_hud_and_reports_failures() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let missing = dir.join("missing");
+        let lock = fs::File::create(dir.join("hud.lock"))?;
+        lock.lock()?;
+        assert_eq!(launch(dir, &missing, false)?, "HUD already running");
+        assert!(owns_lock(dir, std::process::id() as i32)?);
+        fs::write(dir.join("hud.pid"), "0")?;
+        assert!(launch(dir, &missing, true).is_err());
+        drop(lock);
+        terminate(dir)?;
+        assert!(launch(dir, &missing, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn close_targets_the_live_lock_owner() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "WISP_TEST_HUD_OWNER_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let lock = fs::File::create(dir.join("hud.lock"))?;
+            lock.lock()?;
+            fs::write(dir.join("hud.pid"), std::process::id().to_string())?;
+            // Parent closes the pipe on test failure.
+            std::io::stdin().read_line(&mut String::new())?;
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let mut owner = Command::new(std::env::current_exe()?)
+            .arg("close_targets_the_live_lock_owner")
+            .env(CHILD, tmp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !tmp.path().join("hud.pid").exists() {
+            ensure!(Instant::now() < deadline, "Owner did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        terminate(tmp.path())?;
+        assert_eq!(owner.wait()?.signal(), Some(15));
+        assert!(!running(tmp.path())?);
+        Ok(())
     }
 
     #[test]

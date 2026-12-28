@@ -330,6 +330,7 @@ impl Controlling<'_> {
                 return false;
             }
             s.seq += 1;
+            s.freeze_epoch = 0;
             s.phase = phase.into();
             s.step = step;
             s.action = action.map(Step::label).unwrap_or_default();
@@ -945,6 +946,7 @@ impl Engine {
             .as_ref()
             .and_then(|cache| cache.match_goal(goal, initial_app.as_deref()));
         let started = Instant::now();
+        self.freeze_hud_for_capture(epoch, 1).await?;
         let mut stream = Stream::start(output_flipped(&initial))?;
         let current = Observation::capture(&mut stream, initial, &self.atspi).await?;
         let mut session = DriveSession {
@@ -1125,7 +1127,8 @@ impl Engine {
                     "rejected",
                     &error.to_string(),
                 )?;
-                indicator.update("observing", progress.actions as u32 + 1, None);
+                self.freeze_hud_for_capture(epoch, progress.actions as u32 + 1)
+                    .await?;
                 let start = Instant::now();
                 *current = Observation::read(stream, &self.atspi).await?;
                 timing.observe_ms += start.elapsed().as_millis();
@@ -1154,7 +1157,7 @@ impl Engine {
                 Err(error) => {
                     *had_error = true;
                     progress.record(raw, "rejected", &error.to_string())?;
-                    indicator.update("observing", number, None);
+                    self.freeze_hud_for_capture(epoch, number).await?;
                     let start = Instant::now();
                     *current = Observation::read(stream, &self.atspi).await?;
                     timing.observe_ms += start.elapsed().as_millis();
@@ -1199,7 +1202,7 @@ impl Engine {
                 progress.record(raw, "changed", "Batched step executed")?;
                 continue;
             }
-            indicator.update("observing", number, None);
+            self.freeze_hud_for_capture(epoch, number).await?;
             let observing = Instant::now();
             let expected = launch.map(LaunchTarget::from_entry);
             let verified = |focus: Option<&Window>| match &step {
@@ -1932,6 +1935,7 @@ log.write("EOF\n")
     fn live_control_redacts_text_and_resets_on_drop() {
         let (sender, receiver) = tokio::sync::watch::channel(ControlState {
             active: true,
+            freeze_epoch: 3,
             ..ControlState::idle(3)
         });
         {
@@ -1939,6 +1943,7 @@ log.write("EOF\n")
             guard.update("acting", 1, Some(&Step::Text("private".into())));
             assert_eq!(receiver.borrow().action, "Type");
             assert_eq!(receiver.borrow().seq, 4);
+            assert_eq!(receiver.borrow().freeze_epoch, 0);
             guard.update("acting", 2, Some(&Step::Drag(1, 2, 3, 4)));
             assert_eq!(receiver.borrow().points, [[1, 2], [3, 4]]);
         }

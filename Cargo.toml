@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/audio", "crates/capture", "crates/wisp", "crates/wispd", "crates/wisp-app"]
+members = ["crates/protocol", "crates/audio", "crates/capture", "crates/ui", "crates/wisp", "crates/wispd", "crates/wisp-app"]
 
 [workspace.package]
 edition = "2024"
@@ -22,5 +22,13 @@ libloading = "0.9"
 libc = "0.2"
 pulseaudio = "0.3"
 reis = { version = "0.7", features = ["tokio"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "vulkan", "wgsl"] }
+tiny-skia = "0.12"
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wisp-audio = { path = "crates/audio" }
 wisp-capture = { path = "crates/capture" }
+wisp-ui = { path = "crates/ui" }

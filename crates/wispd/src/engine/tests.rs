@@ -559,28 +559,13 @@ fn memory_redacts_goals_and_summaries_without_losing_ordinary_replies() {
 
 #[test]
 fn hud_freezes_pose_for_screen_comparisons() {
-    fn qml(source: &str) -> String {
-        source
-            .lines()
-            .map(|line| line.split("//").next().unwrap())
-            .flat_map(str::split_whitespace)
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-    let overlay = qml(include_str!("../../../../ui/overlay.qml"));
-    assert!(overlay.contains(concat!(
-        "readonly property bool still: !glide.running && !tap.running && (root.state.phase === \"observing\" ",
-        "|| root.state.phase === \"acting\" && !root.state.points.length && action !== \"Launch\")"
-    )));
-    assert!(overlay.contains("still: cursor.still"));
-    let avatar = qml(include_str!("../../../../ui/WispAvatar.qml"));
-    assert!(
-        avatar.contains("readonly property bool animating: active && !still && !reducedMotion")
-    );
-    assert!(avatar.contains("FrameAnimation { running: root.animating && !root.paused;"));
-    assert!(avatar.contains("readonly property var held: goal(\"hold\", 0)"));
-    assert!(avatar.contains("readonly property var shown: still ? held :"));
-    assert!(avatar.contains("readonly property string face: still ? \"neutral\" :"));
-    let shader = include_str!("../../../../ui/wisp.frag");
-    assert!(shader.contains("void main()"));
+    let state = include_str!("../../../ui/src/hud_state.rs");
+    assert!(state.contains("self.freeze_requested.is_some()"));
+    assert!(state.contains("still: self.still()"));
+    let avatar = include_str!("../../../ui/src/avatar.rs");
+    assert!(avatar.contains("if motion.still"));
+    assert!(avatar.contains("if self.still"));
+    assert!(avatar.contains(r#"include_str!("wisp.wgsl")"#));
+    let shader = include_str!("../../../ui/src/wisp.wgsl");
+    assert!(shader.contains("@fragment fn fs_main"));
 }

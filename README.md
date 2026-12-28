@@ -10,7 +10,7 @@
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
-The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**.
+The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**.
 
 > [!WARNING]
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
@@ -19,15 +19,17 @@ The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what W
 
 ## Quick start
 
-**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO and GNU coreutils. Add Quickshell for the HUD and `at-spi2-core` for accessibility checks. Wisp runs on both desktops without Python or GStreamer. From the checkout, run these commands in your Niri session.
+**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO and GNU coreutils. Add `at-spi2-core` for accessibility checks. Wisp runs on both desktops without Python or GStreamer. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace
 export PATH="$PWD/target/debug:$PATH"
 wisp daemon &
-qs -p ui/overlay.qml &
+wisp hud &  # Mutter 49+
 wisp doctor
 ```
+
+In a VM, use `wisp hud --software` to force transparent software rendering. Wisp automatically falls back from `wgpu 30` (WGSL) to `tiny-skia` (Wayland `wl_shm`) when transparent Vulkan rendering is unavailable.
 
 ### Bind Stop and voice shortcuts
 
@@ -80,6 +82,7 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 | --- | --- |
 | `wisp app`, `wisp setup`, `wisp settings` | Open the desktop app. |
 | `wisp daemon` | Start the daemon. The Arch package also provides `wispd` as a compatibility alias. |
+| `wisp hud [--software]` | Start the mascot overlay. Use `--software` to render on the CPU. |
 | `wisp model [SLUG]` | List models or select one. |
 | `wisp effort [default\|low\|medium\|high\|max\|xhigh]` | Show or set reasoning effort. |
 | `wisp reload-provider` | Reload provider settings and clear task history. |
@@ -132,7 +135,7 @@ WISP_DRIVE=1 probes/desktop.sh       # Disposable nested Niri session, requires 
 packaging/arch/build.sh              # Build the x86-64 Arch package under target/arch/
 ```
 
-On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `gtk4>=4.14`, `libadwaita>=1.6` and GNU coreutils. It installs `wisp`, the `wispd` symlink, `wisp-app`, the Wisp desktop entry and icon, the HUD and the `wispd.service` user unit. Start the packaged overlay with `qs -p /usr/share/wisp/overlay.qml`.
+On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `gtk4>=4.14`, `libadwaita>=1.6` and GNU coreutils. It installs `wisp`, the `wispd` symlink, `wisp-app`, the Wisp desktop entry and icon, and the `wispd.service` user unit. Run `wisp hud` to start the built-in overlay.
 
 CI runs `cargo fmt`, `cargo clippy`, and `cargo test --locked --workspace` automatically on pushes and pull requests via [GitHub Actions](.github/workflows/ci.yml) — executing inside a [Daytona](https://daytona.io) sandbox when `DAYTONA_API_KEY` is configured and falling back to a `rust:1-trixie` container job on fork PRs. You can also run the Daytona CI script locally with `uv run --python 3.12 --with "daytona[v0-sdk]" python scripts/ci-daytona.py`.
 

@@ -13,6 +13,7 @@ use wisp_protocol::{
 const HELP: &str = "Wisp · local control
 
   wisp daemon
+  wisp hud [--software] [--smoke-test]
   wisp [--detached] [--delay 1..5] GOAL
   wisp login [--consent] | logout
   wisp app [--smoke-test]   Open Wisp (aliases: setup, settings, onboarding)
@@ -90,9 +91,9 @@ fn parse(args: &[String]) -> Result<Command> {
         ["release"] => Command::Release,
         [
             "app" | "setup" | "settings" | "onboarding" | "effort" | "reload-provider" | "ptt"
-            | "talk" | "live" | "login" | "logout" | "model" | "models" | "status" | "doctor"
-            | "speech" | "stt" | "watch-control" | "watch-mic" | "mic" | "stop" | "listen"
-            | "release" | "reset" | "help" | "daemon" | "color",
+            | "hud" | "talk" | "live" | "login" | "logout" | "model" | "models" | "status"
+            | "doctor" | "speech" | "stt" | "watch-control" | "watch-mic" | "mic" | "stop"
+            | "listen" | "release" | "reset" | "help" | "daemon" | "color",
             ..,
         ] => bail!("{HELP}"),
         [_, ..]
@@ -143,6 +144,18 @@ async fn check_atspi() -> Result<()> {
     check_helper(worker, Duration::from_millis(1500)).await
 }
 
+fn hud_options(flags: &[&str]) -> Result<wisp_ui::HudOptions> {
+    let mut options = wisp_ui::HudOptions::default();
+    for flag in flags {
+        match *flag {
+            "--software" if !options.software => options.software = true,
+            "--smoke-test" if !options.smoke_test => options.smoke_test = true,
+            _ => bail!("{HELP}"),
+        }
+    }
+    Ok(options)
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -179,6 +192,13 @@ fn main() -> Result<()> {
                 0,
                 RequestOwnership::Connection,
             )?);
+        }
+        ["hud", flags @ ..] => {
+            let options = hud_options(flags)?;
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(wisp_ui::run_hud(options));
         }
         ["daemon"] => {
             return tokio::runtime::Builder::new_multi_thread()
@@ -253,7 +273,8 @@ async fn doctor(json_output: bool) -> Result<()> {
         None
     };
     let mut tools = serde_json::Map::new();
-    for name in ["curl", "sha256sum", "qs", "whisper-cli"] {
+    lines.push("Mascot HUD: built-in (wisp hud)".into());
+    for name in ["curl", "sha256sum", "whisper-cli"] {
         use std::os::unix::fs::PermissionsExt;
         let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|p| {
             p.join(name)
@@ -290,7 +311,7 @@ async fn doctor(json_output: bool) -> Result<()> {
             &json!({
                 "atspi":{"ok":atspi.is_ok(),"summary":atspi_summary,"error":atspi.err().map(|e|e.to_string())},
                 "audio":{"pipewire_library":backend.pipewire_library,"pulseaudio_fallback":backend.pulseaudio_fallback},
-                "gnome":gnome, "tools":tools, "models":models,
+                "mascot_hud":"built-in (wisp hud)", "gnome":gnome, "tools":tools, "models":models,
                 "daemon_online":daemon.is_ok(), "daemon":daemon.as_ref().ok(),
                 "daemon_error":daemon.as_ref().err().map(|e|format!("{e:#}")),
             })
@@ -628,6 +649,28 @@ mod tests {
     }
 
     #[test]
+    fn hud_flags_are_independent_and_exclusive() {
+        for flags in [
+            vec![],
+            vec!["--software"],
+            vec!["--smoke-test"],
+            vec!["--software", "--smoke-test"],
+            vec!["--smoke-test", "--software"],
+        ] {
+            let opts = hud_options(&flags).unwrap();
+            assert_eq!(opts.software, flags.contains(&"--software"));
+            assert_eq!(opts.smoke_test, flags.contains(&"--smoke-test"));
+        }
+        for flags in [
+            vec!["foo"],
+            vec!["--software", "--software"],
+            vec!["--smoke-test", "extra"],
+        ] {
+            assert!(hud_options(&flags).is_err());
+        }
+    }
+
+    #[test]
     fn app_and_provider_commands() {
         assert!(app_args(&["--smoke-test"]));
         for alias in ["app", "setup", "settings", "onboarding"] {
@@ -717,6 +760,8 @@ mod tests {
             "--delay 1 daemon extra",
             "--detached stop",
             "doctor --bad",
+            "hud foo",
+            "hud --bad",
             "--detached",
             "--detached --detached talk",
         ] {

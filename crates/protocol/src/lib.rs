@@ -77,6 +77,7 @@ impl Request {
 pub enum Command {
     Stt { backend: Option<SttBackend> },
     WatchControlJson { after_seq: Option<u64> },
+    HudFrozen { epoch: u64, seq: u64 },
     WatchControl { after: Option<bool> },
     Drive { goal: String },
     Login { consent: bool },
@@ -350,6 +351,16 @@ pub fn watch_control_sync(after_seq: Option<u64>) -> Result<ControlState> {
     Ok(serde_json::from_str(&message)?)
 }
 
+/// Acknowledge a frozen HUD frame after committing it to the compositor.
+pub fn hud_frozen_sync(epoch: u64, seq: u64) -> Result<()> {
+    request_sync(
+        Command::HudFrozen { epoch, seq },
+        0,
+        RequestOwnership::Connection,
+    )?;
+    Ok(())
+}
+
 pub const SPEECH_MODEL: &str = "ggml-tiny.en.bin";
 pub const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 
@@ -417,6 +428,9 @@ pub struct ControlState {
     pub heard: String,
     #[serde(default)]
     pub reply: String,
+    /// Nonzero while the HUD should display its fixed comparison frame.
+    #[serde(default)]
+    pub freeze_epoch: u64,
     pub seq: u64,
 }
 impl ControlState {
@@ -430,6 +444,7 @@ impl ControlState {
             level: 0.,
             heard: String::new(),
             reply: String::new(),
+            freeze_epoch: 0,
             seq,
         }
     }
@@ -529,6 +544,28 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hud_freeze_wire_format() {
+        let mut json = serde_json::to_value(ControlState::idle(42)).unwrap();
+        assert_eq!(
+            json.as_object_mut().unwrap().remove("freeze_epoch"),
+            Some(0.into())
+        );
+        let legacy: ControlState = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy.freeze_epoch, 0);
+        json["freeze_epoch"] = 7.into();
+        let frozen: ControlState = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!((frozen.freeze_epoch, frozen.seq), (7, 42));
+        assert_eq!(serde_json::to_value(frozen).unwrap(), json);
+
+        let wire = r#"{"hud_frozen":{"epoch":7,"seq":42}}"#;
+        let ack: Command = serde_json::from_str(wire).unwrap();
+        assert!(matches!(ack, Command::HudFrozen { epoch: 7, seq: 42 }));
+        assert_eq!(serde_json::to_string(&ack).unwrap(), wire);
+        assert_eq!(ack.default_ownership(), RequestOwnership::Connection);
+        assert_eq!(ack.timeout(), Duration::from_secs(10));
+    }
+
     #[test]
     fn desktop_commands_have_no_mode() {
         let drive = Command::Drive {
