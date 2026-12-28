@@ -106,6 +106,7 @@ fn launch_entry(app: &str) -> Result<(String, String)> {
             "foot",
             "kitty",
             "Alacritty",
+            "org.gnome.Ptyxis",
             "org.gnome.Terminal",
             "org.gnome.Console",
             "org.kde.konsole",
@@ -117,6 +118,17 @@ fn launch_entry(app: &str) -> Result<(String, String)> {
     let entry = linux::desktop_file(ids).or_else(|_| linux::desktop_named(id))?;
     ensure!(!blocked(&entry.0), "Password manager blocked");
     Ok(entry)
+}
+
+/// Accepts a partial name when no app has that exact one. The model can then correct a guess
+/// from the error. The local fast path stays exact, so a loose phrase still reaches the model.
+fn find_entry(app: &str) -> Result<(String, String)> {
+    ensure!(!fastpath::blocked(app), "Password manager blocked");
+    launch_entry(app).or_else(|_| {
+        linux::desktop_similar(app.strip_suffix(".desktop").unwrap_or(app), |name| {
+            blocked(name) || fastpath::blocked(name)
+        })
+    })
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
@@ -472,6 +484,11 @@ pub(super) fn sharing_stopped() -> tokio::sync::watch::Receiver<u64> {
     portal::stopped()
 }
 
+/// Whether GNOME's permission dialog is open, and if so whether it had to be opened again.
+pub(super) fn asking() -> tokio::sync::watch::Receiver<Option<bool>> {
+    portal::asking()
+}
+
 pub(super) fn start_stream(flip_y: bool) -> Result<Stream> {
     Stream::start(flip_y)
 }
@@ -763,7 +780,7 @@ impl Engine {
         let step = Step::parse(raw)?;
         scene.validate(&step)?;
         let launch = match &step {
-            Step::Launch(app) => Some(launch_entry(app)?),
+            Step::Launch(app) => Some(find_entry(app)?),
             _ => None,
         };
         self.dispatch_step(
@@ -1098,7 +1115,7 @@ impl Engine {
                 ensure!(unchanged, "Reassess the changed workspace");
                 current.scene.validate(&step)?;
                 let launch = match &step {
-                    Step::Launch(app) => Some(launch_entry(app)?),
+                    Step::Launch(app) => Some(find_entry(app)?),
                     _ => None,
                 };
                 Ok((step, launch))

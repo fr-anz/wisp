@@ -266,6 +266,32 @@ async fn ptt_toggle_release_and_discard() {
     }
 }
 
+#[test]
+fn permission_prompt_restores_the_interrupted_phase() {
+    let mut state = ControlState {
+        active: true,
+        phase: "observing".into(),
+        ..ControlState::idle(4)
+    };
+    let mut before = None;
+    assert!(!permission_state(&mut state, &mut before, None));
+    assert!(permission_state(&mut state, &mut before, Some(false)));
+    assert_eq!((state.phase.as_str(), state.seq), ("permission", 5));
+    let first = state.action.clone();
+    assert!(permission_state(&mut state, &mut before, Some(true)));
+    assert!(state.action != first && state.action.contains("Allow Remote Interaction"));
+    assert!(permission_state(&mut state, &mut before, None));
+    assert_eq!(
+        (state.phase.as_str(), state.action.as_str()),
+        ("observing", "")
+    );
+    // A stop while the dialog is open wins over the interrupted phase.
+    permission_state(&mut state, &mut before, Some(false));
+    state = ControlState::idle(9);
+    assert!(!permission_state(&mut state, &mut before, None));
+    assert_eq!(state.phase, "idle");
+}
+
 #[tokio::test]
 async fn provider_changes_are_live_private_and_persistent() {
     use std::os::unix::fs::PermissionsExt;

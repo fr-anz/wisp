@@ -12,7 +12,7 @@ Scope {
     readonly property bool controlling: state.active
     readonly property bool recording: state.phase === "listening" || listening
     readonly property bool finished: state.phase === "done" || state.phase === "error"
-    readonly property bool busy: controlling || recording || ["thinking", "transcribing"].includes(state.phase)
+    readonly property bool busy: controlling || recording || ["thinking", "transcribing", "permission"].includes(state.phase)
     // seq is -1 until wispd answers, and again after it exits.
     readonly property bool connected: state.seq >= 0
     readonly property bool idle: connected && !busy && !(finished && dismiss.running)
@@ -20,6 +20,7 @@ Scope {
     readonly property string activity: {
         if (recording) return "Listening"
         if (thinking) return "Thinking"
+        if (state.phase === "permission") return state.action
         if (state.phase === "acting") {
             const action = state.action.split(" ")[0]
             return ({"Click":"Clicking", "Double-click":"Double-clicking", "Right-click":"Right-clicking",

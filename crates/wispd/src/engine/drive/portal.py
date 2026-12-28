@@ -53,6 +53,8 @@ SC = "org.freedesktop.portal.ScreenCast"
 ARRIVAL = 20_000_000
 QUIET = 50_000_000
 CONSENT = 90
+# GNOME's dialog can be approved with input left off, so it is opened this many times.
+TRIES = 3
 
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 commands = queue.Queue()
@@ -81,7 +83,8 @@ def read_stdin():
     GLib.idle_add(wake)
 
 
-def request(interface, method, signature, args, options, wait):
+def request(interface, method, signature, args, options, wait, pending=None):
+    """`pending` is a delay in ms and what to call if there is no answer by then."""
     token = "wisp" + uuid.uuid4().hex
     sender = bus.get_unique_name()[1:].replace(".", "_")
     path = f"{PATH}/request/{sender}/{token}"
@@ -101,6 +104,14 @@ def request(interface, method, signature, args, options, wait):
         loop.quit()
         return False
     timer = GLib.timeout_add_seconds(wait, expire)
+    waiting = []
+
+    def still_waiting():
+        waiting.clear()
+        pending[1]()
+        return False
+    if pending:
+        waiting.append(GLib.timeout_add(pending[0], still_waiting))
     loops.append(loop)
     try:
         bus.call_sync(NAME, PATH, interface, method, V(signature, (*args, options)),
@@ -112,6 +123,8 @@ def request(interface, method, signature, args, options, wait):
         bus.signal_unsubscribe(subscription)
         if not fired:
             GLib.source_remove(timer)
+        for source in waiting:
+            GLib.source_remove(source)
     if stopping.is_set():
         raise Failed("stopped")
     if not result:
@@ -138,20 +151,33 @@ class Session:
         self.stamped = 0
         self.cond = threading.Condition()
 
-    def start(self, token):
+    def ask(self, token, again):
         self.handle = request(RD, "CreateSession", "(a{sv})", (),
                               {"session_handle_token": V("s", "wisp" + uuid.uuid4().hex)}, 10)["session_handle"]
-        bus.signal_subscribe(NAME, "org.freedesktop.portal.Session", "Closed", self.handle,
-                             None, 0, lambda *_: self.closed())
+        self.watch = bus.signal_subscribe(NAME, "org.freedesktop.portal.Session", "Closed", self.handle,
+                                          None, 0, lambda *_: self.closed())
         options = {"types": V("u", 3), "persist_mode": V("u", 2)}
         if token:
             options["restore_token"] = V("s", token)
         request(RD, "SelectDevices", "(oa{sv})", (self.handle,), options, 10)
         request(SC, "SelectSources", "(oa{sv})", (self.handle,),
                 {"types": V("u", 1), "multiple": V("b", False), "cursor_mode": V("u", 1)}, 10)
-        started = request(RD, "Start", "(osa{sv})", (self.handle, ""), {}, CONSENT)
-        devices = started.get("devices", 0)
-        if devices & 3 != 3 or not started.get("streams"):
+        # A saved permission answers at once, without a dialog.
+        return request(RD, "Start", "(osa{sv})", (self.handle, ""), {}, CONSENT,
+                       (1000 if token else 0, lambda: send({"asking": again})))
+
+    def start(self, token):
+        for attempt in range(TRIES):
+            started = self.ask(token, attempt > 0)
+            devices = started.get("devices", 0)
+            if devices & 3 == 3 and started.get("streams"):
+                break
+            # Closing this session on purpose must not look like the user's stop button.
+            bus.signal_unsubscribe(self.watch)
+            self.close()
+            self.handle = None
+            token = ""
+        else:
             raise Failed("devices")
         self.node, props = started["streams"][0]
         self.size = props.get("size", (0, 0))

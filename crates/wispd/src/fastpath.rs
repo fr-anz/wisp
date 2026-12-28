@@ -94,6 +94,7 @@ fn matches_app(id: &str, app: &str) -> bool {
             "foot",
             "kitty",
             "Alacritty",
+            "org.gnome.Ptyxis",
             "org.gnome.Terminal",
             "org.gnome.Console",
             "org.kde.konsole",

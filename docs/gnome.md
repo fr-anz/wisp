@@ -33,7 +33,7 @@ Toolkit accessibility lets browsers report password fields to Wisp’s safety ch
 The first goal opens GNOME’s **Remote Desktop** dialog.
 
 1. Look behind your windows if you don’t see it. GNOME may only show a “Remote Desktop is ready” notification.
-2. Turn on **Allow Remote Interaction**. Without it Wisp can see the screen but can’t click or type, so it stops and asks again next time.
+2. Turn on **Allow Remote Interaction**. It starts off, and **Share** works without it, but Wisp then can’t click or type. The mascot reminds you, and Wisp opens the dialog up to three times before it gives up.
 3. Keep **Remember This Selection** on to skip the dialog in future.
 4. Choose **Share** within 90 seconds.
 

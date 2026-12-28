@@ -23,11 +23,9 @@ use tokio::{
     time::timeout,
 };
 
-const CONSENT: &str = "GNOME's \"Remote Desktop\" dialog got no answer within 90 s. \
-It may be hidden behind other windows. Choose Share and turn on Allow Remote Interaction.";
-const DEVICES: &str = "GNOME's \"Remote Desktop\" dialog was approved without Allow Remote \
-Interaction. Try again, and in that dialog (it may open behind other windows) turn on \
-Allow Remote Interaction.";
+const CONSENT: &str = "GNOME's dialog got no answer. It may be behind other windows. \
+Turn on Allow Remote Interaction, then Share.";
+const DEVICES: &str = "Turn on Allow Remote Interaction in GNOME's dialog, then Share.";
 const DENIED: &str = "Screen sharing was declined in GNOME's \"Remote Desktop\" dialog.";
 const CLOSED: &str = "Screen sharing was stopped from GNOME's top bar.";
 const EXITED: &str = "GNOME remote desktop helper exited";
@@ -62,6 +60,8 @@ enum Message {
         error: Option<String>,
     },
     Closed,
+    /// The permission dialog is open. True when an earlier answer left input off.
+    Asking(bool),
 }
 
 /// `<u32 LE json length><u32 LE payload length><json><payload>`; `None` at a clean end.
@@ -107,6 +107,12 @@ pub fn stopped() -> watch::Receiver<u64> {
     STOPPED.subscribe()
 }
 
+static ASKING: LazyLock<watch::Sender<Option<bool>>> = LazyLock::new(|| watch::channel(None).0);
+
+pub fn asking() -> watch::Receiver<Option<bool>> {
+    ASKING.subscribe()
+}
+
 fn token_path() -> Option<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -140,6 +146,7 @@ struct Shared {
 
 impl Shared {
     fn fail(&self, reason: &str) {
+        ASKING.send_replace(None);
         self.phase.send_if_modified(|phase| {
             let first = !matches!(phase, Phase::Failed(_));
             if first {
@@ -169,7 +176,13 @@ impl Shared {
                 {
                     save_token(path, &token).context("Cannot save the GNOME restore token")?;
                 }
+                ASKING.send_replace(None);
                 self.phase.send_replace(Phase::Ready);
+            }
+            Message::Asking(again) => {
+                ASKING.send_replace(Some(again));
+                // Wake `ready`, which gives each dialog its own time limit.
+                self.phase.send_modify(|_| ());
             }
             Message::Failed { code, detail } => {
                 let detail = detail.unwrap_or_default();
@@ -357,18 +370,18 @@ impl Lease {
         self.0.shared.frames.subscribe()
     }
 
-    /// Waits for the first-time dialog, which the helper bounds to 90 s.
+    /// Waits for the permission dialog, which the helper bounds to 90 s each time it opens.
     pub async fn ready(&self) -> Result<()> {
         let mut phase = self.0.shared.phase.subscribe();
-        let phase = timeout(
-            Duration::from_secs(95),
-            phase.wait_for(|p| *p != Phase::Starting),
-        )
-        .await
-        .context(CONSENT)??;
-        match &*phase {
-            Phase::Failed(reason) => bail!("{reason}"),
-            _ => Ok(()),
+        loop {
+            match &*phase.borrow_and_update() {
+                Phase::Failed(reason) => bail!("{reason}"),
+                Phase::Ready => return Ok(()),
+                Phase::Starting => (),
+            }
+            timeout(Duration::from_secs(95), phase.changed())
+                .await
+                .context(CONSENT)??;
         }
     }
 
@@ -531,6 +544,15 @@ for line in sys.stdin:
         assert!(lease.sync().await.unwrap_err().to_string().contains("bad"));
         assert_eq!(lease.sync().await.unwrap_err().to_string(), DENIED);
         assert_eq!(lease.ready().await.unwrap_err().to_string(), DENIED);
+
+        let retried = fake(
+            r#"
+send({"asking": False}); time.sleep(0.05); send({"asking": True}); time.sleep(0.05)
+send({"started": {"token": ""}}); sys.stdin.read()
+"#,
+            &log,
+        );
+        retried.ready().await.unwrap();
 
         let dead = fake("sys.exit(0)", &log);
         assert_eq!(dead.ready().await.unwrap_err().to_string(), EXITED);
