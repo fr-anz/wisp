@@ -45,7 +45,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Test Daytona CI runner script
+      - name: Test CI scripts
         run: python3 -m unittest discover -s scripts -v
 
       - name: Install Daytona SDK
@@ -74,6 +74,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             libgtk-4-dev \
             libadwaita-1-dev \
+            python3 \
             pkg-config
           rm -rf /var/lib/apt/lists/*
           rustup component add rustfmt clippy
@@ -90,6 +91,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-trixie-cargo-
 
+      - name: Test CI scripts
+        run: python3 -m unittest discover -s scripts -v
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -98,6 +102,11 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --workspace
+
+      - name: Verify wisp ELF linkage gate
+        run: |
+          cargo build --locked -p wisp
+          ./scripts/check-elf.sh target/debug/wisp
 
   # Single stable status check for branch protection regardless of backend.
   ci:

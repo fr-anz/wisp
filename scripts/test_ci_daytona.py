@@ -24,6 +24,17 @@ def load_module():
 ci_daytona = load_module()
 
 
+class CheckSelectionTests(unittest.TestCase):
+    def test_default_checks_include_elf_after_tests(self) -> None:
+        with mock.patch("sys.argv", ["ci-daytona.py"]):
+            checks = ci_daytona.parse_args().checks.split(",")
+        self.assertEqual(checks, ["fmt", "clippy", "test", "elf"])
+        self.assertEqual(
+            ci_daytona.CHECKS["elf"],
+            "cargo build --locked -p wisp && ./scripts/check-elf.sh target/debug/wisp",
+        )
+
+
 class CapacityDetectionTests(unittest.TestCase):
     def test_detects_daytona_memory_and_transient_capacity_errors(self) -> None:
         for message in [

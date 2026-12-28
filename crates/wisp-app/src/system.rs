@@ -2,11 +2,11 @@ use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
-// Bound short-lived helpers. The CLI handles its own IPC deadlines and live sessions.
+// Bound short-lived helpers. The protocol handles IPC deadlines separately.
 pub fn helper(program: &str) -> Command {
     let mut command = Command::new("timeout");
     command.args(["--foreground", "--kill-after=2s", "30s", program]);
@@ -46,25 +46,34 @@ pub fn autostart(path: &Path, enable: bool) -> Result<()> {
     Ok(())
 }
 
+fn daemon_command(exe: &Path) -> Option<(PathBuf, &'static [&'static str])> {
+    let unified = exe.with_file_name("wisp");
+    if unified.is_file() {
+        return Some((unified, &["daemon"]));
+    }
+    let legacy = exe.with_file_name("wispd");
+    legacy.is_file().then_some((legacy, &[]))
+}
+
 pub fn daemon(restart: bool) -> Result<String> {
     let action = if restart { "restart" } else { "start" };
     let result = helper("systemctl")
         .args(["--user", action, "wispd.service"])
         .output()?;
     if !result.status.success() {
-        let sibling = std::env::current_exe()?.with_file_name("wispd");
         ensure!(
-            !restart
-                && sibling.exists()
-                && String::from_utf8_lossy(&result.stderr).contains("not found"),
+            !restart && String::from_utf8_lossy(&result.stderr).contains("not found"),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
         // A source checkout may not have an installed unit. Keep the same
         // service name so subsequent restarts work through systemctl.
+        let (sibling, args) = daemon_command(&std::env::current_exe()?)
+            .context("Missing sibling wisp or wispd executable")?;
         let transient = helper("systemd-run")
             .args(["--user", "--collect", "--unit=wispd.service"])
             .arg(sibling)
+            .args(args)
             .output()?;
         ensure!(
             transient.status.success(),
@@ -77,12 +86,13 @@ pub fn daemon(restart: bool) -> Result<String> {
 
 /// Opening the app brings Wisp up: the daemon if nothing answers, and the mascot, which hides without it.
 pub fn open() -> Result<()> {
-    let daemon = match crate::backend::cli(&["status"]) {
-        Ok(_) => Ok(String::new()),
-        Err(_) => daemon(false),
+    let daemon = if crate::backend::status().is_ok() {
+        Ok(())
+    } else {
+        daemon(false).map(drop)
     };
     hud(false)?;
-    daemon.map(drop)
+    daemon
 }
 
 /// Starts the HUD. A running one is kept unless `reload` is set.
@@ -106,14 +116,7 @@ fn launch(qs: impl Fn(&[&str]) -> std::io::Result<Output>, reload: bool) -> Resu
 
 /// Whether Wisp is in the middle of something the user may want to stop.
 pub fn working() -> bool {
-    crate::backend::cli(&["status"]).is_ok_and(|status| active(&status))
-}
-
-fn active(status: &str) -> bool {
-    let line = status.lines().next().unwrap_or_default();
-    ["Wisp busy", "Wisp listening"]
-        .iter()
-        .any(|state| line.starts_with(state))
+    crate::backend::status().is_ok_and(|snap| snap.mode.is_active())
 }
 
 pub fn close_hud() -> Result<()> {
@@ -165,15 +168,29 @@ mod tests {
 
     #[test]
     fn the_mascot_stays_while_wisp_works() {
-        for (status, stays) in [
-            ("Wisp idle\nChatGPT busy", false),
-            ("Wisp busy\nProvider busy", true),
-            ("Wisp listening\n", true),
-            ("Wisp capture failed · release for details", false),
-            ("", false),
+        use wisp_protocol::DaemonMode::*;
+        for (mode, stays) in [
+            (Busy, true),
+            (Listening, true),
+            (Idle, false),
+            (CaptureFailed, false),
         ] {
-            assert_eq!(active(status), stays, "{status}");
+            assert_eq!(mode.is_active(), stays, "{mode}");
         }
+    }
+
+    #[test]
+    fn transient_service_prefers_unified_daemon() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = dir.path().join("wisp-app");
+        assert!(daemon_command(&app).is_none());
+        let legacy = dir.path().join("wispd");
+        fs::write(&legacy, "")?;
+        assert_eq!(daemon_command(&app), Some((legacy, &[][..])));
+        let unified = dir.path().join("wisp");
+        fs::write(&unified, "")?;
+        assert_eq!(daemon_command(&app), Some((unified, &["daemon"][..])));
+        Ok(())
     }
 
     #[test]

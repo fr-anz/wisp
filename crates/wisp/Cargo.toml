@@ -10,5 +10,6 @@ anyhow.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 wisp-protocol.workspace = true
+wispd = { path = "../wispd" }
 tempfile = "3"
 rustix = { version = "1", features = ["fs"] }

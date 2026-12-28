@@ -1,10 +1,14 @@
-use crate::{backend::LiveMode, button, cli, system};
+use crate::{
+    backend::{self, LiveMode},
+    button, system,
+};
 use adw::prelude::*;
 use gtk::{
     Orientation::{Horizontal, Vertical},
     gio, glib,
 };
 use std::{cell::Cell, rc::Rc};
+use wisp_protocol::{Command, ControlState, DEFAULT_MASCOT_COLOR, ProviderKind, StatusSnapshot};
 
 pub const TABS: [(&str, &str); 4] = [
     ("Control", "go-home-symbolic"),
@@ -193,7 +197,10 @@ fn mascot(feedback: &gtk::Label) -> adw::ActionRow {
         .build();
     let picker = gtk::ColorDialogButton::new(Some(dialog));
     picker.set_valign(gtk::Align::Center);
-    if let Some(rgba) = cli(&["color"]).ok().and_then(|c| c.parse().ok()) {
+    if let Some(rgba) = backend::mascot_color(None)
+        .ok()
+        .and_then(|c| c.parse().ok())
+    {
         picker.set_rgba(&rgba);
     }
     let reset = button("Reset");
@@ -206,7 +213,7 @@ fn mascot(feedback: &gtk::Label) -> adw::ActionRow {
             let c = picker.rgba();
             let [r, g, b] = [c.red(), c.green(), c.blue()].map(|v| (v * 255.).round() as u8);
             execute(&reset, &feedback, move || {
-                cli(&["color", &format!("{r:02x}{g:02x}{b:02x}")])
+                backend::mascot_color(Some(&format!("{r:02x}{g:02x}{b:02x}")))
                     .map(|c| format!("Mascot color {c}"))
             });
         }
@@ -214,7 +221,7 @@ fn mascot(feedback: &gtk::Label) -> adw::ActionRow {
     reset.connect_clicked(glib::clone!(
         #[weak]
         picker,
-        move |_| picker.set_rgba(&"#6ce5b5".parse().expect("default color"))
+        move |_| picker.set_rgba(&DEFAULT_MASCOT_COLOR.parse().expect("default color"))
     ));
     let row = adw::ActionRow::builder().title("Mascot color").build();
     row.add_suffix(&picker);
@@ -256,20 +263,27 @@ impl Control {
         feedback.set_wrap(true);
         feedback.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         feedback.set_visible(false);
+        let live = action("Start Live", "media-playback-start-symbolic");
+        live.set_hexpand(true);
+        live.add_css_class("primary");
+        let result = feedback.clone();
+        live.connect_clicked(move |b| confirm_live(b, &result));
+        actions.append(&live);
         for (title, icon, cmd) in [
-            ("Start Live", "media-playback-start-symbolic", "live"),
-            ("Push-to-Talk", "audio-input-microphone-symbolic", "ptt"),
-            ("Stop", "media-playback-stop-symbolic", "stop"),
+            (
+                "Push-to-Talk",
+                "audio-input-microphone-symbolic",
+                Command::Ptt,
+            ),
+            ("Stop", "media-playback-stop-symbolic", Command::Stop),
         ] {
             let b = action(title, icon);
             b.set_hexpand(true);
             let result = feedback.clone();
-            if cmd == "live" {
-                b.add_css_class("primary");
-                b.connect_clicked(move |b| confirm_live(b, &result));
-            } else {
-                b.connect_clicked(move |b| execute(b, &result, move || cli(&[cmd])));
-            }
+            b.connect_clicked(move |b| {
+                let command = cmd.clone();
+                execute(b, &result, move || backend::send(command))
+            });
             actions.append(&b);
         }
         block.append(&actions);
@@ -291,7 +305,7 @@ impl Control {
             move |b| {
                 let goal = input.text().trim().to_owned();
                 if !goal.is_empty() {
-                    execute(b, &result, move || cli(&[&goal]));
+                    execute(b, &result, move || backend::send(Command::Drive { goal }));
                 }
             }
         ));
@@ -356,54 +370,77 @@ impl Control {
             .set_label(if connected { "Restart" } else { "Start Daemon" });
     }
 
-    pub fn update(&self, output: &str) {
-        let lines = output.lines().collect::<Vec<_>>();
-        let provider = lines.get(1).copied().unwrap_or("");
-        let parts = provider.split(" · ").collect::<Vec<_>>();
-        let find = |prefix: &str| lines.iter().find_map(|s| s.strip_prefix(prefix));
-        let [name, model, effort, stt, mic] = &self.values;
-        if provider.starts_with("ChatGPT signed") {
-            name.set_label("ChatGPT");
-            model.set_label(if provider.contains("session only") {
-                parts.get(2).unwrap_or(&"—")
-            } else {
-                "Signed out"
-            });
-        } else if provider.starts_with("Chat Completions") {
-            name.set_label(
-                crate::PRESETS
-                    .iter()
-                    .find(|p| Some(&p.1) == parts.get(1))
-                    .map_or("Custom", |p| p.0),
-            );
-            model.set_label(parts.get(2).unwrap_or(&"—"));
-        } else if provider != "Provider busy" {
-            name.set_label("Unavailable");
-            model.set_label("—");
-        }
-        if provider != "Provider busy" {
-            effort.set_label(
-                parts
-                    .iter()
-                    .find_map(|p| p.strip_prefix("effort "))
-                    .unwrap_or("default"),
-            );
-        }
-        if let Some((_, active)) = find("STT ").and_then(|s| s.split_once(" · active ")) {
-            stt.set_label(match active {
-                "none" => "Unavailable",
-                "parakeet" => "Parakeet",
-                "whisper" => "Whisper",
-                other => other,
-            });
-        }
-        if let Some(source) = find("Microphone: ") {
-            mic.set_label(source);
-        }
-        for l in &self.values {
-            l.set_tooltip_text(Some(&l.text()));
+    pub fn update(&self, snap: &StatusSnapshot) {
+        for (label, value) in self.values.iter().zip(format_summary(snap)) {
+            if let Some(value) = value {
+                label.set_label(&value);
+                label.set_tooltip_text(Some(&value));
+            }
         }
     }
+
+    pub fn apply_control_state(&self, state: &ControlState) {
+        if let Some(text) = control_feedback(state) {
+            self.problem(&text);
+        }
+    }
+}
+
+fn control_feedback(state: &ControlState) -> Option<String> {
+    if !state.active && !matches!(state.phase.as_str(), "done" | "error") {
+        return None;
+    }
+    let detail = if state.reply.is_empty() {
+        &state.action
+    } else {
+        &state.reply
+    };
+    Some(if detail.is_empty() {
+        state.phase.clone()
+    } else {
+        format!("{} · {detail}", state.phase)
+    })
+}
+
+// None preserves the previous label while the provider lock is held.
+fn format_summary(snap: &StatusSnapshot) -> [Option<String>; 5] {
+    let p = &snap.provider;
+    let provider = match p.kind {
+        ProviderKind::ChatCompletions => p
+            .endpoint
+            .as_deref()
+            .and_then(|url| {
+                backend::PRESETS
+                    .iter()
+                    .find(|preset| !url.is_empty() && preset.1 == url)
+            })
+            .map_or(p.label.as_str(), |preset| preset.0),
+        ProviderKind::Disabled => "Unavailable",
+        _ => &p.label,
+    };
+    let model = match p.kind {
+        ProviderKind::ChatGpt if !p.signed_in => "Signed out",
+        ProviderKind::Disabled => "—",
+        _ => p.model.as_deref().unwrap_or("—"),
+    };
+    let stt = match snap.stt.active.as_deref() {
+        None => "Unavailable",
+        Some("parakeet") => "Parakeet",
+        Some("whisper") => "Whisper",
+        Some(other) => other,
+    };
+    let mut mic = snap.microphone.current.clone();
+    if snap.microphone.env_override {
+        mic.push_str(" (WISP_AUDIO_SOURCE)");
+    }
+    let available = !p.busy && p.kind != ProviderKind::Busy;
+    [
+        available.then(|| provider.into()),
+        available.then(|| model.into()),
+        available.then(|| p.effort.clone()),
+        Some(stt.into()),
+        Some(mic),
+    ]
 }
 
 const BINDS: &str = r#"Mod+Space repeat=false { spawn "wisp" "ptt"; }
@@ -477,4 +514,80 @@ pub fn shortcuts(parent: &gtk::Box) {
             row.set_subtitle(&e.to_string());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> StatusSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "version":wisp_protocol::VERSION,"build_id":"test","mode":"idle",
+            "provider":{"kind":"chat_gpt","label":"ChatGPT","endpoint":null,"model":"demo","effort":"low","signed_in":true,"plan_use_disabled":false,"busy":false,"summary":""},
+            "stt":{"preference":"auto","active":"parakeet","parakeet_available":true,"whisper_available":false,"summary":""},
+            "microphone":{"current":"usb","env_override":true},
+            "speech":{"mode":"off","summary":""},
+            "capabilities":{"desktop":"test","summary":"","items":[]}
+        })).unwrap()
+    }
+
+    #[test]
+    fn summary_tracks_account_and_voice_without_display_text_parsing() {
+        let mut snap = snapshot();
+        assert_eq!(
+            format_summary(&snap),
+            [
+                "ChatGPT",
+                "demo",
+                "low",
+                "Parakeet",
+                "usb (WISP_AUDIO_SOURCE)"
+            ]
+            .map(|s| Some(s.into()))
+        );
+        assert!(backend::chat_signed_in(&snap.provider));
+        snap.provider.plan_use_disabled = true;
+        assert!(!backend::chat_signed_in(&snap.provider));
+        snap.provider.plan_use_disabled = false;
+        snap.provider.signed_in = false;
+        assert!(!backend::chat_signed_in(&snap.provider));
+        assert_eq!(format_summary(&snap)[1].as_deref(), Some("Signed out"));
+        snap.provider.busy = true;
+        snap.stt.active = Some("whisper".into());
+        snap.microphone.env_override = false;
+        assert_eq!(
+            format_summary(&snap),
+            [None, None, None, Some("Whisper".into()), Some("usb".into())]
+        );
+    }
+
+    #[test]
+    fn summary_uses_known_endpoint_or_provider_label() {
+        let mut snap = snapshot();
+        snap.provider.kind = ProviderKind::ChatCompletions;
+        snap.provider.label = "Custom".into();
+        snap.provider.endpoint = Some(backend::PRESETS[1].1.into());
+        snap.stt.active = None;
+        assert!(!backend::chat_signed_in(&snap.provider));
+        assert_eq!(format_summary(&snap)[0].as_deref(), Some("SubQ AI"));
+        assert_eq!(format_summary(&snap)[3].as_deref(), Some("Unavailable"));
+        snap.provider.endpoint = None;
+        assert_eq!(format_summary(&snap)[0].as_deref(), Some("Custom"));
+    }
+
+    #[test]
+    fn feedback_keeps_terminal_reply_when_idle_follows() {
+        let mut state = ControlState::idle(1);
+        assert_eq!(control_feedback(&state), None);
+        state.active = true;
+        state.phase = "acting".into();
+        state.action = "click".into();
+        assert_eq!(control_feedback(&state).as_deref(), Some("acting · click"));
+        state.active = false;
+        for phase in ["done", "error"] {
+            state.phase = phase.into();
+            state.reply = "result".into();
+            assert_eq!(control_feedback(&state), Some(format!("{phase} · result")));
+        }
+    }
 }

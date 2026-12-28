@@ -80,6 +80,10 @@ impl Stt {
     }
 
     pub async fn status(&self, preference: SttBackend) -> String {
+        self.status_snapshot(preference).await.summary
+    }
+
+    pub async fn status_snapshot(&self, preference: SttBackend) -> wisp_protocol::SttStatus {
         let pk = self.0.get().await;
         let wh = whisper();
         let selected = select(preference, pk.is_ok());
@@ -88,6 +92,8 @@ impl Stt {
             SttBackend::Whisper if wh.is_ok() => "whisper",
             _ => "none",
         };
+        let parakeet_available = pk.is_ok();
+        let whisper_available = wh.is_ok();
         let pk = pk.map_or_else(
             |e| format!("unavailable ({e}). Run wisp models install-parakeet"),
             |_| "available".into(),
@@ -98,9 +104,15 @@ impl Stt {
         } else {
             "missing pw-record"
         };
-        format!(
-            "STT {preference} · active {active}\nParakeet: {pk}\nWhisper: {wh}\nCapture: {capture}"
-        )
+        wisp_protocol::SttStatus {
+            preference,
+            active: (active != "none").then(|| active.into()),
+            parakeet_available,
+            whisper_available,
+            summary: format!(
+                "STT {preference} · active {active}\nParakeet: {pk}\nWhisper: {wh}\nCapture: {capture}"
+            ),
+        }
     }
 }
 

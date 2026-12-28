@@ -11,8 +11,14 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+use wisp_protocol::{Command, ControlState, DaemonMode};
 
 fn main() -> glib::ExitCode {
     let smoke = std::env::args().any(|arg| arg == "--smoke-test");
@@ -104,6 +110,8 @@ struct Ui {
     chat_effort: RefCell<String>,
     smoke: bool,
     polling: Cell<bool>,
+    pending_poll: Cell<bool>,
+    live_mode: Cell<Option<DaemonMode>>,
     signed: Cell<bool>,
     lookup_id: Cell<u64>,
     page: gtk::Stack,
@@ -298,6 +306,8 @@ fn build(app: &adw::Application, smoke: bool) {
         chat_effort: RefCell::new(settings.reasoning_effort.clone()),
         smoke,
         polling: Cell::new(false),
+        pending_poll: Cell::new(false),
+        live_mode: Cell::new(None),
         signed: Cell::new(false),
         lookup_id: Cell::new(0),
         page,
@@ -438,6 +448,7 @@ fn build(app: &adw::Application, smoke: bool) {
         ui.message(&problem, true);
     }
     window.present();
+    let closed = Arc::new(AtomicBool::new(false));
     if smoke {
         for i in [1, 2, 3, 0, 1] {
             nav.select_row(nav.row_at_index(i).as_ref());
@@ -484,6 +495,7 @@ fn build(app: &adw::Application, smoke: bool) {
             ),
         );
     } else {
+        watch(Rc::downgrade(&ui), closed.clone());
         let audio_ui = ui.clone();
         glib::spawn_future_local(async move {
             if let Ok(Ok(out)) = gio::spawn_blocking(|| {
@@ -519,7 +531,9 @@ fn build(app: &adw::Application, smoke: bool) {
                 #[upgrade_or]
                 glib::ControlFlow::Break,
                 move || {
-                    ui.poll();
+                    if !ui.polling.get() {
+                        ui.poll();
+                    }
                     glib::ControlFlow::Continue
                 }
             ),
@@ -528,11 +542,87 @@ fn build(app: &adw::Application, smoke: bool) {
     // The window owns the controller. Widget callbacks hold only weak references.
     let app = app.downgrade();
     window.connect_destroy(move |_| {
+        closed.store(true, Ordering::Relaxed);
         ui.lookup_id.set(ui.lookup_id.get() + 1);
         if !smoke && let Some(app) = app.upgrade() {
             // Held here, because the app quits before a spawned future first runs.
             let running = app.hold();
             glib::spawn_future_local(close_mascot(app, running));
+        }
+    });
+}
+
+fn badge(mode: DaemonMode) -> &'static str {
+    match mode {
+        DaemonMode::Listening => "●  Listening",
+        DaemonMode::Busy => "●  Working",
+        DaemonMode::Idle | DaemonMode::CaptureFailed => "●  Running",
+    }
+}
+
+#[derive(Default)]
+struct Watch {
+    after_seq: Option<u64>,
+    active: bool,
+}
+
+impl Watch {
+    fn observe(&mut self, state: &ControlState) -> Option<(DaemonMode, bool)> {
+        if self.after_seq == Some(state.seq) {
+            return None; // Long-poll heartbeat.
+        }
+        let refresh = self.after_seq.is_none()
+            || (self.active && !state.active)
+            || (!state.active && matches!(state.phase.as_str(), "done" | "error"));
+        self.after_seq = Some(state.seq);
+        self.active = state.active;
+        let mode = if !state.active {
+            DaemonMode::Idle
+        } else if state.phase == "listening" {
+            DaemonMode::Listening
+        } else {
+            DaemonMode::Busy
+        };
+        Some((mode, refresh))
+    }
+}
+
+fn watch(ui: std::rc::Weak<Ui>, closed: Arc<AtomicBool>) {
+    // Keep at most one blocking request outstanding. Each await resumes on GTK's
+    // main context, without holding the window or queuing audio level events.
+    glib::spawn_future_local(async move {
+        let mut cursor = Watch::default();
+        while !closed.load(Ordering::Relaxed) {
+            let after = cursor.after_seq;
+            let result = gio::spawn_blocking(move || backend::watch_control(after))
+                .await
+                .expect("watch worker panicked");
+            if closed.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(ui) = ui.upgrade() else { break };
+            match result {
+                Ok(state) => {
+                    if let Some((mode, refresh)) = cursor.observe(&state) {
+                        ui.live_mode.set(mode.is_active().then_some(mode));
+                        ui.status.set_label(badge(mode));
+                        ui.control.set_connected(true);
+                        ui.control.apply_control_state(&state);
+                        if refresh {
+                            ui.poll();
+                        }
+                    }
+                }
+                Err(_) => {
+                    if cursor.after_seq.is_some() {
+                        cursor = Watch::default();
+                        ui.live_mode.set(None);
+                        ui.poll();
+                    }
+                    drop(ui);
+                    glib::timeout_future(Duration::from_secs(1)).await;
+                }
+            }
         }
     });
 }
@@ -572,6 +662,9 @@ impl Ui {
             match result {
                 Ok(value) => done(&ui, value),
                 Err(e) => ui.message(&e.to_string(), true),
+            }
+            if ui.pending_poll.get() {
+                ui.poll();
             }
         });
     }
@@ -657,28 +750,29 @@ impl Ui {
     }
 
     fn poll(self: &Rc<Self>) {
+        // A watch event can arrive during an older status read or a settings
+        // change. Coalesce those refreshes and discard the stale snapshot.
         if !self.footer.is_sensitive() || self.polling.replace(true) {
+            self.pending_poll.set(true);
             return;
         }
+        self.pending_poll.set(false);
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(|| cli(&["status"])).await.unwrap();
+            let result = gio::spawn_blocking(backend::status).await.unwrap();
             ui.polling.set(false);
-            if !ui.footer.is_sensitive() {
+            if ui.pending_poll.get() || !ui.footer.is_sensitive() {
+                ui.poll();
                 return;
             }
             let connected = result.is_ok();
             ui.control.set_connected(connected);
-            ui.status.set_label(if connected {
-                "●  Running"
-            } else {
-                "●  Offline"
-            });
-            let output = result.unwrap_or_default();
-            if connected {
-                ui.control.update(&output);
-                let installed = |engine: &str| {
-                    if output.lines().any(|s| s == format!("{engine}: available")) {
+            let signed = if let Ok(snap) = result {
+                ui.status
+                    .set_label(badge(ui.live_mode.get().unwrap_or(snap.mode)));
+                ui.control.update(&snap);
+                let installed = |available: bool| {
+                    if available {
                         "installed"
                     } else {
                         "unavailable"
@@ -686,20 +780,19 @@ impl Ui {
                 };
                 ui.stt.set_subtitle(&format!(
                     "Parakeet {} · Whisper {}",
-                    installed("Parakeet"),
-                    installed("Whisper")
+                    installed(snap.stt.parakeet_available),
+                    installed(snap.stt.whisper_available)
                 ));
+                if snap.provider.busy {
+                    return;
+                }
+                chat_signed_in(&snap.provider)
             } else {
+                ui.status.set_label("●  Offline");
                 ui.stt
                     .set_subtitle("Start the daemon to check installed engines");
-            }
-            let provider = output.lines().nth(1).unwrap_or("");
-            if provider == "Provider busy" {
-                return;
-            }
-
-            let signed = provider.starts_with("ChatGPT signed in")
-                && !provider.contains("plan use disabled");
+                false
+            };
 
             ui.login.set_label(if signed {
                 "Sign out"
@@ -730,9 +823,9 @@ impl Ui {
             },
             move || {
                 if signed {
-                    cli(&["logout"])
+                    backend::send(Command::Logout)
                 } else {
-                    sign_in(&path, cli)
+                    sign_in(&path, backend::send)
                 }
             },
             |ui, _| {
@@ -780,7 +873,7 @@ impl Ui {
             },
             move || {
                 if chat || (active && !test) {
-                    Ok(models(&cli(&["model"])?, chat))
+                    Ok(models(&backend::send(Command::Model { slug: None })?, chat))
                 } else {
                     catalog(&url, keyring, key)
                 }
@@ -872,6 +965,38 @@ impl Ui {
                 ui.message("Saved and applied", false);
                 ui.poll();
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_filters_heartbeats_and_refreshes_on_connect_and_completion() {
+        let mut cursor = Watch::default();
+        let mut state = ControlState::idle(5);
+        assert_eq!(cursor.observe(&state), Some((DaemonMode::Idle, true)));
+        assert_eq!(cursor.observe(&state), None);
+        state.active = true;
+        state.phase = "listening".into();
+        state.seq += 1;
+        assert_eq!(cursor.observe(&state), Some((DaemonMode::Listening, false)));
+        state.phase = "thinking".into();
+        state.seq += 1;
+        assert_eq!(cursor.observe(&state), Some((DaemonMode::Busy, false)));
+        state.active = false;
+        state.phase = "done".into();
+        state.seq += 1;
+        assert_eq!(cursor.observe(&state), Some((DaemonMode::Idle, true)));
+        assert_eq!(
+            cursor.observe(&ControlState::idle(9)),
+            Some((DaemonMode::Idle, false))
+        );
+        assert_eq!(
+            Watch::default().observe(&ControlState::idle(9)),
+            Some((DaemonMode::Idle, true))
         );
     }
 }

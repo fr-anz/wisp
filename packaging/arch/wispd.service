@@ -4,6 +4,6 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=/usr/bin/wispd
+ExecStart=/usr/bin/wisp daemon
 Restart=on-failure
 UMask=0077

@@ -39,7 +39,8 @@ check() {
 
 package() {
     cd "wisp-$pkgver"
-    install -Dm755 target/release/{wisp,wispd,wisp-app} -t "$pkgdir/usr/bin"
+    install -Dm755 target/release/{wisp,wisp-app} -t "$pkgdir/usr/bin"
+    ln -s wisp "$pkgdir/usr/bin/wispd"
     ln -s wisp-app "$pkgdir/usr/bin/wisp-setup"
     install -Dm644 assets/wisp.desktop "$pkgdir/usr/share/applications/wisp.desktop"
     install -Dm644 assets/wisp.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/wisp.svg"

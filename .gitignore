@@ -6,3 +6,5 @@
 .env.*
 !.env.example
 *.local.toml
+__pycache__/
+*.pyc

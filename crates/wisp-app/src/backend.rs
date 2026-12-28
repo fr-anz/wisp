@@ -4,9 +4,14 @@ use std::{
     fs,
     io::{Read, Write},
     os::unix::fs::DirBuilderExt,
-    path::Path,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{self, Stdio},
     time::Duration,
+};
+
+use uuid::Uuid;
+use wisp_protocol::{
+    Command, ControlState, ProviderKind, ProviderStatus, SpeechMode, StatusSnapshot,
 };
 
 pub const PRESETS: [(&str, &str, &str); 6] = [
@@ -156,39 +161,74 @@ impl LiveMode {
 
     pub fn start(self) -> Result<String> {
         match self {
-            Self::Local => cli(&["live", "--local"]),
-            Self::Duplex(origin) => run_cli(&["live", "--duplex"], Some(&origin)),
+            Self::Local => local_live(send),
+            Self::Duplex(origin) => send(Command::LiveDuplexAt { origin }),
         }
     }
 }
 
-pub fn cli(args: &[&str]) -> Result<String> {
-    run_cli(args, None)
+#[derive(Debug, PartialEq)]
+enum LiveTurn {
+    Stop(String),
+    Silence,
+    Continue,
 }
 
-fn run_cli(args: &[&str], confirmed_origin: Option<&str>) -> Result<String> {
-    let sibling = std::env::current_exe()?.with_file_name("wisp");
-    let mut command = Command::new(if sibling.is_file() {
-        sibling
-    } else {
-        "wisp".into()
-    });
-    if let Some(origin) = confirmed_origin {
-        command.env(wisp_protocol::LIVE_CONFIRMATION_ENV, origin);
+fn live_turn(result: Result<String>) -> Result<LiveTurn> {
+    match result {
+        Ok(message) if message == "Cancelled" || message.ends_with("\nCancelled") => {
+            Ok(LiveTurn::Stop(message))
+        }
+        Ok(_) => Ok(LiveTurn::Continue),
+        Err(error) => match error.to_string().as_str() {
+            "Cancelled" => Ok(LiveTurn::Stop("Cancelled".into())),
+            "No speech detected" => Ok(LiveTurn::Silence),
+            // Only desktop task failures carry a transcript. Never retry capture or IPC failures.
+            message if message.starts_with("Heard: ") => Ok(LiveTurn::Continue),
+            _ => Err(error),
+        },
     }
-    let output = command
-        .args(args)
-        .output()
-        .context("Could not launch wisp")?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-fn secret(action: &str, url: &str) -> Command {
+fn local_live(mut run: impl FnMut(Command) -> Result<String>) -> Result<String> {
+    let token: Uuid = run(Command::LiveToken)?.parse()?;
+    loop {
+        // The control watcher displays replies and task errors as they arrive.
+        match live_turn(run(Command::LiveTurn { token }))? {
+            LiveTurn::Stop(message) => return Ok(message),
+            LiveTurn::Silence => continue,
+            LiveTurn::Continue => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
+pub fn send(command: Command) -> Result<String> {
+    let ownership = command.default_ownership();
+    wisp_protocol::request_sync(command, 0, ownership)
+}
+
+pub fn status() -> Result<StatusSnapshot> {
+    wisp_protocol::status_sync()
+}
+
+pub fn watch_control(after_seq: Option<u64>) -> Result<ControlState> {
+    wisp_protocol::watch_control_sync(after_seq)
+}
+
+fn config_dir() -> Result<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|dir| dir.join("wisp"))
+        .context("Set HOME or XDG_CONFIG_HOME")
+}
+
+pub fn mascot_color(value: Option<&str>) -> Result<String> {
+    wisp_protocol::mascot_color(&config_dir()?, value)
+}
+
+fn secret(action: &str, url: &str) -> process::Command {
     let mut cmd = crate::system::helper("secret-tool");
     cmd.arg(action);
     if action == "store" {
@@ -210,7 +250,7 @@ pub fn clear(url: &str) -> Result<()> {
         secret("clear", url).status()?.success(),
         "Could not clear the saved key"
     );
-    cli(&["reload-provider"])
+    send(Command::ReloadProvider)
         .context("Key cleared. Restart the daemon to discard any cached key.")?;
     Ok(())
 }
@@ -325,11 +365,11 @@ fn valid_model(s: &str) -> bool {
             .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
 
-pub fn sign_in(path: &Path, mut run: impl FnMut(&[&str]) -> Result<String>) -> Result<String> {
-    run(&["status"]).context("Start the daemon on Control first")?;
+pub fn sign_in(path: &Path, mut run: impl FnMut(Command) -> Result<String>) -> Result<String> {
+    run(Command::StatusJson).context("Start the daemon on Control first")?;
     write(path, None)?;
-    run(&["reload-provider"])?;
-    run(&["login", "--consent"])
+    run(Command::ReloadProvider)?;
+    run(Command::Login { consent: true })
 }
 
 pub fn apply(
@@ -339,7 +379,7 @@ pub fn apply(
     model: &str,
     settings: &Settings,
 ) -> Result<()> {
-    cli(&["status"])?;
+    status()?;
     if let Some(p) = provider {
         ensure!(
             valid_model(&p.model),
@@ -350,23 +390,49 @@ pub fn apply(
         }
     }
     write(path, provider)?;
-    let status = cli(&["reload-provider"])?;
+    send(Command::ReloadProvider)?;
     if provider.is_none() {
-        cli(&["effort", &settings.reasoning_effort])?;
-        if !model.is_empty()
-            && status.starts_with("ChatGPT signed in")
-            && !status.contains("plan use disabled")
-        {
-            cli(&["model", model])?;
+        send(Command::Effort {
+            effort: Some(settings.reasoning_effort.clone()),
+        })?;
+        if !model.is_empty() && chat_signed_in(&status()?.provider) {
+            send(Command::Model {
+                slug: Some(model.into()),
+            })?;
         }
     }
     Ok(())
 }
 
+pub fn chat_signed_in(provider: &ProviderStatus) -> bool {
+    !provider.busy
+        && provider.kind == ProviderKind::ChatGpt
+        && provider.signed_in
+        && !provider.plan_use_disabled
+}
+
+fn voice_commands(settings: &Settings) -> Result<[Command; 3]> {
+    let mode = match settings.speech.as_str() {
+        "off" => SpeechMode::Off,
+        "contextual" => SpeechMode::Contextual,
+        "always" => SpeechMode::Always,
+        _ => anyhow::bail!("Choose off, contextual or always"),
+    };
+    Ok([
+        Command::Stt {
+            backend: Some(settings.stt.parse()?),
+        },
+        Command::AudioSource {
+            source: Some(settings.audio_source.clone()),
+        },
+        Command::Speech { mode },
+    ])
+}
+
 pub fn apply_voice(settings: &Settings) -> Result<()> {
-    cli(&["stt", &settings.stt])?;
-    cli(&["mic", &settings.audio_source])?;
-    cli(&["speech", &settings.speech])?;
+    for command in voice_commands(settings)? {
+        send(command)?;
+    }
     Ok(())
 }
 
@@ -457,12 +523,91 @@ mod tests {
         assert!(path.exists());
         let mut calls = vec![];
         sign_in(&path, |args| {
-            assert_eq!(path.exists(), args == ["status"]);
-            calls.push(args.join(" "));
+            assert_eq!(path.exists(), matches!(args, Command::StatusJson));
+            calls.push(args);
             Ok(String::new())
         })
         .unwrap();
-        assert_eq!(calls, ["status", "reload-provider", "login --consent"]);
+        assert!(matches!(
+            calls.as_slice(),
+            [
+                Command::StatusJson,
+                Command::ReloadProvider,
+                Command::Login { consent: true }
+            ]
+        ));
+    }
+
+    #[test]
+    fn live_classifies_turns_without_retrying_transport_or_capture_errors() {
+        for message in ["Cancelled", "Heard: stop\nCancelled"] {
+            assert_eq!(
+                live_turn(Ok(message.into())).unwrap(),
+                LiveTurn::Stop(message.into())
+            );
+        }
+        assert_eq!(
+            live_turn(Ok("Heard: hi\nHello".into())).unwrap(),
+            LiveTurn::Continue
+        );
+        assert_eq!(
+            live_turn(Err(anyhow::anyhow!("Heard: open files: failed"))).unwrap(),
+            LiveTurn::Continue
+        );
+        for message in [
+            "No microphone available",
+            "Disconnected",
+            "Transcription failed",
+        ] {
+            assert_eq!(
+                live_turn(Err(anyhow::anyhow!(message)))
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn local_live_reuses_token_after_silence_and_stops_on_cancel() {
+        let mut calls = 0;
+        let result = local_live(|command| {
+            calls += 1;
+            match (calls, command) {
+                (1, Command::LiveToken) => Ok(Uuid::nil().to_string()),
+                (2, Command::LiveTurn { token }) if token.is_nil() => {
+                    anyhow::bail!("No speech detected")
+                }
+                (3, Command::LiveTurn { token }) if token.is_nil() => anyhow::bail!("Cancelled"),
+                _ => panic!("unexpected Live request"),
+            }
+        });
+        assert_eq!(result.unwrap(), "Cancelled");
+        assert!(
+            local_live(|cmd| {
+                assert!(matches!(cmd, Command::LiveToken));
+                Ok("invalid".into())
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn voice_settings_are_validated_before_applying() {
+        let mut settings = Settings {
+            stt: "parakeet".into(),
+            audio_source: "usb".into(),
+            speech: "contextual".into(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(voice_commands(&settings).unwrap(),[Command::Stt{backend:Some(wisp_protocol::SttBackend::Parakeet)}, Command::AudioSource{source:Some(source)},Command::Speech{mode:SpeechMode::Contextual}] if source == "usb")
+        );
+        settings.stt = "invalid".into();
+        assert!(voice_commands(&settings).is_err());
+        settings.stt = "auto".into();
+        settings.speech = "invalid".into();
+        assert!(voice_commands(&settings).is_err());
     }
 
     #[test]

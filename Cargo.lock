@@ -2241,6 +2241,7 @@ dependencies = [
  "tokio",
  "uuid",
  "wisp-protocol",
+ "wispd",
 ]
 
 [[package]]
@@ -2255,6 +2256,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "uuid",
  "wisp-protocol",
 ]
 

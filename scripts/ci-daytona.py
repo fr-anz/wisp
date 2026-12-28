@@ -41,6 +41,7 @@ CHECKS: dict[str, str] = {
     "fmt": "cargo fmt --all -- --check",
     "clippy": "cargo clippy --workspace --all-targets -- -D warnings",
     "test": "cargo test --locked --workspace",
+    "elf": "cargo build --locked -p wisp && ./scripts/check-elf.sh target/debug/wisp",
 }
 
 CAPACITY_ERROR_MARKERS: tuple[str, ...] = (
@@ -436,8 +437,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--checks",
-        default="fmt,clippy,test",
-        help="Comma-separated checks to run (default: fmt,clippy,test).",
+        default="fmt,clippy,test,elf",
+        help="Comma-separated checks to run (default: fmt,clippy,test,elf).",
     )
     parser.add_argument(
         "--cpu", type=int, default=2, help="Sandbox vCPU count (default: 2)."

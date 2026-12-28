@@ -8,6 +8,7 @@ license.workspace = true
 adw = { package = "libadwaita", version = "0.8", features = ["v1_6"] }
 gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
 anyhow.workspace = true
+uuid.workspace = true
 wisp-protocol.workspace = true
 serde.workspace = true
 toml = "1"

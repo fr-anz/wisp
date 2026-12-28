@@ -16,7 +16,10 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
-use wisp_protocol::{Command, ControlState, SpeechMode, SttBackend};
+use wisp_protocol::{
+    BUILD_ID, Command, ControlState, DaemonMode, MicrophoneStatus, ProviderKind, ProviderStatus,
+    SpeechMode, SpeechStatus, StatusSnapshot, SttBackend, VERSION,
+};
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -286,8 +289,7 @@ impl Engine {
             .await;
             return Ok(if *mic.borrow() > 0 { "on" } else { "off" }.into());
         }
-        let mut stt_status = String::new();
-        if matches!(command, Stt { .. } | Status) {
+        if matches!(command, Stt { .. } | Status | StatusJson) {
             let preference = {
                 let mut state = self.state.lock().unwrap();
                 if let Stt { backend: Some(stt) } = command {
@@ -300,10 +302,70 @@ impl Engine {
                 }
                 state.settings.stt
             };
-            stt_status = self.stt.status(preference).await;
             if matches!(command, Stt { .. }) {
-                return Ok(stt_status);
+                return Ok(self.stt.status(preference).await);
             }
+            let stt = self.stt.status_snapshot(preference).await;
+            let capabilities = crate::linux::capability_map();
+            let provider = self.provider.try_lock().map_or_else(
+                |_| ProviderStatus {
+                    kind: ProviderKind::Busy,
+                    label: "Provider busy".into(),
+                    endpoint: None,
+                    model: None,
+                    effort: "default".into(),
+                    signed_in: false,
+                    plan_use_disabled: false,
+                    busy: true,
+                    summary: "Provider busy".into(),
+                },
+                |provider| provider.status_snapshot(),
+            );
+            let (mode, microphone, speech) = {
+                let state = self.state.lock().unwrap();
+                let mode = if state.talk.is_some() {
+                    DaemonMode::Listening
+                } else if let Some(recording) = &state.recording {
+                    if recording.finished() {
+                        DaemonMode::CaptureFailed
+                    } else {
+                        DaemonMode::Listening
+                    }
+                } else if self.busy.try_lock().is_err() {
+                    DaemonMode::Busy
+                } else {
+                    DaemonMode::Idle
+                };
+                let microphone = MicrophoneStatus {
+                    current: self.audio_source(&state).unwrap_or("default").into(),
+                    env_override: self.source_override.is_some(),
+                };
+                let speech = SpeechStatus {
+                    mode: state.settings.speech,
+                    summary: state.speech.status(),
+                };
+                (mode, microphone, speech)
+            };
+            if matches!(command, StatusJson) {
+                return Ok(serde_json::to_string(&StatusSnapshot {
+                    version: VERSION,
+                    build_id: BUILD_ID.into(),
+                    mode,
+                    provider,
+                    stt,
+                    microphone,
+                    speech,
+                    capabilities,
+                })?);
+            }
+            return Ok(format!(
+                "Wisp {mode}\n{}\n{}\nMicrophone: {}\n{}\n{}",
+                provider.summary,
+                stt.summary,
+                microphone.current,
+                speech.summary,
+                capabilities.summary
+            ));
         }
         if let AudioSource { source } = command {
             let mut message = {
@@ -435,31 +497,6 @@ impl Engine {
                     Self::save(&self.path, &settings)?;
                     state.settings = settings;
                     return Ok(state.speech.configure(mode));
-                }
-                Status => {
-                    let mode = if state.talk.is_some() {
-                        "listening"
-                    } else if let Some(recording) = &state.recording {
-                        if recording.finished() {
-                            "capture failed · release for details"
-                        } else {
-                            "listening"
-                        }
-                    } else if self.busy.try_lock().is_err() {
-                        "busy"
-                    } else {
-                        "idle"
-                    };
-                    return Ok(format!(
-                        "Wisp {mode}\n{}\n{}\nMicrophone: {}\n{}\n{}",
-                        self.provider
-                            .try_lock()
-                            .map_or_else(|_| "Provider busy".into(), |a| a.status()),
-                        stt_status,
-                        self.audio_source(&state).unwrap_or("default"),
-                        state.speech.status(),
-                        crate::linux::capabilities()
-                    ));
                 }
                 _ => (),
             }
@@ -762,3 +799,95 @@ impl Engine {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detached_effort_commits_after_serve_returns() -> Result<()> {
+        use wisp_protocol::{Request, RequestOwnership, write};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let server = std::sync::Arc::new(crate::Server {
+            engine: Engine::new(path.clone())?,
+            session: Uuid::new_v4(),
+        });
+        let guard = server.engine.provider.lock().await;
+        let (mut client, peer) = tokio::net::UnixStream::pair()?;
+        let req = Request::with_ownership(
+            Command::Effort {
+                effort: Some("high".into()),
+            },
+            0,
+            RequestOwnership::Detached,
+        );
+        write(&mut client, &req).await?;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), crate::serve(peer, server.clone())).await??;
+        assert!(!path.exists());
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(server.engine.provider.lock().await.effort(), Some("high"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn typed_and_text_status_share_probes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        let status: StatusSnapshot =
+            serde_json::from_str(&engine.handle(Command::StatusJson).await?)?;
+        assert_eq!(status.version, VERSION);
+        assert_eq!(status.build_id, BUILD_ID);
+        assert_eq!(status.mode, DaemonMode::Idle);
+        assert_eq!(status.provider.kind, ProviderKind::ChatGpt);
+        assert!(!status.provider.signed_in);
+        assert_eq!(status.stt.preference, SttBackend::Auto);
+        assert_eq!(
+            status.microphone.current,
+            engine.source_override.as_deref().unwrap_or("default")
+        );
+        assert_eq!(
+            status.microphone.env_override,
+            engine.source_override.is_some()
+        );
+        assert_eq!(status.speech.mode, SpeechMode::default());
+        assert!(matches!(
+            status.capabilities.desktop.as_str(),
+            "niri" | "gnome"
+        ));
+        assert!(
+            status
+                .capabilities
+                .items
+                .iter()
+                .any(|item| item.name == "capture")
+        );
+        assert_eq!(
+            engine.handle(Command::Status).await?,
+            format!(
+                "Wisp idle\n{}\n{}\nMicrophone: {}\n{}\n{}",
+                status.provider.summary,
+                status.stt.summary,
+                status.microphone.current,
+                status.speech.summary,
+                status.capabilities.summary
+            )
+        );
+        let _busy = engine.busy.lock().await;
+        let _provider = engine.provider.lock().await;
+        let status: StatusSnapshot =
+            serde_json::from_str(&engine.handle(Command::StatusJson).await?)?;
+        assert_eq!(status.mode, DaemonMode::Busy);
+        assert_eq!(status.provider.kind, ProviderKind::Busy);
+        assert!(status.provider.busy);
+        assert_eq!(status.provider.summary, "Provider busy");
+        Ok(())
+    }
+}

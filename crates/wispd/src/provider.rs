@@ -419,6 +419,38 @@ impl Provider {
         }
         status
     }
+    pub fn status_snapshot(&self) -> wisp_protocol::ProviderStatus {
+        use wisp_protocol::{ProviderKind, ProviderStatus};
+        let summary = self.status();
+        let (kind, label, endpoint, model) = match self {
+            Self::ChatGpt(account) => (
+                ProviderKind::ChatGpt,
+                "ChatGPT",
+                None,
+                account.preferred.clone(),
+            ),
+            Self::Compatible(c) => (
+                ProviderKind::ChatCompletions,
+                "Chat Completions",
+                Some(c.url.to_string()),
+                Some(c.config.model.clone()),
+            ),
+            Self::Disabled(_) => (ProviderKind::Disabled, "Disabled", None, None),
+        };
+        // Account keeps session credentials private and exposes consent via status().
+        let signed_in = kind == ProviderKind::ChatGpt && summary.starts_with("ChatGPT signed in ·");
+        ProviderStatus {
+            kind,
+            label: label.into(),
+            endpoint,
+            model,
+            effort: self.effort().unwrap_or("default").into(),
+            signed_in,
+            plan_use_disabled: signed_in && summary.contains("· plan use disabled ·"),
+            busy: false,
+            summary,
+        }
+    }
     pub async fn vision_model(&mut self) -> Result<String> {
         if let Self::Compatible(c) = self {
             ensure!(
@@ -604,6 +636,28 @@ mod tests {
             max_tokens: None,
         }
     }
+    #[test]
+    fn typed_provider_configuration() -> Result<()> {
+        use wisp_protocol::ProviderKind;
+        let endpoint = "http://127.0.0.1:8080/v1/chat/completions";
+        let mut config = config(endpoint);
+        config.reasoning_effort = Some("low".into());
+        let provider = Provider::Compatible(Compatible::new(config)?);
+        let status = provider.status_snapshot();
+        assert_eq!(status.kind, ProviderKind::ChatCompletions);
+        assert_eq!(status.label, "Chat Completions");
+        assert_eq!(status.model.as_deref(), Some("fixture"));
+        assert_eq!(status.endpoint.as_deref(), Some(endpoint));
+        assert_eq!(status.effort, "low");
+        assert_eq!(status.summary, provider.status());
+        assert!(!status.busy && !status.signed_in && !status.plan_use_disabled);
+        let disabled = Provider::Disabled("invalid configuration".into()).status_snapshot();
+        assert_eq!(disabled.kind, ProviderKind::Disabled);
+        assert_eq!(disabled.summary, "invalid configuration");
+        assert!(disabled.endpoint.is_none() && disabled.model.is_none());
+        Ok(())
+    }
+
     // Each status represents one expected request. Zero drops the connection.
     async fn scripted_inference(statuses: &[u16]) -> Result<Proposal> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};

@@ -246,7 +246,8 @@ pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
     )
 }
 
-pub fn capabilities() -> String {
+pub fn capability_map() -> wisp_protocol::CapabilityMap {
+    use wisp_protocol::{CapabilityItem, CapabilityMap, CapabilityState::*};
     let desktop = Desktop::current();
     let tools: &[&str] = match desktop {
         Desktop::Niri => &["niri", "wtype", "gio"],
@@ -258,28 +259,105 @@ pub fn capabilities() -> String {
     } else {
         missing.join(", ")
     };
-    match desktop {
-        Desktop::Niri => format!(
-            "Desktop control\nNiri socket: {} · Missing tools: {missing}",
-            if env::var_os("NIRI_SOCKET").is_some_and(|p| Path::new(&p)
-                .metadata()
-                .is_ok_and(|m| m.file_type().is_socket()))
-            {
-                "present"
-            } else {
-                "missing"
-            },
-        ),
-        Desktop::Gnome => format!(
-            "Desktop control\nGNOME Shell extension: {} · Screen and input: GNOME Remote Desktop portal · Missing tools: {missing}",
-            if data_dirs().iter().any(|d| {
+    let mut items = Vec::new();
+    let mut item = |name: &str, state, detail: &str| {
+        items.push(CapabilityItem {
+            name: name.into(),
+            state,
+            detail: detail.into(),
+        })
+    };
+    let available = |ok| if ok { Available } else { Unavailable };
+    // Static probes cannot confirm portal consent or compositor protocols.
+    let unverified = |ok| if ok { Degraded } else { Unavailable };
+    let (desktop, summary) = match desktop {
+        Desktop::Niri => {
+            let socket = env::var_os("NIRI_SOCKET").is_some_and(|p| {
+                Path::new(&p)
+                    .metadata()
+                    .is_ok_and(|m| m.file_type().is_socket())
+            });
+            let status = if socket { "present" } else { "missing" };
+            item("desktop_ipc", available(socket), status);
+            let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
+            item(
+                "capture",
+                unverified(wayland),
+                "Wayland screencopy protocol untested",
+            );
+            item(
+                "virtual_input",
+                unverified(wayland),
+                "Wayland virtual input protocols untested",
+            );
+            (
+                "niri",
+                format!("Desktop control\nNiri socket: {status} · Missing tools: {missing}"),
+            )
+        }
+        Desktop::Gnome => {
+            let installed = data_dirs().iter().any(|d| {
                 d.join("gnome-shell/extensions/wisp@fr-anz.github.io/metadata.json")
                     .is_file()
-            }) {
+            });
+            let status = if installed {
                 "installed"
             } else {
                 "missing (run `wisp gnome install`, then log out and back in)"
-            },
-        ),
+            };
+            item("gnome_extension", available(installed), status);
+            let portal = tool("python3") && env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+            item(
+                "capture",
+                unverified(portal),
+                "GNOME Remote Desktop portal and GStreamer untested",
+            );
+            item(
+                "virtual_input",
+                unverified(portal),
+                "GNOME Remote Desktop portal untested",
+            );
+            (
+                "gnome",
+                format!(
+                    "Desktop control\nGNOME Shell extension: {status} · Screen and input: GNOME Remote Desktop portal · Missing tools: {missing}"
+                ),
+            )
+        }
+    };
+    item(
+        "accessibility",
+        unverified(Path::new("/usr/bin/python3").is_file()),
+        "Run wisp doctor to check AT-SPI",
+    );
+    item(
+        "audio_capture",
+        available(tool("pw-record")),
+        "pw-record (device access untested)",
+    );
+    let playback = tool("pw-play");
+    item(
+        "audio_playback",
+        available(playback),
+        "pw-play (device access untested)",
+    );
+    let tts = tool("espeak-ng")
+        || tool("spd-say")
+        || (tool("piper") && env::var_os("WISP_PIPER_MODEL").is_some());
+    item(
+        "speech",
+        if !playback {
+            Unavailable
+        } else if tts {
+            Available
+        } else {
+            Degraded
+        },
+        "Fixed prompts use pw-play. Spoken text needs a synthesizer.",
+    );
+    CapabilityMap {
+        desktop: desktop.into(),
+        summary,
+        items,
     }
 }
