@@ -3,7 +3,7 @@
 Wisp 3D Sculpted SDF Avatar — V2 Final Production Renderer
 Round-orb body + curved swept primary & split-wake flame tails + slender diagonal trailing sliver
 + cute uneven detached rounded mitten hands + dark vertical oval eyes (mouthless).
-Outputs into /home/joshuam/CODE/proj/wisp/avatar-3d/:
+Outputs next to this script:
   - wisp-avatar-hero-light.png     (1024x1024, SSAA 2x2, #f3faf7 light surface)
   - wisp-avatar-hero-dark.png      (1024x1024, SSAA 2x2, #08150f dark surface)
   - wisp-avatar-light-rotation.png (1024x1024, 2x2 fixed-camera key-light rotation proof)
@@ -357,8 +357,7 @@ def load_font(size):
 
 
 if __name__ == "__main__":
-    out_dir = "/home/joshuam/CODE/proj/wisp/avatar-3d"
-    os.makedirs(out_dir, exist_ok=True)
+    out_dir = os.path.dirname(os.path.abspath(__file__))
 
     im_light = render_image(width=1024, height=1024, ssaa=2, light_az_deg=-38.0, light_el_deg=42.0, dark_mode=False)
     im_light.save(f"{out_dir}/wisp-avatar-hero-light.png")
