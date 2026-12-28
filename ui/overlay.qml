@@ -1,3 +1,5 @@
+//@ pragma Env QT_WAYLAND_DISABLE_WINDOWDECORATION = 1
+// GNOME leaves decorations to the client. Qt's title bar would cover the screen and shift the mascot down.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -11,6 +13,9 @@ Scope {
     readonly property bool recording: state.phase === "listening" || listening
     readonly property bool finished: state.phase === "done" || state.phase === "error"
     readonly property bool busy: controlling || recording || ["thinking", "transcribing"].includes(state.phase)
+    // seq is -1 until wispd answers, and again after it exits.
+    readonly property bool connected: state.seq >= 0
+    readonly property bool idle: connected && !busy && !(finished && dismiss.running)
     readonly property bool thinking: ["thinking", "observing"].includes(state.phase)
     readonly property string activity: {
         if (recording) return "Listening"
@@ -27,7 +32,7 @@ Scope {
 
     Process { id: stop; command: ["wisp", "stop"] }
     // Written by `wisp color`. Absent means the default mint. A missing file cannot be watched,
-    // so the HUD also reads it each time it appears.
+    // so the HUD also looks for it every two seconds until it exists.
     FileView {
         id: tint
         path: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/wisp/color"
@@ -35,6 +40,7 @@ Scope {
         printErrors: false
         onFileChanged: reload()
     }
+    Timer { interval: 2000; repeat: true; running: root.mapped && !tint.loaded; onTriggered: tint.reload() }
     Process {
         id: mic
         command: ["wisp", "watch-mic"]
@@ -61,7 +67,9 @@ Scope {
                     cursor.fly([[cursor.restU, cursor.restV]], false)
                 } else if (event.phase === "acting" && event.points.length) {
                     cursor.fly(event.points, event.action !== "Move")
-                } else if (event.phase === "idle" || event.phase === "listening") {
+                } else if (event.phase === "idle") {
+                    if (cursor.away) cursor.fly([[cursor.restU, cursor.restV]], false)
+                } else if (event.phase === "listening") {
                     cursor.rest()
                 }
             }
@@ -78,7 +86,7 @@ Scope {
     // above the others without focus. Unpinned, that window would take focus and cover the screen,
     // so it maps only after the extension answers for this showing.
     readonly property bool gnome: (Quickshell.env("XDG_CURRENT_DESKTOP") || "").includes("GNOME")
-    readonly property bool shown: busy || (finished && dismiss.running)
+    readonly property bool shown: connected || listening
     property bool pinned: false
     property bool warned: false
     readonly property bool mapped: shown && (!gnome || pinned)
@@ -87,7 +95,8 @@ Scope {
         pinned = false
         if (shown && gnome) extension.running = true
     }
-    onMappedChanged: if (mapped) tint.reload()
+    // The extension can start after the HUD, such as at login.
+    Timer { interval: 2000; repeat: true; running: root.gnome && root.shown && !root.pinned; onTriggered: extension.running = true }
     Process {
         id: extension
         command: ["gdbus", "call", "--session", "--dest", "org.gnome.Shell", "--object-path", "/dev/wisp/Shell",
@@ -154,6 +163,7 @@ Scope {
         readonly property string pose: {
             if (glide.running) return drag > 0 ? "drag" : "fly"
             if (tap.running) return action === "Right-click" ? "rightPress" : "press"
+            if (root.idle) return "idle"
             if (root.recording) return "listening"
             if (action === "Launch") return "launch"
             if (action) return action === "Scroll" ? "scroll" : "press"
@@ -305,8 +315,19 @@ Scope {
             border.width: 2
             border.color: cursor.accent
         }
+        // Idle, the mascot moves briefly and then rests, so a waiting HUD repaints nothing.
+        Timer { id: fidget; interval: 2400; running: root.idle }
+        Timer {
+            interval: 9000; repeat: true
+            running: root.idle && root.mapped && !cursor.reduced
+            onTriggered: {
+                avatar.restart()
+                fidget.restart()
+            }
+        }
         WispAvatar {
             id: avatar
+            paused: root.idle && !fidget.running && !glide.running && !tap.running
             x: cursor.tipX - tip.x
             y: cursor.tipY - tip.y
             active: root.mapped
@@ -324,7 +345,7 @@ Scope {
         }
         Glass {
             id: pill
-            visible: !root.finished || !root.state.reply
+            visible: !root.idle && (!root.finished || !root.state.reply)
             height: 46; radius: height / 2
             width: Math.min(cursor.width - 12, label.implicitWidth + (root.busy ? 72 : 32) + (root.recording ? 37 : 0))
             x: Math.round(Math.max(6, Math.min(cursor.width - width - 6, cursor.tipX - width/2)))

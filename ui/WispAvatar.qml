@@ -12,6 +12,7 @@ Item {
     property bool still: false         // one fixed pose, for screen comparisons
     property bool reducedMotion: false
     property bool active: true         // stops the clock when the window is hidden
+    property bool paused: false        // freezes the current frame
     property real strike: 0            // 0..1 while pressing
     property real level: 0             // microphone, 0..1
     property color color: "#6ce5b5"
@@ -37,6 +38,9 @@ Item {
     // Each pose gets seconds since it began. a and b are the hands, in body space.
     readonly property var poses: ({
         hold:         t => ({ face: "neutral" }),
+        // One hop, a glance and a blink, all settled within two seconds.
+        idle:         t => ({ face: "neutral", hover: t < 1.4 ? 0.07 * Math.sin(t * Math.PI / 1.4) ** 2 : 0,
+                              gaze: [t > 0.3 && t < 1.2 ? 0.05 : 0, 0], blink: t > 1.3 && t < 1.42 ? 1 : 0 }),
         fly:          t => ({ face: "focused", squash: 0.10, pitch: 0.22, b: [0.62, 0.50, -0.20] }),
         press:        t => ({ face: "focused", b: [0.70, 0.62, 0.10] }),
         rightPress:   t => ({ face: "curious", roll: 0.20, b: [0.74, 0.86, 0.20] }),
@@ -80,7 +84,7 @@ Item {
         const a = p.a || [-0.72, 0.80, 0.30], b = p.b || [0.70, 0.46, 0.32], look = p.gaze || [0, 0]
         const press = name === "hold" ? 0 : strike
         return [yaw(name === "hold" ? "" : direction), (p.squash || 0) - 0.20 * press, p.hover || 0, p.pitch || 0,
-            p.roll || 0, 0, 0.05 * press, pointing ? 1 : 0, ...a, ...b, f[1], f[2], f[3] + look[0], f[4] + look[1], f[5], f[6], f[7]]
+            p.roll || 0, 0, 0.05 * press, pointing ? 1 : 0, ...a, ...b, f[1], f[2] * (1 - 0.9 * (p.blink || 0)), f[3] + look[0], f[4] + look[1], f[5], f[6], f[7]]
     }
     function step(dt) {
         clock += dt
@@ -103,10 +107,11 @@ Item {
         now = goal(still ? "hold" : pose, 0)
         speed = now.map(() => 0)
     }
-    onPoseChanged: began = clock
+    function restart() { began = clock }
+    onPoseChanged: restart()
     onAnimatingChanged: if (!animating) settle()
     Component.onCompleted: settle()
-    FrameAnimation { running: root.animating; onTriggered: root.step(Math.min(frameTime, 0.05)) }
+    FrameAnimation { running: root.animating && !root.paused; onTriggered: root.step(Math.min(frameTime, 0.05)) }
 
     // Three flat bands and two outlines from any colour.
     function shades(c) {
