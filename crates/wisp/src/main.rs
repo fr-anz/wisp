@@ -27,6 +27,7 @@ const HELP: &str = "Wisp · local control
   wisp stt [auto|parakeet|whisper]
   wisp models install-parakeet [DIRECTORY] | verify-parakeet
   wisp doctor
+  wisp color [RRGGBB|default]
   wisp models install [DIRECTORY] | verify
   wisp speech off | contextual | always
   wisp status
@@ -116,6 +117,34 @@ fn app_args(words: &[&str]) -> bool {
     )
 }
 
+/// Read or set the HUD mascot color. The overlay watches this file.
+fn color(dir: &std::path::Path, value: Option<&str>) -> Result<String> {
+    const MINT: &str = "#6ce5b5";
+    fn hex(text: &str) -> Option<String> {
+        let digits = text.strip_prefix('#').unwrap_or(text);
+        (digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_hexdigit()))
+            .then(|| format!("#{}", digits.to_ascii_lowercase()))
+    }
+    let path = dir.join("color");
+    let Some(value) = value else {
+        return match wisp_protocol::read_settings(&path) {
+            Ok(text) => Ok(hex(text.trim()).unwrap_or(MINT.into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(MINT.into()),
+            Err(e) => Err(e.into()),
+        };
+    };
+    let value = if value == "default" {
+        MINT.into()
+    } else {
+        hex(value).context("Use six hex digits, such as `wisp color ff8a3d`, or default")?
+    };
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{value}")?;
+    file.persist(path)?;
+    Ok(value)
+}
+
 async fn check_atspi(script: &str) -> Result<()> {
     let mut helper = tokio::process::Command::new("/usr/bin/python3");
     helper
@@ -166,6 +195,8 @@ async fn main() -> Result<()> {
             )?);
         }
         ["models", "verify-parakeet"] => return print_line(&models::parakeet(false, None)?),
+        ["color"] => return print_line(&color(&config_dir()?, None)?),
+        ["color", value] => return print_line(&color(&config_dir()?, Some(value))?),
         ["doctor"] => {
             print_line("Desktop and voice setup")?;
             let helper = include_str!("../../wispd/src/engine/drive/context.py");
@@ -279,12 +310,17 @@ async fn main() -> Result<()> {
     print_line(&request(command, delay_secs).await?)
 }
 
-fn has_live_config() -> bool {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+fn config_dir() -> Result<std::path::PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
-    base.is_some_and(|dir| dir.join("wisp/live.toml").is_file())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .map(|base| base.join("wisp"))
+        .context("Set HOME or XDG_CONFIG_HOME")
+}
+
+fn has_live_config() -> bool {
+    config_dir().is_ok_and(|dir| dir.join("live.toml").is_file())
 }
 
 #[derive(Debug, PartialEq)]
@@ -477,6 +513,25 @@ mod tests {
                 "{expected}"
             );
         }
+    }
+
+    #[test]
+    fn mascot_color() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("wisp");
+        assert_eq!(color(&config, None).unwrap(), "#6ce5b5");
+        for (input, saved) in [
+            ("FF8A3D", "#ff8a3d"),
+            ("#112233", "#112233"),
+            ("default", "#6ce5b5"),
+        ] {
+            assert_eq!(color(&config, Some(input)).unwrap(), saved);
+            assert_eq!(color(&config, None).unwrap(), saved);
+        }
+        for bad in ["red", "#fff", "12345g", "ééé"] {
+            assert!(color(&config, Some(bad)).is_err());
+        }
+        assert_eq!(color(&config, None).unwrap(), "#6ce5b5");
     }
 
     #[test]

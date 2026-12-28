@@ -26,6 +26,15 @@ Scope {
     }
 
     Process { id: stop; command: ["wisp", "stop"] }
+    // Written by `wisp color`. Absent means the default mint. A missing file cannot be watched,
+    // so the HUD also reads it each time it appears.
+    FileView {
+        id: tint
+        path: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/wisp/color"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+    }
     Process {
         id: mic
         command: ["wisp", "watch-mic"]
@@ -68,6 +77,7 @@ Scope {
     PanelWindow {
         id: cursor
         visible: root.busy || (root.finished && dismiss.running)
+        onVisibleChanged: if (visible) tint.reload()
         WlrLayershell.namespace: "wisp-cursor"
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
@@ -79,11 +89,22 @@ Scope {
         readonly property real restU: 920
         readonly property real restV: 905
         readonly property bool reduced: Quickshell.env("WISP_REDUCED_MOTION") === "1"
-        readonly property bool alive: !reduced && !glide.running && (root.recording || root.state.phase === "thinking")
-        readonly property color accent: root.recording ? "#2dd4bf" : root.state.phase === "error" ? "#fb7185"
-            : root.thinking ? "#a78bfa" : "#5eead4"
-        readonly property color light: root.recording ? "#67e8f9" : root.state.phase === "error" ? "#fecaca"
-            : root.thinking ? "#38bdf8" : "#fde68a"
+        readonly property color accent: root.state.phase === "error" ? "#ffa09a" : avatar.accent
+        readonly property string action: root.state.phase === "acting" ? root.state.action.split(" ")[0] : ""
+        readonly property bool away: points[0][0] !== restU || points[0][1] !== restV
+        // wispd compares screenshots around each step, so hold one exact pose until it has looked.
+        // Keyboard steps are compared without the pointer moving, so they hold from the start.
+        readonly property bool still: !glide.running && !tap.running && (root.state.phase === "observing"
+            || root.state.phase === "acting" && !root.state.points.length && action !== "Launch")
+        property string direction: ""
+        readonly property string pose: {
+            if (glide.running) return drag > 0 ? "drag" : "fly"
+            if (tap.running) return action === "Right-click" ? "rightPress" : "press"
+            if (root.recording) return "listening"
+            if (action === "Launch") return "launch"
+            if (action) return action === "Scroll" ? "scroll" : "press"
+            return root.state.phase in avatar.poses ? root.state.phase : "hold"
+        }
         property real level: root.recording ? root.state.level || 0 : 0
         Behavior on level { NumberAnimation { duration: 85 } }
 
@@ -104,10 +125,15 @@ Scope {
         function rest() {
             glide.stop()
             tap.stop()
-            pointer.scale = 1
+            avatar.strike = 0
             points = [[restU, restV]]
             travel = 1
             drag = 0
+        }
+        function heading(du, dv) {
+            const dx = du * width / 1000, dy = dv * height / 1000
+            if (reduced || Math.hypot(dx, dy) < 24) return ""
+            return ["E", "SE", "S", "SW", "W", "NW", "N", "NE"][(Math.round(Math.atan2(dy, dx) * 4 / Math.PI) + 8) % 8]
         }
         function fly(targets, click) {
             const x = u, y = height ? tipY * 1000 / height : v
@@ -118,6 +144,7 @@ Scope {
             press = click
             travel = reduced ? 1 : 0
             drag = 0
+            direction = heading(targets[0][0] - x, targets[0][1] - y)
             trail.samples = []
             glide.start()
         }
@@ -126,35 +153,38 @@ Scope {
             NumberAnimation { target: cursor; property: "travel"; to: 1; duration: 180; easing.type: Easing.OutCubic }
             ScriptAction {
                 script: if (cursor.press) {
+                    beat.twice = cursor.action === "Double-click"
                     ripple.x = cursor.tipX - ripple.radius
                     ripple.y = cursor.tipY - ripple.radius
                     tap.restart()
                 }
             }
+            ScriptAction {
+                script: cursor.direction = cursor.points.length === 2
+                    ? cursor.heading(cursor.points[1][0] - cursor.points[0][0], cursor.points[1][1] - cursor.points[0][1]) : ""
+            }
             PauseAnimation { duration: cursor.points.length === 2 ? 65 : 0 }
             NumberAnimation { target: cursor; property: "drag"; to: 1; duration: cursor.points.length === 2 ? 320 : 0 }
+            ScriptAction { script: cursor.direction = "" }
         }
         ParallelAnimation {
             id: tap
             NumberAnimation { target: ripple; property: "scale"; from: 0.15; to: 1; duration: 400; easing.type: Easing.OutCubic }
             NumberAnimation { target: ripple; property: "opacity"; from: 1; to: 0; duration: 400 }
             SequentialAnimation {
-                NumberAnimation { target: pointer; property: "scale"; to: 0.82; duration: 70 }
-                NumberAnimation { target: pointer; property: "scale"; to: 1; duration: 210; easing.type: Easing.OutBack }
+                id: beat
+                property bool twice: false
+                loops: twice ? 2 : 1
+                NumberAnimation { target: avatar; property: "strike"; to: 1; duration: beat.twice ? 45 : 70 }
+                NumberAnimation { target: avatar; property: "strike"; to: 0; duration: beat.twice ? 95 : 210; easing.type: Easing.OutCubic }
             }
-        }
-        property real phase: 0
-        NumberAnimation on phase {
-            running: cursor.visible && cursor.alive
-            loops: Animation.Infinite
-            from: 0; to: 2 * Math.PI; duration: 3400
         }
         Rectangle {
             anchors.fill: parent
             color: "transparent"
             visible: root.controlling
             border.width: 1
-            border.color: "#555eead4"
+            border.color: Qt.alpha(avatar.accent, 0.33)
         }
         Canvas {
             id: trail
@@ -183,7 +213,7 @@ Scope {
                     c.beginPath()
                     c.moveTo(...samples[i-1])
                     c.lineTo(...samples[i])
-                    c.strokeStyle = cursor.light
+                    c.strokeStyle = cursor.accent
                     c.globalAlpha = t * t * 0.9
                     c.lineWidth = 2.5 * t
                     c.stroke()
@@ -209,7 +239,7 @@ Scope {
                 c.moveTo(0,0)
                 c.lineTo(-10,6)
                 c.lineWidth = 1.5
-                c.strokeStyle = "#5eead4"
+                c.strokeStyle = cursor.accent
                 c.stroke()
             }
         }
@@ -219,51 +249,24 @@ Scope {
             width: 50; height: width; radius: width / 2
             color: "transparent"
             border.width: 2
-            border.color: "#fde68a"
+            border.color: cursor.accent
         }
-        Item {
-            id: pointer
-            x: cursor.tipX
-            y: cursor.tipY + (cursor.alive ? 2 * Math.sin(cursor.phase) : 0)
-            rotation: cursor.arc * Math.max(-22, Math.min(22, (cursor.points[0][0]-cursor.startU)/10))
-            Canvas {
-                x: -8; y: -8; width: 48; height: 52
-                transform: Scale { origin.x: 8; origin.y: 8; xScale: 1 + cursor.level * 0.12; yScale: xScale }
-                readonly property color rim: cursor.accent
-                readonly property color core: cursor.light
-                onRimChanged: requestPaint()
-                onCoreChanged: requestPaint()
-                onPaint: {
-                    const c = getContext("2d")
-                    c.reset()
-                    c.translate(8,8)
-                    // The fine leading point is the hotspot. The body curls away from it.
-                    const flame = c.createRadialGradient(11,13,1,12,14,18)
-                    flame.addColorStop(0, "#ffffff")
-                    flame.addColorStop(0.55, rim)
-                    flame.addColorStop(1, core)
-                    c.beginPath()
-                    c.moveTo(0,0)
-                    c.bezierCurveTo(10,6,24,3,25,19)
-                    c.quadraticCurveTo(22,15,19,15)
-                    c.bezierCurveTo(25,21,22,29,30,32)
-                    c.bezierCurveTo(16,32,5,24,4,15)
-                    c.quadraticCurveTo(3,6,0,0)
-                    c.closePath()
-                    c.shadowColor = rim
-                    c.shadowBlur = 7
-                    c.fillStyle = flame
-                    c.fill()
-                    c.shadowBlur = 0
-                    c.lineWidth = 1
-                    c.strokeStyle = "#660b0f19"
-                    c.stroke()
-                }
-            }
+        WispAvatar {
+            id: avatar
+            x: cursor.tipX - tip.x
+            y: cursor.tipY - tip.y
+            active: cursor.visible
+            pose: cursor.pose
+            direction: cursor.direction
+            pointing: cursor.away && (glide.running || tap.running || cursor.still || !!cursor.action && cursor.action !== "Launch")
+            still: cursor.still
+            reducedMotion: cursor.reduced
+            level: cursor.level
+            color: /^#[0-9a-f]{6}$/i.test(tint.text().trim()) ? tint.text().trim() : "#6ce5b5"
         }
         component Glass: Rectangle {
-            color: "#e80d111a"
-            border.color: Qt.alpha(cursor.accent, 0.34)
+            color: "#08150f"
+            border.color: "#7c968a"
         }
         Glass {
             id: pill
@@ -272,14 +275,14 @@ Scope {
             width: Math.min(cursor.width - 12, label.implicitWidth + (root.busy ? 72 : 32) + (root.recording ? 37 : 0))
             x: Math.round(Math.max(6, Math.min(cursor.width - width - 6, cursor.tipX - width/2)))
             y: Math.round(Math.max(8, Math.min(cursor.height - height - 8,
-                cursor.tipY >= height + 44 ? cursor.tipY - height - 32 : cursor.tipY + 50)))
+                cursor.tipY >= height + 44 ? cursor.tipY - height - 32 : cursor.tipY + avatar.height - 24)))
             Row {
                 anchors.verticalCenter: parent.verticalCenter
                 x: 16; spacing: 10
                 Text {
                     id: label
                     text: root.activity
-                    color: "#f1f5f9"
+                    color: "#eef6f2"
                     anchors.verticalCenter: parent.verticalCenter
                     font.pixelSize: 14
                     font.weight: Font.DemiBold
@@ -296,7 +299,7 @@ Scope {
                             width: 3; radius: 1.5
                             height: 4 + cursor.level * [7,13,17,10,6][index]
                             anchors.verticalCenter: parent.verticalCenter
-                            color: index % 2 ? cursor.light : cursor.accent
+                            color: cursor.accent
                         }
                     }
                 }
@@ -309,14 +312,14 @@ Scope {
             visible: width > 0
             x: pill.x + pill.width - width - 5
             y: pill.y + 5
-            color: mouse.containsMouse ? "#fb7185" : "#22ffffff"
+            color: mouse.containsMouse ? "#ffa09a" : "#22ffffff"
             border.color: "#44ffffff"
             Text {
                 anchors.centerIn: parent
                 text: "Stop"
                 font.pixelSize: 12
                 font.weight: Font.DemiBold
-                color: mouse.containsMouse ? "#0b0f19" : "#f1f5f9"
+                color: mouse.containsMouse ? "#08150f" : "#eef6f2"
             }
             MouseArea {
                 id: mouse
@@ -346,7 +349,7 @@ Scope {
                     text: visible ? "“" + root.state.heard + "”" : ""
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
-                    color: "#a8b6cc"; font.pixelSize: 13
+                    color: "#abc3b7"; font.pixelSize: 13
                 }
                 Text {
                     id: reply
@@ -356,7 +359,7 @@ Scope {
                     wrapMode: Text.Wrap
                     maximumLineCount: 5
                     elide: Text.ElideRight
-                    color: "#f1f5f9"; font.pixelSize: 14
+                    color: "#eef6f2"; font.pixelSize: 14
                 }
             }
         }

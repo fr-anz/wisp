@@ -4,7 +4,7 @@
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
-The [Quickshell HUD](ui/overlay.qml) shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. Clicks pass through except on **Stop**.
+The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what Wisp clicks and hides when idle. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. Clicks pass through except on **Stop**.
 
 > [!WARNING]
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
@@ -37,7 +37,7 @@ Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 
 Launch **Wisp** from the desktop launcher after installation, or run `wisp app` from the checkout. The native GTK4 and Libadwaita app (`wisp-app`) has four tabs.
 
-- **Control** shows live status, runs typed goals and offers **Start Live**, **Push-to-Talk** and **Stop**. Start or restart the daemon and launch or reload the HUD here.
+- **Control** shows live status, runs typed goals and offers **Start Live**, **Push-to-Talk** and **Stop**. Start or restart the daemon, launch or reload the HUD and pick the mascot color here.
 - **Provider & Models** starts ChatGPT browser sign-in with one click. Choose SubQ AI, OpenAI API, OpenRouter, Local (Ollama or LM Studio) or Custom for compatible endpoints. Refresh the live model picker or enter a model, then set thinking effort.
 - **Voice & Audio** selects the microphone, local recognizer and spoken feedback.
 - **Shortcuts & System** provides Niri bindings to copy and an option to start the daemon at login via the installed user service.
@@ -78,6 +78,7 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 | `wisp reload-provider` | Reload provider settings and clear task history. |
 | `wisp mic [SOURCE]` | List inputs or select a source. Use `default` for the system input. |
 | `wisp stt [auto\|parakeet\|whisper]` | Inspect or select the local recognizer. |
+| `wisp color [RRGGBB\|default]` | Show or set the mascot color, such as `wisp color ff8a3d`. The HUD updates right away. |
 | `wisp stop` | Cancel recording, live listening or the current task. |
 | `wisp status`, `wisp doctor` | Show daemon state or diagnose missing dependencies. |
 

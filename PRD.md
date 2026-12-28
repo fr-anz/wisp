@@ -37,7 +37,7 @@ For example, “search for pizza ovens” on a shopping site should fill the sit
 
 ## Companion design
 
-A small luminous core expands into a smoky glass surface with lavender, cyan and pearl accents. Its movement conveys state. Labels carry the same information for people who disable motion or cannot distinguish the colors.
+The mint Wisp mascot points at its target beside an opaque status label. Its pose and face convey state. See [BRANDING.md](BRANDING.md). Labels carry the same information for people who disable motion or cannot distinguish the colors.
 
 | State | What the user sees |
 |---|---|
