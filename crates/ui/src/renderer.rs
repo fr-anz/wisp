@@ -329,6 +329,9 @@ fn mitten(p: V) -> f32 {
     )
 }
 const FOV: f32 = 0.3333;
+const NEAR: f32 = 2.3;
+const FAR: f32 = 6.2;
+const TILE: usize = 8;
 const EYE: V = V(0., 2.38, 3.85);
 const HEART: V = V(0., 0.72, 0.);
 const RIGHT: V = V(1., 0., 0.);
@@ -470,12 +473,33 @@ impl<'a> Scene<'a> {
             d
         }
     }
+    fn ray(&self, x: f32, y: f32) -> V {
+        (self.fwd + RIGHT * ((x * 2. - 1.) * FOV) + self.up * ((1. - y * 2.) * FOV)).unit()
+    }
+    /// Whether no ray through one tile can touch the mascot or its outline.
+    /// One wide ray stands in for all of them.
+    fn empty(&self, x: usize, y: usize) -> bool {
+        let size = self.u.params[2];
+        let half = TILE as f32 / 2.;
+        let ray = self.ray((x as f32 + half) / size, (y as f32 + half) / size);
+        // Unnormalized rays sit at least one unit out, so this bounds their spread per unit.
+        let spread = 2. * FOV * TILE as f32 / size * std::f32::consts::FRAC_1_SQRT_2;
+        let outline = 0.05 + FAR * FOV / size;
+        let mut t = NEAR;
+        while t <= FAR {
+            let step = (self.map(EYE + ray * t).0 - t * spread - outline) * 0.9;
+            if step < 0.01 {
+                return false;
+            }
+            t += step
+        }
+        true
+    }
     fn sample(&self, x: f32, y: f32) -> [f32; 4] {
         let u = self.u;
         let pixels = u.params[2];
-        let ray =
-            (self.fwd + RIGHT * ((x * 2. - 1.) * FOV) + self.up * ((1. - y * 2.) * FOV)).unit();
-        let mut t = 2.3;
+        let ray = self.ray(x, y);
+        let mut t = NEAR;
         let mut nearest = 1e4;
         let mut nearest_t = 4.;
         for _ in 0..56 {
@@ -514,7 +538,7 @@ impl<'a> Scene<'a> {
                 return [c.0, c.1, c.2, 1.];
             }
             t += dist * 0.92;
-            if t > 6.2 {
+            if t > FAR {
                 break;
             }
         }
@@ -555,12 +579,25 @@ impl CpuAvatarRenderer {
             let workers = std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .min(8);
-            let rows = n.div_ceil(workers);
+            let rows = n.div_ceil(workers).next_multiple_of(TILE);
             std::thread::scope(|scope| {
                 for (i, band) in self.0.pixels.chunks_mut((rows * n * 4).max(1)).enumerate() {
                     scope.spawn(move || {
-                        for (j, p) in band.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                            p.copy_from_slice(&scene.pixel(j % n, i * rows + j / n))
+                        let mut empty = vec![false; n.div_ceil(TILE)];
+                        for (j, line) in band.chunks_exact_mut(n * 4).enumerate() {
+                            let y = i * rows + j;
+                            if j % TILE == 0 {
+                                for (k, tile) in empty.iter_mut().enumerate() {
+                                    *tile = scene.empty(k * TILE, y)
+                                }
+                            }
+                            for (x, p) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                *p = if empty[x / TILE] {
+                                    [0; 4]
+                                } else {
+                                    scene.pixel(x, y)
+                                }
+                            }
                         }
                     });
                 }
@@ -650,80 +687,32 @@ const TEXT: Rgb = [238, 246, 242];
 const GLASS: Rgb = [8, 21, 15];
 const ALERT: Rgb = [255, 160, 154];
 
-/// Five columns, high bit at the bottom. Used on installations without fonts.
-fn bitmap(ch: char) -> [u8; 5] {
-    match ch.to_ascii_uppercase() {
-        'A' => [126, 9, 9, 9, 126],
-        'B' => [127, 73, 73, 73, 54],
-        'C' => [62, 65, 65, 65, 34],
-        'D' => [127, 65, 65, 34, 28],
-        'E' => [127, 73, 73, 73, 65],
-        'F' => [127, 9, 9, 9, 1],
-        'G' => [62, 65, 73, 73, 122],
-        'H' => [127, 8, 8, 8, 127],
-        'I' => [65, 65, 127, 65, 65],
-        'J' => [32, 64, 65, 63, 1],
-        'K' => [127, 8, 20, 34, 65],
-        'L' => [127, 64, 64, 64, 64],
-        'M' => [127, 2, 12, 2, 127],
-        'N' => [127, 4, 8, 16, 127],
-        'O' => [62, 65, 65, 65, 62],
-        'P' => [127, 9, 9, 9, 6],
-        'Q' => [62, 65, 81, 33, 94],
-        'R' => [127, 9, 25, 41, 70],
-        'S' => [38, 73, 73, 73, 50],
-        'T' => [1, 1, 127, 1, 1],
-        'U' => [63, 64, 64, 64, 63],
-        'V' => [31, 32, 64, 32, 31],
-        'W' => [127, 32, 24, 32, 127],
-        'X' => [99, 20, 8, 20, 99],
-        'Y' => [3, 4, 120, 4, 3],
-        'Z' => [97, 81, 73, 69, 67],
-        '0' => [62, 81, 73, 69, 62],
-        '1' => [0, 66, 127, 64, 0],
-        '2' => [98, 81, 73, 73, 70],
-        '3' => [34, 65, 73, 73, 54],
-        '4' => [24, 20, 18, 127, 16],
-        '5' => [39, 69, 69, 69, 57],
-        '6' => [62, 73, 73, 73, 50],
-        '7' => [1, 113, 9, 5, 3],
-        '8' => [54, 73, 73, 73, 54],
-        '9' => [38, 73, 73, 73, 62],
-        ' ' => [0; 5],
-        '-' => [8; 5],
-        '.' => [0, 0, 64, 0, 0],
-        ',' => [0, 64, 32, 0, 0],
-        '!' => [0, 0, 95, 0, 0],
-        ':' => [0, 0, 36, 0, 0],
-        '“' | '”' | '"' => [0, 3, 0, 3, 0],
-        '…' => [64, 0, 64, 0, 64],
-        '/' => [32, 16, 8, 4, 2],
-        _ => [2, 1, 81, 9, 6],
-    }
-}
-struct Typeface(Option<fontdue::Font>);
+struct Typeface(fontdue::Font);
 impl Typeface {
     fn system() -> Self {
-        Self(
-            [
-                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-                "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-                "/usr/share/fonts/google-noto-sans-fonts/NotoSans-Regular.ttf",
-            ]
-            .iter()
-            .find_map(|p| {
-                fontdue::Font::from_bytes(std::fs::read(p).ok()?, Default::default()).ok()
-            }),
-        )
+        [
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+            "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/google-noto-sans-fonts/NotoSans-Regular.ttf",
+        ]
+        .iter()
+        .find_map(|p| fontdue::Font::from_bytes(std::fs::read(p).ok()?, Default::default()).ok())
+        .map_or_else(Self::bundled, Self)
+    }
+    /// The settings app's own font, for systems that keep fonts elsewhere.
+    fn bundled() -> Self {
+        let fonts = egui::FontDefinitions::default();
+        let data: &[u8] = (*fonts.font_data["Ubuntu-Light"].font).as_ref();
+        Self(fontdue::Font::from_bytes(data, Default::default()).expect("bundled font"))
     }
     fn advance(&self, c: char, px: f32) -> f32 {
-        self.0
-            .as_ref()
-            .map_or(if px <= 12. { 7. } else { 9. }, |f| {
-                f.metrics(c, px).advance_width
-            })
+        self.0.metrics(c, px).advance_width
     }
     fn width(&self, s: &str, px: f32) -> f32 {
         s.chars().map(|c| self.advance(c, px)).sum()
@@ -864,56 +853,27 @@ impl Canvas<'_> {
     fn text(&mut self, s: &str, mut x: f32, cy: f32, px: f32, rgb: Rgb) {
         let scale = self.scale;
         for c in s.chars() {
-            if let Some(f) = &self.font.0 {
-                let (m, mask) = f.rasterize(c, px * scale);
-                let left = (x * scale).round() as i32 + m.xmin;
-                let top = ((cy + px * 0.36) * scale).round() as i32 - m.ymin - m.height as i32;
-                let stride = self.image.width() as usize;
-                for (i, a) in mask.into_iter().enumerate() {
-                    if a == 0 {
-                        continue;
-                    }
-                    let col = left + (i % m.width) as i32;
-                    let row = top + (i / m.width) as i32;
-                    if col < 0
-                        || row < 0
-                        || col as usize >= stride
-                        || row >= self.image.height() as i32
-                    {
-                        continue;
-                    }
-                    let start = (row as usize * stride + col as usize) * 4;
-                    let dst = &mut self.image.data_mut()[start..start + 4];
-                    for j in 0..3 {
-                        dst[j] =
-                            ((rgb[j] as u32 * a as u32 + dst[j] as u32 * (255 - a as u32) + 127)
-                                / 255) as u8
-                    }
-                    dst[3] = a + ((dst[3] as u16 * (255 - a as u16) + 127) / 255) as u8;
+            let (m, mask) = self.font.0.rasterize(c, px * scale);
+            let left = (x * scale).round() as i32 + m.xmin;
+            let top = ((cy + px * 0.36) * scale).round() as i32 - m.ymin - m.height as i32;
+            let stride = self.image.width() as usize;
+            for (i, a) in mask.into_iter().enumerate() {
+                if a == 0 {
+                    continue;
                 }
-            } else {
-                let size = if px <= 12. { 1. } else { 1.5 };
-                for (i, column) in bitmap(c).into_iter().enumerate() {
-                    for j in 0..7 {
-                        if column & (1 << j) != 0 {
-                            let x0 = ((x + i as f32 * size) * scale).round();
-                            let y0 = ((cy + (j as f32 - 3.5) * size) * scale).round();
-                            if let Some(r) = tiny_skia::Rect::from_xywh(
-                                x0,
-                                y0,
-                                (size * scale).round().max(1.),
-                                (size * scale).round().max(1.),
-                            ) {
-                                self.image.fill_rect(
-                                    r,
-                                    &paint(rgb, 255),
-                                    Transform::identity(),
-                                    None,
-                                )
-                            }
-                        }
-                    }
+                let col = left + (i % m.width) as i32;
+                let row = top + (i / m.width) as i32;
+                if col < 0 || row < 0 || col as usize >= stride || row >= self.image.height() as i32
+                {
+                    continue;
                 }
+                let start = (row as usize * stride + col as usize) * 4;
+                let dst = &mut self.image.data_mut()[start..start + 4];
+                for j in 0..3 {
+                    dst[j] = ((rgb[j] as u32 * a as u32 + dst[j] as u32 * (255 - a as u32) + 127)
+                        / 255) as u8
+                }
+                dst[3] = a + ((dst[3] as u16 * (255 - a as u16) + 127) / 255) as u8;
             }
             x += self.font.advance(c, px);
         }
@@ -1053,6 +1013,50 @@ impl Canvas<'_> {
             )
         }
     }
+}
+/// The official wordmark outlines in premultiplied RGBA, at the height that fits `width`.
+pub fn wordmark(width: usize) -> (Vec<u8>, [usize; 2]) {
+    let svg = include_str!("../../../assets/brand/wordmark-dark.svg");
+    let attr = |name| svg.split(name).nth(1).and_then(|s| s.split('"').next());
+    let size = |name| attr(name).and_then(|s| s.parse::<f32>().ok());
+    let (w, h) = size(" width=\"").zip(size(" height=\"")).expect("size");
+    let scale = width as f32 / w;
+    let height = (h * scale).ceil() as usize;
+    let mut path = PathBuilder::new();
+    let mut at = [0.; 2];
+    let mut data = attr(" d=\"").expect("outlines");
+    // The file only uses absolute M, L, H, V, Q and Z.
+    while let Some(command) = data.chars().next() {
+        let rest = &data[1..];
+        let end = rest.find(|c: char| c.is_ascii_alphabetic());
+        let (args, next) = rest.split_at(end.unwrap_or(rest.len()));
+        data = next;
+        let n: Vec<f32> = args.split(' ').filter_map(|v| v.parse().ok()).collect();
+        match command {
+            'M' => path.move_to(n[0], n[1]),
+            'L' => n
+                .as_chunks()
+                .0
+                .iter()
+                .for_each(|&[x, y]| path.line_to(x, y)),
+            'H' => path.line_to(n[0], at[1]),
+            'V' => path.line_to(at[0], n[0]),
+            'Q' => (n.as_chunks().0.iter()).for_each(|&[a, b, x, y]| path.quad_to(a, b, x, y)),
+            _ => path.close(),
+        }
+        if let Some(p) = path.last_point() {
+            at = [p.x, p.y]
+        }
+    }
+    let mut image = Pixmap::new(width as u32, height as u32).expect("wordmark size");
+    image.fill_path(
+        &path.finish().expect("outlines"),
+        &paint(TEXT, 255),
+        FillRule::Winding,
+        Transform::from_scale(scale, scale),
+        None,
+    );
+    (image.take(), [width, height])
 }
 pub struct HudCompositor {
     pub renderer: AvatarRenderer,
@@ -1206,6 +1210,42 @@ mod tests {
         }
     }
     #[test]
+    fn skipping_empty_space_keeps_the_picture() {
+        let mut avatar = Avatar::default();
+        for (pose, size) in [
+            (Pose::Hold, 104),
+            (Pose::Press, 104),
+            (Pose::Fly, 104),
+            (Pose::Dragged, 131),
+        ] {
+            avatar.settle(Motion {
+                pose,
+                pointing: pose == Pose::Press,
+                ..Default::default()
+            });
+            let u = avatar.uniforms(size);
+            let scene = Scene::new(&u);
+            let n = size as usize;
+            let fast = CpuAvatarRenderer::default().render(&u).to_vec();
+            let full: Vec<u8> = (0..n * n).flat_map(|i| scene.pixel(i % n, i / n)).collect();
+            assert!(fast == full, "{pose:?}");
+            let skipped = (0..n / TILE * (n / TILE))
+                .filter(|i| scene.empty(i % (n / TILE) * TILE, i / (n / TILE) * TILE))
+                .count();
+            assert!(skipped * 4 > (n / TILE).pow(2), "{pose:?}: {skipped}");
+        }
+    }
+    #[test]
+    fn wordmark_fits_its_width() {
+        for width in [76, 152] {
+            let (pixels, [w, h]) = wordmark(width);
+            assert_eq!((w, h), (width, (width as f32 * 76. / 145.).ceil() as usize));
+            let filled = |x: usize| (0..h).any(|y| pixels[(y * w + x) * 4 + 3] == 255);
+            assert!(filled(w / 8) && filled(w * 7 / 8));
+            assert_eq!(pixels[..4], [0; 4]);
+        }
+    }
+    #[test]
     fn transparent_frozen_canvas() {
         let mut h = HudState::new(640, 480);
         let mut c = HudCompositor::software();
@@ -1237,7 +1277,7 @@ mod tests {
         h.reduced_motion = true;
         let mut c = HudCompositor {
             renderer: AvatarRenderer::software(),
-            font: Typeface(None),
+            font: Typeface::bundled(),
         };
         h.update(ControlState::idle(1));
         let (frame, input) = c.render_to_argb8888(&h, 800, 600, 2.);
@@ -1268,8 +1308,8 @@ mod tests {
         }
     }
     #[test]
-    fn fallback_text_and_toast() {
-        let font = Typeface(None);
+    fn bundled_text_and_toast() {
+        let font = Typeface::bundled();
         let mut c = Canvas {
             image: Pixmap::new(640, 480).unwrap(),
             font: &font,
@@ -1294,7 +1334,7 @@ mod tests {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .any(|p| p[..3] == TEXT)
+                .any(|p| p[..3].iter().zip(TEXT).all(|(a, b)| a.abs_diff(b) < 48))
         );
         h.tick(5.5);
         assert!(!h.toast_visible());

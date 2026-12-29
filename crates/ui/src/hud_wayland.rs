@@ -544,6 +544,8 @@ impl Surface {
         let (pixels, regions) =
             self.renderer
                 .render_to_argb8888(&win.hud, w as u32, h as u32, win.scale as f32);
+        // A failed GPU falls back to software while running.
+        win.hud.fidgets = matches!(self.renderer.renderer, AvatarRenderer::Gpu(_));
         ensure!(
             pixels.len() == len as usize,
             "HUD renderer returned invalid frame"

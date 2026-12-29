@@ -3,6 +3,7 @@
 pub mod app;
 pub use app::run_app;
 pub mod app_backend;
+mod app_instance;
 pub mod app_system;
 pub mod avatar;
 pub mod hud_state;

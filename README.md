@@ -37,7 +37,7 @@ wisp hud &
 wisp doctor
 ```
 
-In a VM, use `wisp hud --software` to force transparent software rendering. Wisp automatically falls back from `wgpu 30` (WGSL) to `tiny-skia` (Wayland `wl_shm`) when transparent Vulkan rendering is unavailable.
+In a VM, use `wisp hud --software` to force transparent software rendering. Wisp automatically falls back from `wgpu 30` (WGSL) to `tiny-skia` (Wayland `wl_shm`) when transparent Vulkan rendering is unavailable. With software rendering, the mascot rests while idle instead of repeating its idle gesture.
 
 ### Bind Stop and voice shortcuts
 

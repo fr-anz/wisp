@@ -131,6 +131,8 @@ pub struct HudState {
     pub listening: bool,
     pub gnome: bool,
     pub reduced_motion: bool,
+    /// Repeat the idle gesture every few seconds. Off when each frame is drawn on the CPU.
+    pub fidgets: bool,
     pub stop_hover: bool,
     /// Acknowledge only after this frame has been presented. Remains set until a new control event.
     pub freeze_requested: Option<(u64, u64)>,
@@ -159,6 +161,7 @@ impl HudState {
             listening: false,
             gnome: env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.contains("GNOME")),
             reduced_motion: env::var("WISP_REDUCED_MOTION").as_deref() == Ok("1"),
+            fidgets: true,
             stop_hover: false,
             freeze_requested: None,
             width: width.max(1) as f32,
@@ -304,7 +307,7 @@ impl HudState {
     pub fn next_wakeup(&self) -> Option<f32> {
         if !self.shown() || self.still() {
             None
-        } else if self.idle() && !self.reduced_motion {
+        } else if self.idle() && self.fidgets && !self.reduced_motion {
             Some(9. - self.idle_time)
         } else if self.finished() && self.dismiss > 0. {
             Some(self.dismiss)
@@ -588,7 +591,7 @@ impl HudState {
         }
         if self.idle() && was_idle {
             self.idle_time += dt;
-            if self.idle_time >= 9. {
+            if self.idle_time >= 9. && self.fidgets {
                 self.idle_time %= 9.;
                 self.avatar.restart()
             }
@@ -675,6 +678,22 @@ mod tests {
         assert!(!h.shown());
         h.set_listening(true);
         assert!(h.shown() && h.recording());
+    }
+    #[test]
+    fn software_idle_gesture_runs_once() {
+        let mut h = hud();
+        h.fidgets = false;
+        assert!(h.needs_redraw());
+        h.tick(2.41);
+        assert!(!h.needs_redraw());
+        assert_eq!(h.next_wakeup(), None);
+        h.tick(30.);
+        assert!(!h.needs_redraw());
+        h.update(event(2, "thinking", ""));
+        assert!(h.needs_redraw());
+        h.update(ControlState::idle(3));
+        h.tick(0.);
+        assert!(h.needs_redraw());
     }
     #[test]
     fn freeze_preempts_flight_and_waits_for_next_event() {

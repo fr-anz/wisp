@@ -133,7 +133,7 @@ fn wait_for_idle(
     if reopened() { Ok(()) } else { close() }
 }
 
-fn hud_dir() -> Result<PathBuf> {
+pub fn runtime_dir() -> Result<PathBuf> {
     Ok(wisp_protocol::socket_path()?.parent().unwrap().to_owned())
 }
 
@@ -214,7 +214,7 @@ fn terminate(dir: &Path) -> Result<()> {
 }
 
 pub fn close_hud() -> Result<()> {
-    terminate(&hud_dir()?)
+    terminate(&runtime_dir()?)
 }
 
 fn launch(dir: &Path, program: &Path, reload: bool) -> Result<String> {
@@ -244,7 +244,7 @@ pub fn hud(reload: bool) -> Result<String> {
     } else {
         Path::new("wisp")
     };
-    launch(&hud_dir()?, program, reload)
+    launch(&runtime_dir()?, program, reload)
 }
 
 #[cfg(test)]

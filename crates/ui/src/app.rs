@@ -2,9 +2,10 @@
 //! operations return continuations through a channel and wake the event loop.
 use crate::{
     app_backend::{self as backend, EFFORT, LiveMode, PRESETS, Provider, SPEECH, STT, Settings},
+    app_instance::Instance,
     app_system as system,
     avatar::{Avatar, MINT, Motion, Pose},
-    renderer::AvatarRenderer,
+    renderer::{AvatarRenderer, wordmark},
 };
 use anyhow::{Result, ensure};
 use egui::{
@@ -13,18 +14,25 @@ use egui::{
 use egui_wgpu::winit::Painter;
 use egui_winit::accesskit_winit;
 use std::{
+    io::Write,
+    os::unix::net::UnixStream,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
+use tokio::signal::unix::{SignalKind, signal};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::wayland::WindowAttributesExtWayland,
-    window::{Window, WindowId},
+    window::{UserAttentionType, Window, WindowId},
 };
 use wisp_protocol::{Command, ControlState, DaemonMode, ProviderKind, StatusSnapshot};
 
@@ -85,6 +93,12 @@ fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 }
 fn primary(label: &str) -> Button<'_> {
     Button::new(RichText::new(label).strong().color(BG)).fill(ACCENT)
+}
+/// The bundled fonts have no dot character, so it is painted beside the label.
+fn status(ui: &mut Ui, label: &str) {
+    let rect = ui.colored_label(ACCENT, label).rect;
+    ui.painter()
+        .circle_filled(rect.left_center() - vec2(9., 0.), 3.5, ACCENT);
 }
 fn caption(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).color(MUTED));
@@ -348,6 +362,7 @@ struct WispApp {
     smoke: bool,
     tab: usize,
     preview: Preview,
+    wordmark: Option<egui::TextureHandle>,
     draft: Draft,
     root: PathBuf,
     snapshot: Option<StatusSnapshot>,
@@ -416,6 +431,7 @@ impl WispApp {
             root,
             draft,
             preview,
+            wordmark: None,
             notice,
             login,
             tab: 0,
@@ -653,6 +669,23 @@ impl WispApp {
             );
         }
     }
+    fn wordmark(&mut self, ui: &mut Ui) {
+        const WIDTH: f32 = 76.;
+        let width = (WIDTH * ui.ctx().pixels_per_point()).round().max(1.) as usize;
+        if self
+            .wordmark
+            .as_ref()
+            .is_none_or(|t| t.resolution()[0] != width)
+        {
+            let (pixels, size) = wordmark(width);
+            let image = egui::ColorImage::from_rgba_premultiplied(size, &pixels);
+            self.wordmark = Some(ui.ctx().load_texture("wordmark", image, Default::default()));
+        }
+        if let Some(texture) = &self.wordmark {
+            let size = texture.resolution_vec2() * (WIDTH / width as f32);
+            ui.add(egui::Image::new((texture.id(), size)).alt_text("Wisp"));
+        }
+    }
     fn badge(&self) -> (&'static str, Pose) {
         let mode = self
             .stream
@@ -661,10 +694,10 @@ impl WispApp {
             .or_else(|| self.snapshot.as_ref().map(|s| s.mode))
             .or(self.stream.mode);
         match mode {
-            Some(DaemonMode::Listening) => ("●  Listening", Pose::Listening),
-            Some(DaemonMode::Busy) => ("●  Working", Pose::Thinking),
-            Some(_) => ("●  Running", Pose::Idle),
-            None => ("●  Offline", Pose::Idle),
+            Some(DaemonMode::Listening) => ("Listening", Pose::Listening),
+            Some(DaemonMode::Busy) => ("Working", Pose::Thinking),
+            Some(_) => ("Running", Pose::Idle),
+            None => ("Offline", Pose::Idle),
         }
     }
     fn ui(&mut self, ui: &mut Ui) {
@@ -701,7 +734,8 @@ impl WispApp {
                 if compact {
                     ui.horizontal(|ui| {
                         self.preview.show(ui, pose, 40., self.smoke);
-                        ui.colored_label(ACCENT, badge);
+                        ui.add_space(8.);
+                        status(ui, badge);
                         ComboBox::from_id_salt("page")
                             .selected_text(TABS[self.tab])
                             .show_ui(ui, |ui| {
@@ -713,8 +747,8 @@ impl WispApp {
                 } else {
                     ui.vertical_centered(|ui| {
                         self.preview.show(ui, pose, 92., self.smoke);
-                        ui.label(RichText::new("Wisp").strong().size(24.));
-                        ui.colored_label(ACCENT, badge);
+                        self.wordmark(ui);
+                        status(ui, badge);
                     });
                     ui.add_space(18.);
                     for (i, title) in TABS.iter().enumerate() {
@@ -1288,6 +1322,10 @@ F8 repeat=false { spawn "wisp" "stop"; }"#;
 enum Event {
     Wake,
     Access(accesskit_winit::Event),
+    /// Another launch. Answer once the window is up.
+    Reopen(UnixStream),
+    Quit,
+    Closed(Result<()>),
 }
 impl From<accesskit_winit::Event> for Event {
     fn from(value: accesskit_winit::Event) -> Self {
@@ -1394,15 +1432,30 @@ impl Desktop {
     }
 }
 
+/// The window is gone. The mascot follows once Wisp is idle, unless the app is reopened first.
+struct Closing {
+    reopened: Arc<AtomicBool>,
+    job: thread::JoinHandle<()>,
+}
+
 struct Handler {
     proxy: EventLoopProxy<Event>,
     desktop: Option<Desktop>,
+    closing: Option<Closing>,
     error: Option<anyhow::Error>,
 }
-impl ApplicationHandler<Event> for Handler {
-    fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.desktop.is_some() {
+impl Handler {
+    fn show(&mut self, events: &ActiveEventLoop) {
+        if let Some(d) = &self.desktop {
+            // Wayland lets the desktop decide whether a window may take focus.
+            d.window
+                .request_user_attention(Some(UserAttentionType::Informational));
             return;
+        }
+        // Finish any mascot shutdown first, so opening can start a new one.
+        if let Some(closing) = self.closing.take() {
+            closing.reopened.store(true, Ordering::Relaxed);
+            let _ = closing.job.join();
         }
         match Desktop::open(events, self.proxy.clone()) {
             Ok(desktop) => self.desktop = Some(desktop),
@@ -1412,7 +1465,56 @@ impl ApplicationHandler<Event> for Handler {
             }
         }
     }
-    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+    fn close(&mut self) {
+        let Some(mut desktop) = self.desktop.take() else {
+            return;
+        };
+        let opening = desktop.app.opening.take();
+        let colors = desktop.app.colors.take();
+        drop(desktop);
+        let reopened = Arc::new(AtomicBool::new(false));
+        let (flag, proxy) = (reopened.clone(), self.proxy.clone());
+        let job = thread::spawn(move || {
+            if let Some((tx, job)) = colors {
+                drop(tx);
+                let _ = job.join();
+            }
+            if let Some(job) = opening {
+                let _ = job.join();
+            }
+            let result = system::wait_until_idle_then_close_hud(|| flag.load(Ordering::Relaxed));
+            if !flag.load(Ordering::Relaxed) {
+                let _ = proxy.send_event(Event::Closed(result));
+            }
+        });
+        self.closing = Some(Closing { reopened, job });
+    }
+}
+impl ApplicationHandler<Event> for Handler {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.desktop.is_none() && self.closing.is_none() {
+            self.show(events);
+        }
+    }
+    fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        let event = match event {
+            Event::Reopen(mut caller) => {
+                self.show(events);
+                if self.desktop.is_some() {
+                    let _ = caller.write_all(&[1]);
+                }
+                return;
+            }
+            Event::Quit => return self.close(),
+            Event::Closed(result) => {
+                if self.desktop.is_none() {
+                    self.error = result.err();
+                    events.exit();
+                }
+                return;
+            }
+            event => event,
+        };
         let Some(d) = &mut self.desktop else {
             return;
         };
@@ -1429,17 +1531,18 @@ impl ApplicationHandler<Event> for Handler {
                     d.input.on_accesskit_action_request(request)
                 }
             },
+            Event::Reopen(_) | Event::Quit | Event::Closed(_) => unreachable!(),
         }
         d.window.request_redraw();
     }
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(d) = &mut self.desktop else {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(d) = self.desktop.as_mut().filter(|d| d.window.id() == id) else {
             return;
         };
         // Forward all events, including IME composition and fractional scale changes.
         let response = d.input.on_window_event(&d.window, &event);
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => self.close(),
             WindowEvent::RedrawRequested => d.draw(events),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let size = d.window.inner_size();
@@ -1471,30 +1574,55 @@ pub fn run_app(smoke_test: bool) -> Result<()> {
     if smoke_test {
         return run_smoke_test();
     }
+    let Some(instance) = Instance::acquire(&system::runtime_dir()?)? else {
+        return Ok(());
+    };
     let events = EventLoop::<Event>::with_user_event().build()?;
+    let proxy = events.create_proxy();
+    watch_signals(proxy.clone())?;
+    let reopen = proxy.clone();
+    let _instance = instance.listen(move |caller| {
+        let _ = reopen.send_event(Event::Reopen(caller));
+    })?;
     let mut handler = Handler {
-        proxy: events.create_proxy(),
+        proxy,
         desktop: None,
+        closing: None,
         error: None,
     };
     let result = events.run_app(&mut handler);
-    if let Some(e) = handler.error {
-        return Err(e);
+    match handler.error {
+        Some(e) => Err(e),
+        None => Ok(result?),
     }
-    if let Some(mut desktop) = handler.desktop.take() {
-        let opening = desktop.app.opening.take();
-        let colors = desktop.app.colors.take();
-        drop(desktop);
-        if let Some((tx, job)) = colors {
-            drop(tx);
-            let _ = job.join();
-        }
-        if let Some(job) = opening {
-            let _ = job.join();
-        }
-        system::wait_until_idle_then_close_hud(|| false)?;
-    }
-    Ok(result?)
+}
+
+/// The first Ctrl+C or SIGTERM closes the window. A second one quits without waiting.
+fn watch_signals(proxy: EventLoopProxy<Event>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (mut interrupt, mut terminate) = {
+        let _guard = runtime.enter();
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    thread::spawn(move || {
+        runtime.block_on(async {
+            let mut next = async || {
+                tokio::select! {
+                    _ = interrupt.recv() => 130,
+                    _ = terminate.recv() => 143,
+                }
+            };
+            next().await;
+            let _ = proxy.send_event(Event::Quit);
+            std::process::exit(next().await)
+        })
+    });
+    Ok(())
 }
 
 fn smoke_frame(
@@ -1617,7 +1745,7 @@ fn run_smoke_test() -> Result<()> {
     state.active = true;
     state.phase = "listening".into();
     ensure!(app.stream.observe(state.clone()) && !app.stream.observe(state));
-    ensure!(app.badge().0 == "●  Listening");
+    ensure!(app.badge().0 == "Listening");
     smoke_frame(&ctx, &mut app, vec![])?;
     check_preview(&mut app.preview)?;
     app.preview.renderer = tokio::runtime::Builder::new_current_thread()
