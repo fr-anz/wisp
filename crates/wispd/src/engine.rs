@@ -1032,9 +1032,13 @@ mod ipc_tests {
             engine.source_override.is_some()
         );
         assert_eq!(status.speech.mode, SpeechMode::default());
+        assert_eq!(
+            status.capabilities.desktop,
+            crate::linux::desktop::Desktop::current().name()
+        );
         assert!(matches!(
             status.capabilities.desktop.as_str(),
-            "niri" | "gnome"
+            "niri" | "gnome" | "kde" | "hyprland" | "sway" | "unknown"
         ));
         assert!(
             status
