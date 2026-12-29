@@ -10,7 +10,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     os::{
-        fd::AsFd,
+        fd::{AsFd, AsRawFd, BorrowedFd},
         unix::fs::{FileExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
@@ -219,6 +219,7 @@ pub async fn run_hud(opts: HudOptions) -> Result<()> {
         display(renderer, gnome).await
     };
     let result = tokio::select! {
+        biased;
         _ = term.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
         result = session => result,
@@ -576,6 +577,16 @@ impl Surface {
     }
 }
 
+fn socket_has_pending_input(fd: BorrowedFd<'_>) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: valid single-element pollfd with non-blocking timeout 0.
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 }
+}
+
 async fn display(renderer: HudCompositor, gnome: bool) -> Result<()> {
     let conn = Connection::connect_to_env().context("Connect to Wayland")?;
     let (globals, mut queue) = registry_queue_init::<Window>(&conn)?;
@@ -665,7 +676,14 @@ async fn display(renderer: HudCompositor, gnome: bool) -> Result<()> {
             ready = fd.readable() => {
                 let mut ready = ready?;
                 match read.read() {
-                    Ok(_) => (),
+                    Ok(_) => {
+                        // libwayland's wl_display_read_events returns 0 even after
+                        // draining the socket to EAGAIN; clear edge-triggered readiness
+                        // whenever no unread bytes remain so we never busy-loop.
+                        if !socket_has_pending_input(conn.as_fd()) {
+                            ready.clear_ready();
+                        }
+                    }
                     Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => ready.clear_ready(),
                     Err(e) => return Err(e.into()),
                 }
@@ -1012,5 +1030,33 @@ mod tests {
     #[test]
     fn software_smoke_is_headless() {
         smoke(HudCompositor::software()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn drained_socket_clears_async_fd_readiness_without_spinning() -> Result<()> {
+        use std::io::Read;
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        // SAFETY: `async_fd` owns `reader` and unregisters it on drop.
+        let async_fd = unsafe { AsyncFd::register(reader) }?;
+        assert!(!socket_has_pending_input(async_fd.get_ref().as_fd()));
+
+        writer.write_all(b"ev")?;
+        let mut ready = tokio::time::timeout(Duration::from_secs(1), async_fd.readable()).await??;
+        let mut buf = [0u8; 8];
+        let n = async_fd.get_ref().read(&mut buf)?;
+        assert_eq!(&buf[..n], b"ev");
+        // Emulate wl_display_read_events returning Ok(0) after draining the socket.
+        if !socket_has_pending_input(async_fd.get_ref().as_fd()) {
+            ready.clear_ready();
+        }
+        // Must not spin immediately readable again when the socket is empty.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), async_fd.readable())
+                .await
+                .is_err(),
+            "AsyncFd remained readable after socket drain"
+        );
+        Ok(())
     }
 }
