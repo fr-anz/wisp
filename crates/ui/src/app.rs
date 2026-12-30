@@ -1048,16 +1048,20 @@ impl WispApp {
             } else {
                 let signed = self.signed();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(if self.snapshot.is_none() {
-                        "Daemon offline"
-                    } else if signed {
-                        "Signed in"
-                    } else {
-                        "Signed out"
-                    });
+                    ui.label(
+                        self.snapshot
+                            .as_ref()
+                            .map_or("Daemon offline", |snap| chat_account_text(&snap.provider)),
+                    );
                     if ui
                         .button(if signed {
                             "Sign out"
+                        } else if self.snapshot.as_ref().is_some_and(|snap| {
+                            snap.provider.kind == ProviderKind::ChatGpt
+                                && snap.provider.signed_in
+                                && snap.provider.plan_use_disabled
+                        }) {
+                            "Give plan consent"
                         } else {
                             "Sign in with ChatGPT"
                         })
@@ -1296,6 +1300,16 @@ impl WispApp {
     }
 }
 
+fn chat_account_text(provider: &wisp_protocol::ProviderStatus) -> &'static str {
+    if provider.kind != ProviderKind::ChatGpt || !provider.signed_in {
+        "Signed out"
+    } else if provider.plan_use_disabled {
+        "Signed in · consent required"
+    } else {
+        "Signed in"
+    }
+}
+
 fn summary(snap: &StatusSnapshot) -> [String; 5] {
     let p = &snap.provider;
     let provider = match p.kind {
@@ -1312,7 +1326,7 @@ fn summary(snap: &StatusSnapshot) -> [String; 5] {
         _ => &p.label,
     };
     let model = match p.kind {
-        ProviderKind::ChatGpt if !p.signed_in => "Signed out",
+        ProviderKind::ChatGpt if !p.signed_in || p.plan_use_disabled => chat_account_text(p),
         ProviderKind::Disabled => "—",
         _ => p.model.as_deref().unwrap_or("—"),
     };
@@ -1865,8 +1879,17 @@ mod tests {
                 "usb (WISP_AUDIO_SOURCE)"
             ]
         );
+        assert_eq!(chat_account_text(&snap.provider), "Signed in");
+        snap.provider.plan_use_disabled = true;
+        assert_eq!(summary(&snap)[1], "Signed in · consent required");
+        assert_eq!(
+            chat_account_text(&snap.provider),
+            "Signed in · consent required"
+        );
+        assert!(!backend::chat_signed_in(&snap.provider));
         snap.provider.signed_in = false;
         assert_eq!(summary(&snap)[1], "Signed out");
+        assert_eq!(chat_account_text(&snap.provider), "Signed out");
         snap.provider.kind = ProviderKind::ChatCompletions;
         snap.provider.endpoint = Some(PRESETS[1].1.into());
         snap.stt.active = None;

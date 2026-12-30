@@ -23,6 +23,116 @@ fn settings_writes_replace_links_without_touching_their_targets() {
     }
 }
 
+fn assert_voice_settings(
+    engine: &Engine,
+    stt: SttBackend,
+    source: Option<&str>,
+    speech: SpeechMode,
+) {
+    let state = engine.state.lock().unwrap();
+    assert_eq!(state.settings.stt, stt);
+    assert_eq!(state.settings.audio_source.as_deref(), source);
+    assert_eq!(state.settings.speech, speech);
+    assert!(
+        state
+            .speech
+            .status()
+            .starts_with(&format!("Spoken replies: {speech:?} ·")),
+        "running speech output must match the saved preference"
+    );
+}
+
+#[tokio::test]
+async fn voice_settings_invalid_source_preserves_file_and_running_state() -> Result<()> {
+    let (_dir, engine) = setup();
+    Engine::save(&engine.path, &engine.state.lock().unwrap().settings)?;
+    let before = fs::read(&engine.path)?;
+    assert!(
+        engine
+            .handle(VoiceSettings {
+                stt: SttBackend::Whisper,
+                audio_source: "invalid@source".into(),
+                speech: SpeechMode::Always,
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&engine.path)?, before);
+    assert_voice_settings(&engine, SttBackend::Auto, None, SpeechMode::Off);
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_settings_save_failure_preserves_file_and_running_state() -> Result<()> {
+    let (_dir, mut engine) = setup();
+    Engine::save(&engine.path, &engine.state.lock().unwrap().settings)?;
+    let path = engine.path.clone();
+    let before = fs::read(&path)?;
+    // A regular file as the parent makes persistence fail even when running as root.
+    engine.path = path.join("config.toml");
+    assert!(
+        engine
+            .handle(VoiceSettings {
+                stt: SttBackend::Whisper,
+                audio_source: "usb".into(),
+                speech: SpeechMode::Always,
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&path)?, before);
+    assert_voice_settings(&engine, SttBackend::Auto, None, SpeechMode::Off);
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_settings_success_persists_all_values_and_updates_running_state() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_dir, engine) = setup();
+    {
+        let mut state = engine.state.lock().unwrap();
+        state.settings.reasoning_effort = Some("high".into());
+        state.settings.chatgpt_model = Some("saved-model".into());
+        Engine::save(&engine.path, &state.settings)?;
+    }
+    let inode = fs::metadata(&engine.path)?.ino();
+    engine
+        .handle(VoiceSettings {
+            stt: SttBackend::Whisper,
+            audio_source: "usb".into(),
+            speech: SpeechMode::Always,
+        })
+        .await?;
+    assert_ne!(fs::metadata(&engine.path)?.ino(), inode);
+    assert_voice_settings(
+        &engine,
+        SttBackend::Whisper,
+        Some("usb"),
+        SpeechMode::Always,
+    );
+    let saved: Settings = toml::from_str(&fs::read_to_string(&engine.path)?)?;
+    assert_eq!(saved.stt, SttBackend::Whisper);
+    assert_eq!(saved.audio_source.as_deref(), Some("usb"));
+    assert_eq!(saved.speech, SpeechMode::Always);
+    assert_eq!(saved.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(saved.chatgpt_model.as_deref(), Some("saved-model"));
+
+    engine
+        .handle(VoiceSettings {
+            stt: SttBackend::Auto,
+            audio_source: "default".into(),
+            speech: SpeechMode::Off,
+        })
+        .await?;
+    assert_voice_settings(&engine, SttBackend::Auto, None, SpeechMode::Off);
+    let saved: Settings = toml::from_str(&fs::read_to_string(&engine.path)?)?;
+    assert!(saved.audio_source.is_none());
+    assert_eq!(saved.stt, SttBackend::Auto);
+    assert_eq!(saved.speech, SpeechMode::Off);
+    Ok(())
+}
+
 #[tokio::test]
 async fn legacy_control_ignored_and_speech_preserved() {
     let dir = tempfile::tempdir().unwrap();

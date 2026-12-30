@@ -384,9 +384,72 @@ pub fn valid_model(s: &str) -> bool {
 
 pub fn sign_in(path: &Path, mut run: impl FnMut(Command) -> Result<String>) -> Result<String> {
     run(Command::StatusJson).context("Start the daemon on Control first")?;
-    write(path, None)?;
-    run(Command::ReloadProvider)?;
-    run(Command::Login { consent: true })
+
+    // A named hard link survives process death during browser login. Recover it
+    // unless a newer regular provider file has replaced the interrupted choice.
+    let backup = path.with_extension("toml.sign-in-backup");
+    match fs::symlink_metadata(&backup) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "Check provider.toml.sign-in-backup: expected a regular file"
+            );
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_file() => {
+                    fs::remove_file(&backup).context("Couldn't clear the old sign-in backup")?;
+                }
+                Ok(_) => anyhow::bail!("Move provider.toml aside before trying sign-in again"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::rename(&backup, path).context("Couldn't recover your previous provider")?;
+                }
+                Err(e) => return Err(e).context("Couldn't check your provider settings"),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e).context("Couldn't check the sign-in backup"),
+    }
+    let saved = match fs::hard_link(path, &backup) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => false,
+        Err(e) => return Err(e).context("Couldn't keep a copy of your provider settings"),
+    };
+    let result = (|| {
+        write(path, None).context("Couldn't switch providers")?;
+        run(Command::ReloadProvider)?;
+        let message = run(Command::Login { consent: true })?;
+        if saved {
+            fs::remove_file(&backup).context("Couldn't finish sign-in")?;
+        }
+        Ok(message)
+    })();
+    match result {
+        Ok(message) => Ok(message),
+        Err(error) => {
+            let restored = if saved {
+                fs::rename(&backup, path).context(
+                    "Restore provider.toml.sign-in-backup to provider.toml before retrying",
+                )
+            } else {
+                write(path, None).context("Couldn't restore the previous settings")
+            };
+            Err(sign_in_error(error, restored, run(Command::ReloadProvider)))
+        }
+    }
+}
+
+fn sign_in_error(
+    error: anyhow::Error,
+    restored: Result<()>,
+    reloaded: Result<String>,
+) -> anyhow::Error {
+    let mut message = error.to_string();
+    if let Err(error) = restored {
+        message.push_str(&format!("; {error}"));
+    }
+    if let Err(error) = reloaded {
+        message.push_str(&format!("; couldn't reload the previous provider: {error}"));
+    }
+    anyhow::anyhow!(message)
 }
 
 pub fn apply(
@@ -429,28 +492,22 @@ pub fn chat_signed_in(provider: &ProviderStatus) -> bool {
         && !provider.plan_use_disabled
 }
 
-fn voice_commands(settings: &Settings) -> Result<[Command; 3]> {
+fn voice_command(settings: &Settings) -> Result<Command> {
     let mode = match settings.speech.as_str() {
         "off" => SpeechMode::Off,
         "contextual" => SpeechMode::Contextual,
         "always" => SpeechMode::Always,
         _ => anyhow::bail!("Choose off, contextual or always"),
     };
-    Ok([
-        Command::Stt {
-            backend: Some(settings.stt.parse()?),
-        },
-        Command::AudioSource {
-            source: Some(settings.audio_source.clone()),
-        },
-        Command::Speech { mode },
-    ])
+    Ok(Command::VoiceSettings {
+        stt: settings.stt.parse()?,
+        audio_source: settings.audio_source.clone(),
+        speech: mode,
+    })
 }
 
 pub fn apply_voice(settings: &Settings) -> Result<()> {
-    for command in voice_commands(settings)? {
-        send(command)?;
-    }
+    send(voice_command(settings)?)?;
     Ok(())
 }
 
@@ -557,19 +614,84 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_switches_provider_before_login() {
-        let dir = tempfile::tempdir().unwrap();
+    fn sign_in_status_failure_leaves_both_files_alone_and_makes_one_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("provider.toml");
-        fs::write(&path, "draft").unwrap();
-        assert!(sign_in(&path, |_| anyhow::bail!("offline")).is_err());
-        assert!(path.exists());
-        let mut calls = vec![];
-        sign_in(&path, |args| {
-            assert_eq!(path.exists(), matches!(args, Command::StatusJson));
-            calls.push(args);
-            Ok(String::new())
-        })
-        .unwrap();
+        let backup = path.with_extension("toml.sign-in-backup");
+        for pending_backup in [false, true] {
+            fs::write(&path, "current provider")?;
+            if pending_backup {
+                fs::write(&backup, "previous provider")?;
+            }
+            let mut calls = 0;
+            let error = sign_in(&path, |command| {
+                calls += 1;
+                assert!(matches!(command, Command::StatusJson));
+                anyhow::bail!("offline")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Start the daemon on Control first");
+            assert_eq!(calls, 1);
+            assert_eq!(fs::read(&path)?, b"current provider");
+            if pending_backup {
+                assert_eq!(fs::read(&backup)?, b"previous provider");
+            } else {
+                assert!(!backup.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sign_in_restores_exact_provider_and_reloads_after_each_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("provider.toml");
+        let backup = path.with_extension("toml.sign-in-backup");
+        let original = b"# preserve comments and formatting\nmodel = 'old'\n";
+        for (failure, message) in [(2, "reload failed"), (3, "login failed"), (3, "Cancelled")] {
+            fs::write(&path, original)?;
+            let mut calls = Vec::new();
+            let error = sign_in(&path, |command| {
+                calls.push(command.clone());
+                if calls.len() == failure {
+                    anyhow::bail!("{message}");
+                }
+                if matches!(command, Command::ReloadProvider) && calls.len() > failure {
+                    assert_eq!(fs::read(&path)?, original);
+                }
+                Ok(String::new())
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(message));
+            assert_eq!(fs::read(&path)?, original);
+            assert!(!backup.exists());
+            assert_eq!(calls.len(), failure + 1);
+            assert!(matches!(calls.last(), Some(Command::ReloadProvider)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sign_in_switches_provider_before_login_and_keeps_backup_until_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("provider.toml");
+        let backup = path.with_extension("toml.sign-in-backup");
+        let original = b"original provider bytes";
+        fs::write(&path, original)?;
+        let mut calls = Vec::new();
+        let message = sign_in(&path, |command| {
+            if matches!(command, Command::StatusJson) {
+                assert_eq!(fs::read(&path)?, original);
+            } else {
+                assert!(!path.exists());
+                assert_eq!(fs::read(&backup)?, original);
+            }
+            calls.push(command);
+            Ok("signed in".into())
+        })?;
+        assert_eq!(message, "signed in");
+        assert!(!path.exists());
+        assert!(!backup.exists());
         assert!(matches!(
             calls.as_slice(),
             [
@@ -578,6 +700,195 @@ mod tests {
                 Command::Login { consent: true }
             ]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sign_in_reports_restore_and_reload_failures_and_retains_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("provider.toml");
+        let backup = path.with_extension("toml.sign-in-backup");
+        fs::write(&path, "original")?;
+        let mut calls = 0;
+        let error = sign_in(&path, |_| {
+            calls += 1;
+            match calls {
+                1 | 2 => Ok(String::new()),
+                3 => {
+                    fs::create_dir(&path)?;
+                    anyhow::bail!("login failed")
+                }
+                4 => anyhow::bail!("reload failed"),
+                _ => panic!("unexpected request"),
+            }
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("login failed"));
+        assert!(error.contains("Restore provider.toml.sign-in-backup to provider.toml"));
+        assert!(error.contains("reload failed"));
+        assert_eq!(fs::read(&backup)?, b"original");
+        let error = sign_in(&path, |_| Ok(String::new())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Move provider.toml aside before trying sign-in again"
+        );
+        assert_eq!(fs::read(&backup)?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn sign_in_reports_reload_failure_after_successful_restore() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("provider.toml");
+        fs::write(&path, "original")?;
+        let mut calls = 0;
+        let error = sign_in(&path, |_| {
+            calls += 1;
+            match calls {
+                1 | 2 => Ok(String::new()),
+                3 => anyhow::bail!("login failed"),
+                4 => {
+                    assert_eq!(fs::read(&path)?, b"original");
+                    anyhow::bail!("reload failed")
+                }
+                _ => panic!("unexpected request"),
+            }
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("login failed"));
+        assert!(error.contains("couldn't reload the previous provider: reload failed"));
+        assert_eq!(fs::read(&path)?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_sign_in_recovers_previous_or_newer_provider() -> Result<()> {
+        for newer_provider in [false, true] {
+            for succeeds in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("provider.toml");
+                let backup = path.with_extension("toml.sign-in-backup");
+                let previous = b"# previous provider\nmodel = 'old'\n";
+                let newer = b"# newer provider\nmodel = 'new'\n";
+                fs::write(&backup, previous)?;
+                if newer_provider {
+                    fs::write(&path, newer)?;
+                }
+                let expected = if newer_provider {
+                    newer.as_slice()
+                } else {
+                    previous.as_slice()
+                };
+                let mut calls = Vec::new();
+                let result = sign_in(&path, |command| {
+                    calls.push(command.clone());
+                    match calls.len() {
+                        1 => {
+                            assert!(matches!(command, Command::StatusJson));
+                            assert_eq!(fs::read(&backup)?, previous);
+                            if newer_provider {
+                                assert_eq!(fs::read(&path)?, newer);
+                            } else {
+                                assert!(!path.exists());
+                            }
+                        }
+                        2 => {
+                            assert!(matches!(command, Command::ReloadProvider));
+                            assert!(!path.exists());
+                            assert_eq!(fs::read(&backup)?, expected);
+                        }
+                        3 => {
+                            assert!(matches!(command, Command::Login { consent: true }));
+                            assert!(!path.exists());
+                            assert_eq!(fs::read(&backup)?, expected);
+                            if !succeeds {
+                                anyhow::bail!("login failed");
+                            }
+                        }
+                        4 => {
+                            assert!(matches!(command, Command::ReloadProvider));
+                            assert_eq!(fs::read(&path)?, expected);
+                        }
+                        _ => panic!("unexpected request"),
+                    }
+                    Ok("signed in".into())
+                });
+                assert!(!backup.exists());
+                if succeeds {
+                    assert_eq!(result?, "signed in");
+                    assert_eq!(calls.len(), 3);
+                    assert!(!path.exists());
+                } else {
+                    assert_eq!(result.unwrap_err().to_string(), "login failed");
+                    assert_eq!(calls.len(), 4);
+                    assert_eq!(fs::read(&path)?, expected);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_sign_in_keeps_backup_and_non_regular_provider_alone() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        for linked_provider in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("provider.toml");
+            let backup = path.with_extension("toml.sign-in-backup");
+            let target = dir.path().join("target");
+            fs::write(&backup, "original")?;
+            if linked_provider {
+                fs::write(&target, "target contents")?;
+                symlink(&target, &path)?;
+            } else {
+                fs::create_dir(&path)?;
+                fs::write(path.join("keep"), "directory contents")?;
+            }
+            let mut calls = 0;
+            let error = sign_in(&path, |command| {
+                calls += 1;
+                assert!(matches!(command, Command::StatusJson));
+                Ok(String::new())
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Move provider.toml aside before trying sign-in again"
+            );
+            assert_eq!(calls, 1);
+            assert_eq!(fs::read(&backup)?, b"original");
+            if linked_provider {
+                assert_eq!(fs::read_link(&path)?, target);
+                assert_eq!(fs::read(&target)?, b"target contents");
+            } else {
+                assert!(path.is_dir());
+                assert_eq!(fs::read(path.join("keep"))?, b"directory contents");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_sign_in_without_previous_provider_restores_absence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("provider.toml");
+        let mut calls = 0;
+        assert!(
+            sign_in(&path, |_| {
+                calls += 1;
+                if calls == 3 {
+                    anyhow::bail!("Cancelled");
+                }
+                Ok(String::new())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 4);
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]
@@ -643,13 +954,17 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            matches!(voice_commands(&settings).unwrap(),[Command::Stt{backend:Some(wisp_protocol::SttBackend::Parakeet)}, Command::AudioSource{source:Some(source)},Command::Speech{mode:SpeechMode::Contextual}] if source == "usb")
+            matches!(voice_command(&settings).unwrap(), Command::VoiceSettings {
+                stt: wisp_protocol::SttBackend::Parakeet,
+                audio_source,
+                speech: SpeechMode::Contextual,
+            } if audio_source == "usb")
         );
         settings.stt = "invalid".into();
-        assert!(voice_commands(&settings).is_err());
+        assert!(voice_command(&settings).is_err());
         settings.stt = "auto".into();
         settings.speech = "invalid".into();
-        assert!(voice_commands(&settings).is_err());
+        assert!(voice_command(&settings).is_err());
     }
 
     #[test]
