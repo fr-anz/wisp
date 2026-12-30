@@ -58,6 +58,8 @@ Launch **Wisp** from the desktop launcher after installation, or run `wisp` or `
 - **Voice & Audio** selects the microphone, local recognizer and spoken feedback. Turn on **Show what Wisp heard** to see each local voice command in its own bubble before Wisp acts, so you can press **Stop** if it misheard. The bubble stays for 6 to 14 seconds, depending on length, and hides for a moment while Wisp takes a screenshot. It is off by default and does not cover Gemini Live.
 - **Shortcuts & System** provides Niri bindings to copy and an option to start the daemon at login via the installed user service.
 
+If an older daemon is still running after an update, the app offers **Restart**. Restarting stops any running task and may require signing in to ChatGPT again. If you started the daemon in a terminal, stop it there first, then start it again from the app.
+
 **Test Connection** checks the model catalog without sending screenshots. **Save & Apply** reloads the provider and cancels active work. Wisp’s pure-Rust Secret Service client stores API keys in GNOME Keyring or another compatible keyring over D-Bus.
 
 ### Choose a vision provider from the CLI

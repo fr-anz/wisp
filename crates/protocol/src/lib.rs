@@ -30,6 +30,20 @@ pub fn build_id_matches(client: Option<&str>, server: &str) -> bool {
     client.is_none_or(|id| id == server)
 }
 
+/// A daemon from a different build refused the request.
+#[derive(Debug)]
+pub struct BuildMismatch {
+    pub message: String,
+}
+
+impl std::fmt::Display for BuildMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BuildMismatch {}
+
 #[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestOwnership {
@@ -357,7 +371,15 @@ pub fn request_sync_at(
         reply.version == VERSION && reply.id == request.id,
         "Unexpected daemon response"
     );
-    ensure!(reply.ok, "{}", reply.message);
+    if !reply.ok {
+        if reply.build_id.as_deref().is_some_and(|id| id != BUILD_ID) {
+            return Err(BuildMismatch {
+                message: reply.message,
+            }
+            .into());
+        }
+        anyhow::bail!("{}", reply.message);
+    }
     Ok(reply)
 }
 
@@ -826,11 +848,49 @@ mod tests {
                 "version": 2, "id": json["id"], "command": "stop", "delay_secs": 0
             }));
             encode_frame(&serde_json::json!({
-                "version": 2, "id": json["id"], "session": Uuid::nil(), "ok": true, "message": "Stopped"
+                "version": 2, "id": json["id"], "session": Uuid::nil(), "ok": true, "message": "Stopped",
+                "build_id": "different-build"
             })).unwrap()
         }).unwrap();
         assert_eq!(reply.message, "Stopped");
-        assert_eq!(reply.build_id, None);
+        assert_eq!(reply.build_id.as_deref(), Some("different-build"));
+    }
+
+    #[test]
+    fn failed_replies_identify_different_builds_without_changing_messages() {
+        for (build, mismatch) in [
+            (Some("another-build"), true),
+            (Some(BUILD_ID), false),
+            (None, false),
+        ] {
+            let error = exchange(Command::Status, |json| {
+                let mut reply = Reply::new(
+                    serde_json::from_value(json["id"].clone()).unwrap(),
+                    Uuid::nil(),
+                    false,
+                    "Unavailable",
+                );
+                reply.build_id = build.map(str::to_owned);
+                encode_frame(&reply).unwrap()
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Unavailable");
+            assert_eq!(error.downcast_ref::<BuildMismatch>().is_some(), mismatch);
+        }
+        let error = exchange(Command::Status, |json| {
+            let mut reply = Reply::new(
+                serde_json::from_value(json["id"].clone()).unwrap(),
+                Uuid::nil(),
+                false,
+                "Unsupported protocol version",
+            );
+            reply.version = VERSION - 1;
+            reply.build_id = Some("another-build".into());
+            encode_frame(&reply).unwrap()
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Unexpected daemon response");
+        assert!(error.downcast_ref::<BuildMismatch>().is_none());
     }
 
     #[test]
