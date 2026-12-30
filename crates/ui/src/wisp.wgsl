@@ -24,10 +24,12 @@ const RIGHT: vec3f = vec3f(1.0, 0.0, 0.0);
 const LIGHT: vec3f = vec3f(-0.4575, 0.6691, 0.5856);
 
 var<private> shift: vec3f;
-var<private> tipW: vec3f;
-var<private> palmW: vec3f;
 var<private> centerA: vec3f;
 var<private> centerB: vec3f;
+var<private> fingerA: vec3f;
+var<private> fingerB: vec3f;
+var<private> azAngle: f32;
+var<private> bzAngle: f32;
 var<private> FWD: vec3f;
 var<private> UP: vec3f;
 var<private> tall: f32;
@@ -51,12 +53,20 @@ fn toWorld(point: vec3f) -> vec3f {
 fn setup() {
     tall = 1.0 + u.body.x;
     wide = 1.0 / sqrt(tall);
-    shift = vec3f(0.0, u.body.y, 0.0) + (UP - RIGHT) * u.motion.y;
+    var dirW = normalize(u.tip.z * RIGHT + u.tip.w * UP);
+    var backW = -dirW;
+    shift = vec3f(0.0, u.body.y, 0.0) + dirW * (1.41421356 * u.motion.y);
     var ndc = vec2f(u.tip.x * 2.0 - 1.0, 1.0 - u.tip.y * 2.0) * FOV;
-    tipW = EYE + 3.9 * (FWD + ndc.x * RIGHT + ndc.y * UP);
-    palmW = tipW + normalize(RIGHT - UP) * 0.36;
-    centerA = mix(toWorld(u.handA.xyz), palmW, u.motion.z);
-    centerB = toWorld(u.handB.xyz);
+    var tipW = EYE + 3.9 * (FWD + ndc.x * RIGHT + ndc.y * UP);
+    var palmW = tipW + backW * 0.36;
+    var pa = u.handA.w;
+    var pb = u.handB.w;
+    centerA = mix(toWorld(u.handA.xyz), palmW, pa);
+    centerB = mix(toWorld(u.handB.xyz), palmW, pb);
+    fingerA = mix(centerA, tipW + backW * 0.060, pa);
+    fingerB = mix(centerB, tipW + backW * 0.060, pb);
+    azAngle = mix(0.31, atan2(u.tip.w, -u.tip.z), pa);
+    bzAngle = mix(-0.24 - u.body.w, atan2(-u.tip.w, u.tip.z), pb);
 }
 
 fn smin(a: f32, b: f32, k: f32) -> f32 { var h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h*h*k*0.25; }
@@ -96,13 +106,17 @@ fn map(w: vec3f) -> vec2f {
     var b = bodyDistance(p);
     var loose = ellipsoid(rx(p - vec3f(0.40 + u.motion.x*0.6, 0.94, -0.70), -0.873), vec3f(0.060, 0.066, 0.225));
     loose *= 0.8;
-    loose = min(loose, mitten(rz(ry(w - centerB, -u.params.x), -0.24 - u.body.w)));
-    var a = mitten(rz(ry(w - centerA, -u.params.x*(1.0 - u.motion.z)), mix(0.31, 0.785, u.motion.z)));
-    if (u.motion.z > 0.02) {
-        var back = normalize(RIGHT - UP);
-        a = smin(a, cone(w, centerA, mix(centerA, tipW + back*0.060, u.motion.z), 0.10, 0.026), 0.06);
+    var pa = u.handA.w;
+    var pb = u.handB.w;
+    var a = mitten(rz(ry(w - centerA, -u.params.x * (1.0 - pa)), azAngle));
+    if (pa > 0.02) {
+        a = smin(a, cone(w, centerA, fingerA, 0.10, 0.026), 0.06);
     }
-    loose = min(loose, a);
+    var hb = mitten(rz(ry(w - centerB, -u.params.x * (1.0 - pb)), bzAngle));
+    if (pb > 0.02) {
+        hb = smin(hb, cone(w, centerB, fingerB, 0.10, 0.026), 0.06);
+    }
+    loose = min(loose, min(a, hb));
     return select(vec2f(loose, 2.0), vec2f(b, 1.0), b < loose);
 }
 fn normalAt(p: vec3f) -> vec3f {
