@@ -62,14 +62,14 @@ Launch **Wisp** from the desktop launcher after installation, or run `wisp` or `
 
 ### Choose a vision provider from the CLI
 
-**Sign in with ChatGPT.** With no provider file, Wisp uses OpenAI’s [open-source OAuth flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Install `xdg-utils` and grant plan access in your browser. No API key is required. Tokens stay in daemon memory, so sign in again after a restart.
+**Sign in with ChatGPT.** With no provider file, Wisp uses OpenAI’s [open-source OAuth flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Install `xdg-utils` and grant plan access in your browser. No API key is required. Wisp saves the refresh token, client ID, account subject and plan-use consent in your system Secret Service keyring (for example GNOME Keyring), so sign-in survives daemon restarts and reboots. Access tokens stay in daemon memory; no tokens are written to files. Without a working keyring, sign-in remains session only, as shown in the login result and `wisp status`.
 
 ```sh
 wisp login --consent
 wisp model
 ```
 
-Use `wisp model SLUG` to select a listed model and `wisp logout` to sign out. Wisp remembers the model after a restart. Until you choose one, it uses the first model OpenAI lists for your account.
+Use `wisp model SLUG` to select a listed model and `wisp logout` to delete the saved sign-in before attempting remote revocation, even when offline. If deletion fails, Wisp reports that the token may still be stored; unlock the keyring and retry. You can also remove the **Wisp ChatGPT sign-in** item (`application=wisp`, `session=chatgpt`) in your keyring manager after stopping the daemon, so an active session cannot save it again. Wisp remembers the model after a restart. Until you choose one, it uses the first model OpenAI lists for your account.
 
 **OpenAI-compatible vision endpoint.** Set the full Chat Completions URL and model in `~/.config/wisp/provider.toml`, enable vision and run `wisp reload-provider`. See [provider configuration](docs/providers.md) for a local example, protocol requirements and key storage.
 
