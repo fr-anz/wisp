@@ -25,7 +25,7 @@ use tokio::{
 use uuid::Uuid;
 use wisp_protocol::{
     BUILD_ID, Command, Reply, Request, RequestOwnership, VERSION, build_id_matches, check_peer,
-    read, socket_path, write,
+    read, safe_message, socket_path, write,
 };
 
 pub use linux::gnome::{GnomeShellProbe, probe_gnome_shell};
@@ -144,13 +144,18 @@ async fn serve(mut client: UnixStream, server: Arc<Server>) -> Result<()> {
             }
         }
     };
-    let reply = Reply::new(
-        req.id,
-        server.session,
-        result.is_ok(),
-        result.unwrap_or_else(|e| format!("{e:#}")),
-    );
-    write(&mut client, &reply).await
+    write(&mut client, &command_reply(req.id, server.session, result)).await
+}
+
+fn command_reply(id: Uuid, session: Uuid, result: Result<String>) -> Reply {
+    match result {
+        Ok(message) => Reply::new(id, session, true, message),
+        Err(error) => {
+            let mut reply = Reply::new(id, session, false, format!("{error:#}"));
+            reply.display_error = Some(speech::error_reply(&error));
+            reply
+        }
+    }
 }
 
 pub async fn run_daemon() -> Result<()> {
@@ -217,6 +222,66 @@ mod tests {
             session: Uuid::new_v4(),
         };
         Ok((dir, Arc::new(server)))
+    }
+
+    #[tokio::test]
+    async fn command_errors_separate_display_from_cli_diagnostics() -> Result<()> {
+        // Isolate process-wide recognizer overrides from concurrent tests.
+        let dir = tempfile::tempdir()?;
+        if env::var_os("WISP_TEST_ERROR_CHILD").is_none() {
+            let status = std::process::Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::command_errors_separate_display_from_cli_diagnostics",
+                ])
+                .env("WISP_TEST_ERROR_CHILD", "1")
+                .env("WISP_PARAKEET_DIR", dir.path().join("token=planted-token"))
+                .env("WISP_ORT_PATH", dir.path().join("runtime"))
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "stt='parakeet'")?;
+        fs::write(
+            dir.path().join("provider.toml"),
+            "endpoint='invalid'\nmodel='test'",
+        )?;
+        let server = Arc::new(Server {
+            engine: Engine::new(path)?,
+            session: Uuid::new_v4(),
+        });
+        for (command, display) in [
+            (
+                Command::Ptt,
+                wisp_protocol::privacy::HIDDEN_ERROR.to_owned(),
+            ),
+            (
+                Command::ReloadProvider,
+                format!("Error: {}", safe_message::SafeMessage::PROVIDER_URL),
+            ),
+        ] {
+            let ptt = matches!(command, Command::Ptt);
+            let (mut client, peer) = UnixStream::pair()?;
+            write(&mut client, &Request::new(command, 0)).await?;
+            serve(peer, server.clone()).await?;
+            let error = read::<Reply>(&mut client).await?.into_result().unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<wisp_protocol::CommandError>()
+                    .unwrap()
+                    .display,
+                display
+            );
+            if ptt {
+                let diagnostic = error.to_string();
+                assert!(diagnostic.contains("Parakeet unavailable"));
+                assert!(diagnostic.contains("Missing "));
+                assert!(diagnostic.contains("token=planted-token"));
+                assert!(diagnostic.contains(&std::io::Error::from_raw_os_error(2).to_string()));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

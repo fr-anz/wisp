@@ -164,7 +164,7 @@ fn resolve_app(
     .context("No installed desktop entry matches the requested app")?;
     ensure!(
         !skip(&app.id) && !skip(&app.name) && !skip(&app_name(&app.name)),
-        "Password manager blocked"
+        crate::safe_message::SafeMessage::PASSWORD_MANAGER_BLOCKED
     );
     Ok((app.id.clone(), app.path.clone()))
 }

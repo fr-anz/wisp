@@ -10,6 +10,7 @@ use crate::{
         desktop::{self, Output, Window},
     },
     provider::{InferenceError, Input, Kind, Proposal, safe},
+    safe_message::SafeMessage,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -83,7 +84,7 @@ async fn launch_entry(app: &str) -> Result<(String, String)> {
     let app = app.to_owned();
     tokio::task::spawn_blocking(move || {
         let id = app.strip_suffix(".desktop").unwrap_or(&app);
-        ensure!(!blocked(id), "Password manager blocked");
+        ensure!(!blocked(id), SafeMessage::PASSWORD_MANAGER_BLOCKED);
         let ids: &[&str] = match id {
             "chromium" => &["chromium", "org.chromium.Chromium"],
             "chrome" => &["google-chrome", "com.google.Chrome", "google-chrome-stable"],
@@ -102,7 +103,7 @@ async fn launch_entry(app: &str) -> Result<(String, String)> {
         };
         let entry =
             linux::desktop_launch(&app, ids, |name| blocked(name) || fastpath::blocked(name))?;
-        ensure!(!blocked(&entry.0), "Password manager blocked");
+        ensure!(!blocked(&entry.0), SafeMessage::PASSWORD_MANAGER_BLOCKED);
         Ok(entry)
     })
     .await?
@@ -111,7 +112,10 @@ async fn launch_entry(app: &str) -> Result<(String, String)> {
 /// Accepts a partial name when no app has that exact one. The model can then correct a guess
 /// from the error. The local fast path stays exact, so a loose phrase still reaches the model.
 async fn find_entry(app: &str) -> Result<(String, String)> {
-    ensure!(!fastpath::blocked(app), "Password manager blocked");
+    ensure!(
+        !fastpath::blocked(app),
+        SafeMessage::PASSWORD_MANAGER_BLOCKED
+    );
     let entry = launch_entry(app).await;
     // Expanded IDs must resolve exactly, never by a guessed name or partial match.
     if entry.is_ok() || !fastpath::valid_app(app) {
@@ -231,16 +235,6 @@ impl Step {
     }
 }
 
-/// Some window could not be read in full, often because an app was busy or a dialog closed.
-#[derive(Debug)]
-struct Incomplete;
-impl std::fmt::Display for Incomplete {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AT-SPI password-field check incomplete")
-    }
-}
-impl std::error::Error for Incomplete {}
-
 /// Repeats `read` from the start while it is incomplete. Any other result ends it at once, and
 /// a check that never completes is still an error, so input never follows a partial one.
 async fn until_complete<T, F: Future<Output = Result<T>>>(
@@ -248,7 +242,10 @@ async fn until_complete<T, F: Future<Output = Result<T>>>(
 ) -> Result<T> {
     for _ in 0..3 {
         match read().await {
-            Err(error) if error.is::<Incomplete>() => {
+            Err(error)
+                if error.downcast_ref::<SafeMessage>()
+                    == Some(&SafeMessage::PASSWORD_CHECK_INCOMPLETE) =>
+            {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
             result => return result,
@@ -271,23 +268,20 @@ impl Access {
             .await
             .query(query)
             .await
-            .context(Self::FAILED)?;
+            .context(SafeMessage::PASSWORD_CHECK_FAILED)?;
         Self::from_value(value)
     }
-
-    const FAILED: &'static str =
-        "AT-SPI password-field check failed. Run wisp doctor before retrying desktop control.";
 
     fn from_value(value: Value) -> Result<Self> {
         let value = match AtspiOutcome::classify(value) {
             AtspiOutcome::Safe(value) => value,
-            AtspiOutcome::Sensitive => bail!("Close sensitive fields before desktop control"),
-            AtspiOutcome::Incomplete(_) => bail!(Incomplete),
-            AtspiOutcome::Unavailable(_) => bail!(Self::FAILED),
+            AtspiOutcome::Sensitive => bail!(SafeMessage::SENSITIVE_FIELDS),
+            AtspiOutcome::Incomplete(_) => bail!(SafeMessage::PASSWORD_CHECK_INCOMPLETE),
+            AtspiOutcome::Unavailable(_) => bail!(SafeMessage::PASSWORD_CHECK_FAILED),
         };
         // Serde errors can quote untrusted accessibility labels in the IPC reply.
-        let mut access: Self =
-            serde_json::from_value(value).map_err(|_| anyhow::anyhow!(Self::FAILED))?;
+        let mut access: Self = serde_json::from_value(value)
+            .map_err(|_| anyhow::anyhow!(SafeMessage::PASSWORD_CHECK_FAILED))?;
         for control in &mut access.controls {
             control.center = control
                 .bounds
@@ -400,7 +394,7 @@ impl Scene {
     fn guard(windows: Vec<Window>) -> Result<Vec<Window>> {
         ensure!(
             !windows.iter().any(|w| blocked(&w.app_id)),
-            "Password manager on active workspace"
+            SafeMessage::PASSWORD_WORKSPACE
         );
         Ok(windows)
     }
@@ -841,7 +835,7 @@ impl Engine {
                     Some(kb) => kb,
                     None => tokio::task::spawn_blocking(Keyboard::open)
                         .await?
-                        .map_err(|err| anyhow::anyhow!("Virtual keyboard unavailable: {err}"))?,
+                        .context("Virtual keyboard unavailable")?,
                 };
                 let mut sink = DesktopKeys {
                     keyboard: &kb,
@@ -2372,7 +2366,11 @@ log.write("EOF\n")
         windows[0].is_focused = false;
         assert!(Scene::guard(windows.clone()).is_ok());
         windows[0].app_id = "KeePassXC".into();
-        assert!(Scene::guard(windows).is_err());
+        let error = Scene::guard(windows).unwrap_err();
+        assert_eq!(
+            crate::speech::error_reply(&error),
+            format!("Error: {}", SafeMessage::PASSWORD_WORKSPACE)
+        );
     }
 
     fn output() -> Output {
@@ -2625,7 +2623,10 @@ log.write("EOF\n")
         ] {
             let worker = AsyncMutex::new(AtspiWorker::with_script(script));
             let error = Access::check(&worker, &json!({})).await.err().unwrap();
-            assert_eq!(error.to_string(), Access::FAILED);
+            assert_eq!(
+                error.to_string(),
+                SafeMessage::PASSWORD_CHECK_FAILED.to_string()
+            );
             assert!(format!("{error:#}").contains(cause));
         }
     }
@@ -2633,21 +2634,19 @@ log.write("EOF\n")
     #[test]
     fn password_check_requires_a_complete_observation() {
         for (status, expected) in [
-            (
-                json!("incomplete"),
-                "AT-SPI password-field check incomplete",
-            ),
-            (json!("unavailable"), Access::FAILED),
-            (
-                json!("sensitive"),
-                "Close sensitive fields before desktop control",
-            ),
-            (json!("unknown"), Access::FAILED),
-            (Value::Null, Access::FAILED),
+            (json!("incomplete"), SafeMessage::PASSWORD_CHECK_INCOMPLETE),
+            (json!("unavailable"), SafeMessage::PASSWORD_CHECK_FAILED),
+            (json!("sensitive"), SafeMessage::SENSITIVE_FIELDS),
+            (json!("unknown"), SafeMessage::PASSWORD_CHECK_FAILED),
+            (Value::Null, SafeMessage::PASSWORD_CHECK_FAILED),
         ] {
             let value = json!({"status":status, "reason":"private label", "accessible":true, "editable":false, "controls":[]});
             let error = Access::from_value(value).err().unwrap();
-            assert_eq!(format!("{error:#}"), expected);
+            assert_eq!(format!("{error:#}"), expected.to_string());
+            assert_eq!(
+                crate::speech::error_reply(&error),
+                format!("Error: {expected}")
+            );
         }
         for bad in [
             json!({"sensitive":false}),
@@ -2666,7 +2665,10 @@ log.write("EOF\n")
         assert!(Access::from_value(json!({})).is_err());
         let malformed = json!({"accessible":false,"editable":"private label","controls":[]});
         let error = Access::from_value(malformed).err().unwrap();
-        assert_eq!(format!("{error:#}"), Access::FAILED);
+        assert_eq!(
+            format!("{error:#}"),
+            SafeMessage::PASSWORD_CHECK_FAILED.to_string()
+        );
         assert!(
             Access::from_value(json!({"accessible":false,"editable":false,"controls":[]})).is_ok()
         );
@@ -2684,20 +2686,24 @@ log.write("EOF\n")
             ),
             (
                 vec!["incomplete"; 5],
-                Err("AT-SPI password-field check incomplete"),
+                Err(SafeMessage::PASSWORD_CHECK_INCOMPLETE),
                 4,
             ),
             (
                 vec!["incomplete", "sensitive", "safe"],
-                Err("Close sensitive fields before desktop control"),
+                Err(SafeMessage::SENSITIVE_FIELDS),
                 2,
             ),
             (
                 vec!["sensitive", "safe"],
-                Err("Close sensitive fields before desktop control"),
+                Err(SafeMessage::SENSITIVE_FIELDS),
                 1,
             ),
-            (vec!["unavailable", "safe"], Err(Access::FAILED), 1),
+            (
+                vec!["unavailable", "safe"],
+                Err(SafeMessage::PASSWORD_CHECK_FAILED),
+                1,
+            ),
         ] {
             let mut read = 0;
             let result = until_complete(|| {
@@ -2710,16 +2716,26 @@ log.write("EOF\n")
             .await;
             assert_eq!(
                 result.map(drop).map_err(|e| e.to_string()),
-                expected.map_err(String::from),
+                expected.map_err(|e| e.to_string()),
                 "{replies:?}"
             );
             assert_eq!(read, reads, "{replies:?}");
         }
     }
 
-    #[test]
-    fn password_managers_are_blocked() {
+    #[tokio::test]
+    async fn password_managers_are_blocked() {
         assert!(blocked("ORG.keepassXC.KeepassXC") && blocked("Bitwarden") && !blocked("Discord"));
+        // These reject before any desktop-entry lookup.
+        for error in [
+            launch_entry("keepassxc").await.unwrap_err(),
+            find_entry("password manager").await.unwrap_err(),
+        ] {
+            assert_eq!(
+                crate::speech::error_reply(&error),
+                format!("Error: {}", SafeMessage::PASSWORD_MANAGER_BLOCKED)
+            );
+        }
     }
     #[test]
     fn pixel_thresholds() {

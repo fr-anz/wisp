@@ -46,6 +46,10 @@ For a server requiring a bearer key, set `keyring = true`. Open **Provider & Mod
 
 Provider billing, retention and usage limits depend on your endpoint. Wisp does not forward ChatGPT credentials to this backend. Remove a stored key from **Provider & Models**. Run `wisp reload-provider` after changing or clearing a key externally. The daemon caches it in memory for the current provider. Clearing a key in the app requests a reload automatically. Login applies to the ChatGPT backend; logout removes the ChatGPT sign-in without changing the selected backend or its API key.
 
+## Task errors
+
+Wisp's fixed safety and setup errors include recovery advice in the app and mascot. When Wisp synthesizes a task error, it speaks the same text shown in the mascot bubble. Other failures may play a cue or stay silent. Other error text passes through the privacy filter. If Wisp hides a message, it explains that the message may contain private information. Error details are not saved in session memory.
+
 ## Live settings
 
 Run `wisp` or `wisp app` to open settings. Choose a preset or custom URL. Signing in with ChatGPT removes the endpoint file and reloads the daemon before opening the browser for plan consent. Cancelling in the browser leaves ChatGPT selected. The microphone, local recognizer and spoken feedback controls use the same settings as the CLI.

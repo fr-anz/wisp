@@ -19,6 +19,8 @@ use tokio::{
 use uuid::Uuid;
 
 pub mod parakeet;
+pub mod privacy;
+pub mod safe_message;
 
 pub const VERSION: u8 = 2;
 pub const LIVE_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -154,11 +156,41 @@ pub struct Reply {
     pub session: Uuid,
     pub ok: bool,
     pub message: String,
+    /// Filtered by the daemon while it still has the typed error. Older v2
+    /// daemons only send diagnostics, which must never become app notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_error: Option<String>,
     #[serde(default)]
     pub build_id: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct CommandError {
+    diagnostic: String,
+    pub display: String,
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.diagnostic)
+    }
+}
+impl std::error::Error for CommandError {}
+
 impl Reply {
+    pub fn into_result(self) -> Result<Self> {
+        if self.ok {
+            return Ok(self);
+        }
+        Err(CommandError {
+            diagnostic: self.message,
+            display: self
+                .display_error
+                .unwrap_or_else(|| privacy::HIDDEN_ERROR.into()),
+        }
+        .into())
+    }
+
     pub fn new(id: Uuid, session: Uuid, ok: bool, message: impl Into<String>) -> Self {
         Self {
             version: VERSION,
@@ -166,6 +198,7 @@ impl Reply {
             session,
             ok,
             message: message.into(),
+            display_error: None,
             build_id: Some(BUILD_ID.into()),
         }
     }
@@ -371,16 +404,13 @@ pub fn request_sync_at(
         reply.version == VERSION && reply.id == request.id,
         "Unexpected daemon response"
     );
-    if !reply.ok {
-        if reply.build_id.as_deref().is_some_and(|id| id != BUILD_ID) {
-            return Err(BuildMismatch {
-                message: reply.message,
-            }
-            .into());
+    if !reply.ok && reply.build_id.as_deref().is_some_and(|id| id != BUILD_ID) {
+        return Err(BuildMismatch {
+            message: reply.message,
         }
-        anyhow::bail!("{}", reply.message);
+        .into());
     }
-    Ok(reply)
+    reply.into_result()
 }
 
 pub fn request_sync(
@@ -545,7 +575,7 @@ pub fn mascot_color(config_dir: &Path, value: Option<&str>) -> Result<String> {
     let color = if value == "default" {
         DEFAULT_MASCOT_COLOR.into()
     } else {
-        hex(value).context("Use six hex digits, such as `wisp color ff8a3d`, or default")?
+        hex(value).context(safe_message::SafeMessage::MASCOT_COLOR)?
     };
     fs::create_dir_all(config_dir)?;
     let temp = config_dir.join(format!(".color.{}.tmp", Uuid::new_v4()));

@@ -145,6 +145,8 @@ WISP_DRIVE=1 probes/desktop.sh       # Disposable nested Niri session, requires 
 packaging/arch/build.sh              # Build the x86-64 Arch package under target/arch/
 ```
 
+The workspace tests use `syn` to audit fixed error literals in the daemon, capture and protocol sources against the privacy filter. Keep those source trees together when running tests from a package archive.
+
 On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `coreutils`, `gcc-libs` and `glibc`. It installs one executable, `wisp`, with compatibility symlinks for `wispd`, `wisp-setup` and `wisp-app`. It also includes the desktop entry, icons, GNOME Shell extension, documentation and `wispd.service` user unit.
 
 ### Other distributions

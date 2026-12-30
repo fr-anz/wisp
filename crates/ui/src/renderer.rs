@@ -708,6 +708,8 @@ const TEXT: Rgb = [238, 246, 242];
 const GLASS: Rgb = [8, 21, 15];
 const ALERT: Rgb = [255, 160, 154];
 
+const MAX_REPLY_WIDTH: f32 = 340.;
+
 struct Typeface(fontdue::Font);
 impl Typeface {
     fn system() -> Self {
@@ -738,6 +740,10 @@ impl Typeface {
     fn width(&self, s: &str, px: f32) -> f32 {
         s.chars().map(|c| self.advance(c, px)).sum()
     }
+    fn reply_lines(&self, reply: &str, width: f32) -> Vec<String> {
+        self.lines(reply, 14., width - 32., 5)
+    }
+
     fn lines(&self, s: &str, px: f32, width: f32, max: usize) -> Vec<String> {
         let mut out = Vec::new();
         let mut line = String::new();
@@ -910,10 +916,10 @@ impl Canvas<'_> {
             .width(&heard, 13.)
             .max(self.font.width(&h.control.reply, 14.))
             + 32.)
-            .clamp(64., 340.)
+            .clamp(64., MAX_REPLY_WIDTH)
             .min(h.width - 16.)
             .max(1.);
-        let lines = self.font.lines(&h.control.reply, 14., width - 32., 5);
+        let lines = self.font.reply_lines(&h.control.reply, width);
         let header = if heard.is_empty() { 0. } else { 21. };
         let height = (24. + header + 17. * lines.len() as f32).max(46.);
         let rect = if h.show_heard && (h.pill_visible() || h.busy()) {
@@ -1707,6 +1713,25 @@ mod tests {
             a, b,
             "Expiry restores the original HUD without changing any input region"
         );
+    }
+
+    #[test]
+    fn safety_replies_fit_the_mascot_bubble() {
+        let font = Typeface::bundled();
+        for message in wisp_protocol::safe_message::SafeMessage::ALL {
+            let reply = format!("Error: {message}");
+            let lines = font.reply_lines(&reply, MAX_REPLY_WIDTH);
+            assert!(lines.len() <= 5);
+            assert!(lines.iter().all(|line| font.width(line, 14.) <= 308.));
+            assert_eq!(
+                lines
+                    .iter()
+                    .flat_map(|line| line.split_whitespace())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                reply
+            );
+        }
     }
 
     #[test]

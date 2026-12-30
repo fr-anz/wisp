@@ -4,7 +4,9 @@ use anyhow::{Context, Result, ensure};
 use secret_service::{Collection, EncryptionType, SecretService};
 use std::{collections::HashMap, time::Duration};
 
-const MISSING: &str = "Enter an API key or unlock the system keyring";
+use wisp_protocol::safe_message::SafeMessage;
+
+const MISSING: SafeMessage = SafeMessage::KEYRING_PROMPT;
 
 fn attributes(url: &str) -> HashMap<&str, &str> {
     HashMap::from([("application", "wisp"), ("endpoint", url)])
@@ -13,7 +15,7 @@ fn attributes(url: &str) -> HashMap<&str, &str> {
 pub fn validate_api_key(key: &str) -> Result<()> {
     ensure!(
         (1..=4096).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_graphic()),
-        "Invalid API key format"
+        SafeMessage::INVALID_API_KEY
     );
     Ok(())
 }
@@ -157,7 +159,7 @@ mod tests {
         ] {
             assert_eq!(
                 format!("{:#}", validate_api_key(key).unwrap_err()),
-                "Invalid API key format"
+                SafeMessage::INVALID_API_KEY.to_string()
             );
         }
     }
@@ -166,7 +168,10 @@ mod tests {
     fn decode_trims_and_never_exposes_invalid_secret_bytes() {
         assert_eq!(decode(b"  token\r\n").unwrap(), "token");
         for bytes in [b"private\xff".as_slice(), b" \n", b""] {
-            assert_eq!(format!("{:#}", decode(bytes).unwrap_err()), MISSING);
+            assert_eq!(
+                format!("{:#}", decode(bytes).unwrap_err()),
+                MISSING.to_string()
+            );
         }
     }
 
@@ -174,7 +179,7 @@ mod tests {
     fn invalid_store_fails_before_contacting_the_keyring() {
         assert_eq!(
             store_secret("unused", "bad key").unwrap_err().to_string(),
-            "Invalid API key format"
+            SafeMessage::INVALID_API_KEY.to_string()
         );
     }
 }

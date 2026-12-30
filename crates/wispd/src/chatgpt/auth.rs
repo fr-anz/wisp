@@ -3,6 +3,7 @@ use super::{
     client, read_json,
     store::{Keyring, Store},
 };
+use crate::safe_message::SafeMessage;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
@@ -218,7 +219,7 @@ fn validate(raw: &str, keys: &JwkSet, id: &str, nonce: &str) -> Result<String> {
     let c = decode::<Claims>(raw, &DecodingKey::from_jwk(key)?, &rules)?.claims;
     ensure!(
         c.nonce == nonce && !c.sub.is_empty() && c.azp.as_deref().is_none_or(|v| v == id),
-        "ID token binding failed"
+        SafeMessage::CHATGPT_TOKEN_BINDING
     );
     Ok(c.sub)
 }
@@ -259,7 +260,7 @@ fn expiry(tokens: &Tokens) -> Result<Instant> {
         tokens.token_type.eq_ignore_ascii_case("bearer")
             && !tokens.access_token.is_empty()
             && tokens.expires_in > 0,
-        "Invalid OAuth token response"
+        SafeMessage::CHATGPT_TOKEN_RESPONSE
     );
     Instant::now()
         .checked_add(Duration::from_secs(tokens.expires_in))
@@ -298,7 +299,10 @@ impl Session {
         let keys: JwkSet =
             read_json(http.get("https://auth.openai.com/.well-known/jwks.json")).await?;
         let subject = validate(
-            tokens.id_token.as_deref().context("Missing ID token")?,
+            tokens
+                .id_token
+                .as_deref()
+                .ok_or(SafeMessage::CHATGPT_MISSING_TOKEN)?,
             &keys,
             &id,
             &attempt.nonce,
@@ -391,7 +395,7 @@ impl Session {
             .map_err(|_| RefreshError::UpdatedButInvalid("Unexpected OpenAI response"))?;
         if tokens.refresh_token.as_ref().is_some_and(String::is_empty) {
             return Err(RefreshError::UpdatedButInvalid(
-                "Invalid OAuth token response",
+                "Unexpected OpenAI response",
             ));
         }
         self.expires = expires;

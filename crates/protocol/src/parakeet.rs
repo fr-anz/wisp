@@ -156,7 +156,7 @@ pub fn verify_file(path: &Path, size: u64, hash: &str) -> Result<()> {
     let out = Command::new("sha256sum")
         .stdin(file)
         .output()
-        .context("Need sha256sum")?;
+        .context(crate::safe_message::SafeMessage::CHECKSUM_TOOL)?;
     ensure!(
         out.status.success() && out.stdout.split(|&b| b == b' ').next() == Some(hash.as_bytes()),
         "SHA-256 mismatch for {}",

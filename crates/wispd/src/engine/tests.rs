@@ -9,6 +9,81 @@ fn setup() -> (tempfile::TempDir, Engine) {
 }
 
 #[test]
+fn every_safe_message_survives_the_task_reply_path_whole() {
+    use crate::safe_message::SafeMessage;
+
+    for &message in SafeMessage::ALL {
+        let expected = format!("Error: {message}");
+        // Stay within the existing display budget, including the Error prefix.
+        assert!(expected.chars().count() <= 200, "{message}");
+        for error in [
+            anyhow::Error::new(message),
+            anyhow::Error::new(message).context("password=private context"),
+        ] {
+            let result = Err(error);
+            let (phase, reply) = task_reply(&result, None);
+            assert_eq!(phase, "error");
+            assert_eq!(reply, expected);
+        }
+    }
+}
+
+#[test]
+fn task_reply_keeps_untrusted_successes_and_errors_filtered() {
+    for secret in [
+        "password=planted-password",
+        "token=planted-token",
+        "sk-planted-key",
+    ] {
+        for message in [secret.to_owned(), format!("Heard: open files\n{secret}")] {
+            let result = Ok(message);
+            assert_eq!(task_reply(&result, None), ("done", "[redacted]".into()));
+        }
+        let mut current = turn("open files");
+        current.summary = secret.into();
+        assert_eq!(
+            task_reply(&Ok("done".into()), Some(&current)),
+            ("done", "[redacted]".into())
+        );
+        let result = Err(anyhow::anyhow!(secret.to_owned()));
+        let (phase, reply) = task_reply(&result, None);
+        assert_eq!(phase, "error");
+        assert_eq!(
+            reply,
+            "Error: Wisp hid this message because it may contain private information."
+        );
+    }
+    assert_eq!(
+        task_reply(
+            &Ok("Heard: open files\nOpened Files.\nDetails".into()),
+            None
+        ),
+        ("done", "Opened Files.".into())
+    );
+}
+
+#[tokio::test]
+async fn failed_task_publishes_an_error_but_only_remembers_task_failed() {
+    let (_dir, engine) = setup();
+    engine.state.lock().unwrap().current = Some(turn("open files"));
+    // Rejected before compositor, capture, microphone, or provider access.
+    let result = engine
+        .handle(Drive {
+            goal: String::new(),
+        })
+        .await;
+    assert!(result.is_err());
+    let control = engine.control.borrow();
+    assert_eq!(control.phase, "error");
+    assert_eq!(control.reply, "Error: Expected a plain text goal");
+    let state = engine.state.lock().unwrap();
+    assert!(state.current.is_none());
+    let saved = state.memory.last().unwrap();
+    assert_eq!(saved.status, "error");
+    assert_eq!(saved.summary, "Task failed");
+}
+
+#[test]
 fn settings_writes_replace_links_without_touching_their_targets() {
     use std::os::unix::fs::{MetadataExt, symlink};
     let dir = tempfile::tempdir().unwrap();
@@ -504,6 +579,65 @@ fn permission_prompt_restores_the_interrupted_phase() {
     state = ControlState::idle(9);
     assert!(!permission_state(&mut state, &mut before, None));
     assert_eq!(state.phase, "idle");
+}
+
+#[tokio::test]
+async fn disabled_provider_preserves_validation_across_startup_reload_and_tasks() {
+    use crate::{provider::Input, safe_message::SafeMessage};
+    let (dir, engine) = setup();
+    for (text, expected) in [
+        (
+            "endpoint='not a URL'\nmodel='test'",
+            SafeMessage::PROVIDER_URL,
+        ),
+        (
+            "endpoint='http://example.org/chat/completions'\nmodel='test'",
+            SafeMessage::PROVIDER_URL,
+        ),
+        (
+            "endpoint='https://example.org/chat/completions'\nmodel='test'\nmax_tokens=0",
+            SafeMessage::PROVIDER_TOKEN_LIMIT,
+        ),
+        (
+            "endpoint='token=planted-token",
+            SafeMessage::PROVIDER_CONFIG,
+        ),
+    ] {
+        fs::write(dir.path().join("provider.toml"), text).unwrap();
+        let startup = Engine::new(dir.path().join("config.toml")).unwrap();
+        let check = |error: anyhow::Error| {
+            assert_eq!(
+                error.downcast_ref::<SafeMessage>().unwrap().to_string(),
+                expected.to_string()
+            );
+            assert!(!format!("{error:#}").contains("planted-token"));
+            assert_eq!(
+                task_reply(&Err(error), None).1,
+                format!("Error: {expected}")
+            );
+        };
+        check(engine.handle(ReloadProvider).await.unwrap_err());
+        for current in [&engine, &startup] {
+            check(current.handle(Model { slug: None }).await.unwrap_err());
+            let mut provider = current.provider.lock().await;
+            assert_eq!(provider.status_snapshot().summary, expected.to_string());
+            check(provider.vision_model().await.unwrap_err());
+            check(
+                provider
+                    .infer(
+                        Input::Drive {
+                            goal: "test",
+                            png: &[],
+                        },
+                        || Ok(()),
+                        tokio::sync::watch::channel(0).1,
+                    )
+                    .await
+                    .err()
+                    .expect("disabled provider inferred"),
+            );
+        }
+    }
 }
 
 #[tokio::test]

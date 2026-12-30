@@ -1,4 +1,5 @@
 //! Fixed cues and optional local synthesis share one cancellable playback gate.
+use crate::safe_message::SafeMessage;
 use anyhow::{Result, ensure};
 use std::{
     process::Stdio,
@@ -15,7 +16,11 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
-use wisp_protocol::SpeechMode;
+pub use wisp_protocol::privacy::plain;
+use wisp_protocol::{
+    SpeechMode,
+    privacy::{HIDDEN_ERROR, filtered_error},
+};
 
 pub struct Output {
     mode: SpeechMode,
@@ -78,7 +83,15 @@ impl Output {
         if self.mode == SpeechMode::Off {
             return;
         }
-        let text = plain(text, 240);
+        self.speak(plain(text, 240));
+    }
+    pub fn speak_error(&mut self, error: &anyhow::Error) {
+        if self.mode == SpeechMode::Off {
+            return;
+        }
+        self.speak(error_reply(error));
+    }
+    fn speak(&mut self, text: String) {
         let cue = if text.starts_with("Error:") {
             include_bytes!("../prompts/error.pcm").as_slice()
         } else {
@@ -111,88 +124,22 @@ impl Output {
     }
 }
 
-fn date_like(group: &str) -> bool {
-    let group = group.trim_matches(|c: char| !c.is_ascii_digit());
-    let mut parts = group.split('-');
-    let (Some(year), Some(month), Some(day), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    year.len() == 4
-        && month.len() == 2
-        && day.len() == 2
-        && group.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-        && matches!(month.parse::<u8>(), Ok(1..=12))
-        && matches!(day.parse::<u8>(), Ok(1..=31))
-}
-
-fn sensitive_marker(text: &str) -> bool {
-    // Keep compound labels such as accessToken and client_secret, but skip
-    // ordinary continuations such as tokenizer and secretary.
-    ["secret", "secrets", "token", "tokens", "otp", "pin"]
-        .iter()
-        .any(|label| {
-            text.match_indices(label)
-                .any(|(i, _)| !text[i + label.len()..].starts_with(char::is_alphabetic))
-        })
-        || text
-            .match_indices("sk-")
-            .any(|(i, _)| !text[..i].ends_with(char::is_alphanumeric))
-}
-
-pub fn plain(text: &str, limit: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = text.to_lowercase();
-    if [
-        "password",
-        "passwd",
-        "passcode",
-        "api key",
-        "api_key",
-        "apikey",
-        "private key",
-        "bearer ",
-        "ghp_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "passphrase",
-        "one-time code",
-        "verification code",
-        "access key",
-        "login code",
-        "credential",
-        "recovery phrase",
-        "seed phrase",
-        "authorization:",
-    ]
-    .iter()
-    .any(|pat| lower.contains(pat))
-        || sensitive_marker(&lower)
-        // Keep spaced and punctuated codes together without adding counts
-        // across unrelated words. Exempt only a complete date-shaped group.
-        || lower.split(char::is_alphabetic).any(|group| {
-            group.bytes().filter(u8::is_ascii_digit).count() >= 6 && !date_like(group)
-        })
-        || lower.split_whitespace().any(|w| {
-            w.len() > 32
-                || (w.contains("eyj") && w.matches('.').count() >= 2)
-                || w.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
-                    part.len() >= 20 && (part.starts_with("akia") || part.starts_with("asia"))
-                })
-                || w.contains(['=', '@'])
-                || (w.len() >= 8
-                    && w.contains(|c: char| c.is_ascii_digit())
-                    && w.contains(|c: char| c.is_ascii_alphabetic()))
-        })
-    {
-        return "[redacted]".into();
+/// Shows a message Wisp wrote itself when the error has one, on its own. Everything else in
+/// the chain can carry outside text, so without one the root goes through the filter.
+pub(crate) fn error_reply(error: &anyhow::Error) -> String {
+    if let Some(message) = error.downcast_ref::<SafeMessage>() {
+        return format!("Error: {message}");
     }
-    text.chars()
-        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        .take(limit)
-        .collect()
+    // A path or provider detail can be context above a generic OS error.
+    // Keep the root-only display, but check each layer before discarding it.
+    let mut reply = String::new();
+    for cause in error.chain() {
+        reply = filtered_error(&cause.to_string());
+        if reply == HIDDEN_ERROR {
+            break;
+        }
+    }
+    reply
 }
 
 async fn synthesize(text: &str) -> Result<()> {
@@ -300,6 +247,95 @@ mod tests {
         off.speak_reply("No playback");
         assert!(!off.busy());
     }
+    #[test]
+    fn a_safe_message_is_shown_without_the_text_around_it() {
+        use anyhow::Context;
+
+        fn required(value: Option<()>, message: SafeMessage) -> Result<()> {
+            value.ok_or(message)?;
+            Ok(())
+        }
+
+        let safe = SafeMessage::PASSWORD_CHECK_FAILED;
+        let expected = format!("Error: {safe}");
+        let missing = required(None, safe).unwrap_err();
+        for error in [
+            anyhow::Error::new(safe),
+            missing,
+            anyhow::Error::new(safe).context("ordinary context"),
+            anyhow::Error::new(safe).context("password=planted-password"),
+            anyhow::Error::new(safe).context("token=planted-token"),
+            // A safe message replaces the outside error it wraps.
+            anyhow::anyhow!("password=planted-password")
+                .context(safe)
+                .context("sk-planted-key"),
+            Err::<(), _>(std::io::Error::other("token=planted-token"))
+                .context(safe)
+                .unwrap_err(),
+            anyhow::anyhow!("Connection refused").context(safe),
+        ] {
+            assert_eq!(error_reply(&error), expected);
+        }
+    }
+
+    #[test]
+    fn outside_errors_never_inherit_safe_message_trust() {
+        use crate::provider::InferenceError;
+
+        for secret in [
+            "password=planted-password",
+            "token=planted-token",
+            "sk-planted-key",
+        ] {
+            let app = format!("No installed desktop entry for {secret}");
+            let path = format!("/home/example/{secret}/config.toml");
+            let lookalike = format!("{} {secret}", SafeMessage::PASSWORD_CHECK_FAILED);
+            for error in [
+                InferenceError::http(
+                    reqwest::StatusCode::BAD_REQUEST,
+                    format!("Provider rejected request: {secret}"),
+                ),
+                InferenceError::Transient(format!("Provider failed: {secret}")).into(),
+                anyhow::anyhow!(app),
+                std::io::Error::other(path).into(),
+                anyhow::anyhow!(secret.to_owned()).context("Cannot read the page"),
+                anyhow::anyhow!(lookalike),
+                anyhow::anyhow!(format!(
+                    "{:#}",
+                    anyhow::anyhow!(secret.to_owned()).context(SafeMessage::KEYRING_ACCESS)
+                )),
+            ] {
+                assert_eq!(error_reply(&error), HIDDEN_ERROR, "{error:?}");
+            }
+        }
+        // Even an exact copy of trusted wording is not a trusted error.
+        let error = anyhow::anyhow!(SafeMessage::PASSWORD_CHECK_FAILED.to_string());
+        assert_eq!(error_reply(&error), HIDDEN_ERROR);
+    }
+
+    #[test]
+    fn error_display_limits_and_non_error_filtering_stay_strict() {
+        let ordinary = "Connection refused. ".repeat(30);
+        let error = anyhow::anyhow!(ordinary.clone());
+        let expected = plain(&format!("Error: {ordinary}"), 200);
+        assert_eq!(error_reply(&error), expected);
+        assert_eq!(expected.chars().count(), 200);
+
+        let error = anyhow::anyhow!(format!("{ordinary}password=planted-password"));
+        assert_eq!(error_reply(&error), HIDDEN_ERROR);
+
+        // Normalization must not bypass the existing second speech filter.
+        let error = anyhow::anyhow!("pass\u{202e}word: example");
+        assert_eq!(error_reply(&error), HIDDEN_ERROR);
+        for message in [
+            SafeMessage::PASSWORD_CHECK_FAILED,
+            SafeMessage::KEYRING_ACCESS,
+            SafeMessage::PROVIDER_TOKEN_LIMIT,
+        ] {
+            assert_eq!(plain(&message.to_string(), 200), "[redacted]");
+        }
+    }
+
     #[test]
     fn ordinary_replies_survive_redaction() {
         for reply in [

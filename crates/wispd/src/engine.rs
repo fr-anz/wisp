@@ -49,6 +49,26 @@ struct Turn {
     summary: String,
     actions: usize,
 }
+fn task_reply(result: &Result<String>, current: Option<&Turn>) -> (&'static str, String) {
+    match result {
+        Ok(message) => {
+            let answer = if let Some(turn) = current {
+                turn.summary.as_str()
+            } else {
+                message
+                    .strip_prefix("Heard: ")
+                    .and_then(|s| s.split_once('\n'))
+                    .map_or(message.as_str(), |(_, s)| s)
+            };
+            (
+                "done",
+                plain(answer.lines().next().unwrap_or_default(), 200),
+            )
+        }
+        Err(error) => ("error", crate::speech::error_reply(error)),
+    }
+}
+
 impl State {
     fn remember(&mut self, status: &'static str, summary: &str) {
         if let Some(mut turn) = self.current.take() {
@@ -551,7 +571,7 @@ impl Engine {
                 provider.reset_chain();
             }
             if let Provider::Disabled(reason) = &*provider {
-                bail!("{reason}");
+                bail!(*reason);
             }
             return Ok(provider.status());
         }
@@ -700,26 +720,7 @@ impl Engine {
                 });
                 return result;
             }
-            let (phase, reply) = match &result {
-                Ok(message) => {
-                    let answer = if let Some(turn) = &state.current {
-                        turn.summary.as_str()
-                    } else {
-                        message
-                            .strip_prefix("Heard: ")
-                            .and_then(|s| s.split_once('\n'))
-                            .map_or(message.as_str(), |(_, s)| s)
-                    };
-                    (
-                        "done",
-                        plain(answer.lines().next().unwrap_or_default(), 200),
-                    )
-                }
-                Err(error) => (
-                    "error",
-                    plain(&format!("Error: {}", error.root_cause()), 200),
-                ),
-            };
+            let (phase, reply) = task_reply(&result, state.current.as_ref());
             state.remember(
                 phase,
                 if result.is_ok() {
@@ -757,7 +758,10 @@ impl Engine {
                 && reply != "Cancelled"
                 && reply != "Error: No speech detected"
             {
-                state.speech.speak_reply(&reply);
+                match &result {
+                    Ok(_) => state.speech.speak_reply(&reply),
+                    Err(error) => state.speech.speak_error(error),
+                }
             } else if !voice && *self.microphones.borrow() == 0 {
                 state.speech.play(&result);
             }
@@ -1382,11 +1386,15 @@ mod ipc_tests {
         let sessions = crate::chatgpt::Sessions::isolated();
         sessions.sign_in_session_only().await;
         let engine = Engine::with_sessions(dir.path().join("config.toml"), sessions.clone())?;
-        *engine.provider.lock().await = Provider::Disabled("fixture backend".into());
+        *engine.provider.lock().await =
+            Provider::Disabled(crate::safe_message::SafeMessage::PROVIDER_CONFIG);
         assert!(sessions.signed_in());
         engine.handle(Command::Logout).await?;
         assert!(!sessions.signed_in());
-        assert_eq!(engine.provider.lock().await.status(), "fixture backend");
+        assert_eq!(
+            engine.provider.lock().await.status(),
+            crate::safe_message::SafeMessage::PROVIDER_CONFIG.to_string()
+        );
         Ok(())
     }
 

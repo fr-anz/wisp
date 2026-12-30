@@ -12,6 +12,7 @@ use crate::keyring;
 use uuid::Uuid;
 use wisp_protocol::{
     Command, ControlState, ProviderKind, ProviderStatus, SpeechMode, StatusSnapshot,
+    safe_message::SafeMessage,
 };
 
 pub const PRESETS: [(&str, &str, &str); 6] = [
@@ -109,7 +110,7 @@ pub fn write(path: &Path, provider: Option<&Provider>) -> Result<()> {
 }
 
 pub fn endpoint(input: &str) -> Result<String> {
-    let url = reqwest::Url::parse(input)?;
+    let url = reqwest::Url::parse(input).context(SafeMessage::PROVIDER_URL)?;
     ensure!(
         (url.scheme() == "https"
             || (url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
@@ -120,7 +121,7 @@ pub fn endpoint(input: &str) -> Result<String> {
             && url.path().ends_with("/chat/completions")
             && url.as_str().len() <= 512
             && url.port() != Some(0),
-        "Use HTTPS or loopback HTTP ending in /chat/completions, without credentials or query parameters."
+        SafeMessage::PROVIDER_URL
     );
     Ok(url.into())
 }
@@ -202,6 +203,26 @@ pub fn run_local_live(mut run: impl FnMut(Command) -> Result<String>) -> Result<
     }
 }
 
+pub fn error_notice(error: &anyhow::Error) -> String {
+    if let Some(remote) = error.downcast_ref::<wisp_protocol::CommandError>() {
+        return remote.display.clone();
+    }
+    // The daemon's own text has build IDs, which the filter would hide.
+    if error
+        .downcast_ref::<wisp_protocol::BuildMismatch>()
+        .is_some()
+    {
+        return "Error: Wisp was updated. Restart it to continue.".into();
+    }
+    if let Some(message) = error.downcast_ref::<SafeMessage>() {
+        return format!("Error: {message}");
+    }
+    if let Some(combined) = error.downcast_ref::<SignInNotice>() {
+        return combined.0.clone();
+    }
+    wisp_protocol::privacy::filtered_error(&error.to_string())
+}
+
 pub fn send(command: Command) -> Result<String> {
     let ownership = command.default_ownership();
     wisp_protocol::request_sync(command, 0, ownership)
@@ -252,12 +273,12 @@ pub fn read_toggle(dir: &Path, setting: Toggle) -> Result<bool> {
         Ok(text) => match text.trim() {
             "on" => Ok(true),
             "off" => Ok(false),
-            _ => anyhow::bail!("Invalid {}", path.display()),
+            _ => anyhow::bail!("Invalid {} setting. Use on or off.", setting.filename()),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(matches!(setting, Toggle::KeepMascot))
         }
-        Err(e) => Err(e).with_context(|| format!("Reading {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("Reading the {} setting", setting.filename())),
     }
 }
 
@@ -286,7 +307,7 @@ pub fn clear(url: &str) -> Result<()> {
 
 fn store(url: &str, key: &str) -> Result<()> {
     if key.is_empty() {
-        ensure!(stored(url), "Enter an API key or unlock the system keyring");
+        ensure!(stored(url), SafeMessage::KEYRING_PROMPT);
     } else {
         keyring::store_secret(url, key)?;
     }
@@ -454,19 +475,40 @@ pub fn sign_in(path: &Path, mut run: impl FnMut(Command) -> Result<String>) -> R
     }
 }
 
+// Keep already filtered messages distinct from raw diagnostics when sign-in
+// and recovery both fail.
+#[derive(Debug)]
+struct SignInNotice(String);
+
+impl std::fmt::Display for SignInNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SignInNotice {}
+
 fn sign_in_error(
     error: anyhow::Error,
     restored: Result<()>,
     reloaded: Result<String>,
 ) -> anyhow::Error {
-    let mut message = error.to_string();
+    if restored.is_ok() && reloaded.is_ok() {
+        return error;
+    }
+    let mut message = error_notice(&error);
     if let Err(error) = restored {
-        message.push_str(&format!("; {error}"));
+        message.push_str(&format!(
+            "; {}",
+            error_notice(&error).trim_start_matches("Error: ")
+        ));
     }
     if let Err(error) = reloaded {
-        message.push_str(&format!("; couldn't reload the previous provider: {error}"));
+        message.push_str(&format!(
+            "; couldn't reload the previous provider: {}",
+            error_notice(&error).trim_start_matches("Error: ")
+        ));
     }
-    anyhow::anyhow!(message)
+    SignInNotice(message).into()
 }
 
 pub fn apply(
@@ -606,6 +648,22 @@ mod tests {
             assert!(!error.to_string().contains("private"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn local_settings_errors_show_only_recovery_advice() {
+        for (error, message) in [
+            (
+                endpoint("https://example.org/chat/completions?token=planted-token").unwrap_err(),
+                SafeMessage::PROVIDER_URL,
+            ),
+            (
+                keyring::validate_api_key("bad token=planted-token").unwrap_err(),
+                SafeMessage::INVALID_API_KEY,
+            ),
+        ] {
+            assert_eq!(error_notice(&error), format!("Error: {message}"));
+        }
     }
 
     #[test]
