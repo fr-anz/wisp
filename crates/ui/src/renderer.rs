@@ -346,12 +346,14 @@ struct Scene<'a> {
     tall: f32,
     a: V,
     b: V,
-    finger: V,
+    finger_a: V,
+    finger_b: V,
     roll: Rotation,
     yaw: Rotation,
     pitch: Rotation,
     ay: Rotation,
     az: Rotation,
+    by: Rotation,
     bz: Rotation,
 }
 impl<'a> Scene<'a> {
@@ -360,15 +362,18 @@ impl<'a> Scene<'a> {
         let up = RIGHT.cross(fwd).unit();
         let tall = 1. + u.body[0];
         let wide = 1. / tall.sqrt();
-        let shift = V(0., u.body[1], 0.) + (up - RIGHT) * u.motion[1];
+        let dir = (RIGHT * u.tip[2] + up * u.tip[3]).unit();
+        let back = dir * -1.;
+        let shift = V(0., u.body[1], 0.) + dir * (std::f32::consts::SQRT_2 * u.motion[1]);
         let tip = EYE
             + (fwd + RIGHT * ((u.tip[0] * 2. - 1.) * FOV) + up * ((1. - u.tip[1] * 2.) * FOV))
                 * 3.9;
-        let back = (RIGHT - up).unit();
+        let palm = tip + back * 0.36;
         let yaw = u.params[0];
         let roll = u.body[3];
         let pitch = u.body[2];
-        let pointing = u.motion[2];
+        let pa = u.hand_a[3];
+        let pb = u.hand_b[3];
         let world = |p: V| {
             let p = p - HEART;
             V(p.0 * wide, p.1 * tall, p.2 * wide)
@@ -378,7 +383,10 @@ impl<'a> Scene<'a> {
                 + HEART
                 + shift
         };
-        let a = world(V::rgb(u.hand_a)).mix(tip + back * 0.36, pointing);
+        let a = world(V::rgb(u.hand_a)).mix(palm, pa);
+        let b = world(V::rgb(u.hand_b)).mix(palm, pb);
+        let az_point = u.tip[3].atan2(-u.tip[2]);
+        let bz_point = (-u.tip[3]).atan2(u.tip[2]);
         Self {
             u,
             fwd,
@@ -387,14 +395,16 @@ impl<'a> Scene<'a> {
             wide,
             tall,
             a,
-            b: world(V::rgb(u.hand_b)),
-            finger: a.mix(tip + back * 0.060, pointing),
+            b,
+            finger_a: a.mix(tip + back * 0.060, pa),
+            finger_b: b.mix(tip + back * 0.060, pb),
             roll: (-roll).sin_cos(),
             yaw: (-yaw).sin_cos(),
             pitch: (-pitch).sin_cos(),
-            ay: (-yaw * (1. - pointing)).sin_cos(),
-            az: (0.31 * (1. - pointing) + 0.785 * pointing).sin_cos(),
-            bz: (-0.24 - roll).sin_cos(),
+            ay: (-yaw * (1. - pa)).sin_cos(),
+            az: (0.31 * (1. - pa) + az_point * pa).sin_cos(),
+            by: (-yaw * (1. - pb)).sin_cos(),
+            bz: ((-0.24 - roll) * (1. - pb) + bz_point * pb).sin_cos(),
         }
     }
     fn body(&self, p: V) -> V {
@@ -436,12 +446,15 @@ impl<'a> Scene<'a> {
             (p - V(0.40 + bend * 0.6, 0.94, -0.70)).rx((-0.873_f32).sin_cos()),
             V(0.060, 0.066, 0.225),
         ) * 0.8;
-        let loose = loose.min(mitten((w - self.b).ry(self.yaw).rz(self.bz)));
         let mut a = mitten((w - self.a).ry(self.ay).rz(self.az));
-        if self.u.motion[2] > 0.02 {
-            a = smin(a, cone(w, self.a, self.finger, 0.10, 0.026), 0.06)
+        if self.u.hand_a[3] > 0.02 {
+            a = smin(a, cone(w, self.a, self.finger_a, 0.10, 0.026), 0.06);
         }
-        let loose = loose.min(a);
+        let mut b = mitten((w - self.b).ry(self.by).rz(self.bz));
+        if self.u.hand_b[3] > 0.02 {
+            b = smin(b, cone(w, self.b, self.finger_b, 0.10, 0.026), 0.06);
+        }
+        let loose = loose.min(a.min(b));
         (body.min(loose), body < loose)
     }
     fn normal(&self, p: V) -> V {
@@ -654,10 +667,18 @@ async fn vulkan_parity() {
     };
     let mut cpu = CpuAvatarRenderer::default();
     let mut avatar = Avatar::default();
-    for pose in [Pose::Hold, Pose::Press, Pose::Done] {
+    for (pose, side, pointing) in [
+        (Pose::Hold, Side::BottomRight, false),
+        (Pose::Press, Side::BottomRight, true),
+        (Pose::Press, Side::BottomLeft, true),
+        (Pose::Press, Side::TopRight, true),
+        (Pose::Press, Side::TopLeft, true),
+        (Pose::Done, Side::BottomRight, false),
+    ] {
         avatar.settle(Motion {
             pose,
-            pointing: pose == Pose::Press,
+            side,
+            pointing,
             ..Default::default()
         });
         let u = avatar.uniforms(104);
@@ -669,7 +690,7 @@ async fn vulkan_parity() {
             .map(|(x, y)| x.abs_diff(*y) as usize)
             .sum::<usize>() as f32
             / b.len() as f32;
-        eprintln!("{pose:?} MAE {diff}");
+        eprintln!("{pose:?} {side:?} MAE {diff}");
         assert_eq!(a.len(), b.len());
         assert!(diff <= 3.);
     }
@@ -677,7 +698,7 @@ async fn vulkan_parity() {
 
 pub use crate::hud_state::InputRegions;
 use crate::{
-    avatar::{SIZE, TIP, shades},
+    avatar::{SIZE, shades},
     hud_state::{HitRect, HudState, Point},
 };
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapRef, Stroke, Transform};
@@ -1150,11 +1171,11 @@ impl HudCompositor {
         canvas.effects(h, accent, tint);
         let n = (SIZE * scale).round().max(1.) as u32;
         let pixels = self.renderer.render(&h.avatar.uniforms(n));
-        let [x, y] = h.tip();
+        let sprite_rect = h.sprite();
         if let Some(sprite) = PixmapRef::from_bytes(pixels, n, n) {
             canvas.image.draw_pixmap(
-                ((x - SIZE * TIP[0]) * scale).round() as i32,
-                ((y - SIZE * TIP[1]) * scale).round() as i32,
+                (sprite_rect.x * scale).round() as i32,
+                (sprite_rect.y * scale).round() as i32,
                 sprite,
                 &Default::default(),
                 Transform::identity(),
@@ -1175,8 +1196,75 @@ impl HudCompositor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::avatar::{Avatar, MINT, Motion, Pose};
+    use crate::avatar::{Avatar, Direction, MINT, Motion, Pose, Side, TIP};
     use wisp_protocol::ControlState;
+
+    struct SpriteMetrics {
+        min_x: usize,
+        min_y: usize,
+        max_x: usize,
+        max_y: usize,
+        tip_err: Option<f32>,
+    }
+
+    /// Measure non-transparent sprite bounds and fingertip error (in logical pixels).
+    /// Excludes the pale outer sticker rim (`alpha >= 200 && r < 160` for `MINT`) and
+    /// averages the furthest 0.5-logical-pixel slice along the pointing axis.
+    fn sprite_metrics(pixels: &[u8], size: usize, side: Side) -> SpriteMetrics {
+        let mut min_x = size;
+        let mut min_y = size;
+        let mut max_x = 0;
+        let mut max_y = 0;
+        let scale = size as f32 / SIZE;
+        let [tu, tv] = side.tip();
+        let [dx, dy_up] = side.dir();
+        let tip_x = tu * size as f32;
+        let tip_y = tv * size as f32;
+        let px_dir = [dx, -dy_up];
+        let px_perp = [-px_dir[1], px_dir[0]];
+        let mut tip_pts = Vec::new();
+        for y in 0..size {
+            for x in 0..size {
+                let idx = (y * size + x) * 4;
+                let a = pixels[idx + 3];
+                if a > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                if a >= 200 && pixels[idx] < 160 {
+                    let cx = x as f32 + 0.5;
+                    let cy = y as f32 + 0.5;
+                    let rx = cx - tip_x;
+                    let ry = cy - tip_y;
+                    if (rx * px_perp[0] + ry * px_perp[1]).abs() <= 6. * scale {
+                        tip_pts.push((rx * px_dir[0] + ry * px_dir[1], cx, cy));
+                    }
+                }
+            }
+        }
+        let max_proj = tip_pts
+            .iter()
+            .map(|p| p.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let (mut sx, mut sy, mut n) = (0., 0., 0.);
+        for &(proj, cx, cy) in &tip_pts {
+            if proj >= max_proj - 0.5 * scale {
+                sx += cx;
+                sy += cy;
+                n += 1.;
+            }
+        }
+        let tip_err = (n > 0.).then(|| (sx / n - tip_x).hypot(sy / n - tip_y) / scale);
+        SpriteMetrics {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            tip_err,
+        }
+    }
 
     #[test]
     fn frozen_hold_recomputed_and_cached() {
@@ -1653,5 +1741,194 @@ mod tests {
         h.tick(5.5);
         assert!(!h.toast_visible());
         assert!(h.idle());
+    }
+    #[test]
+    fn fingertip_within_one_pixel_on_every_side_and_scale() {
+        let mut cpu = CpuAvatarRenderer::default();
+        let mut avatar = Avatar::default();
+        for side in [
+            Side::BottomRight,
+            Side::BottomLeft,
+            Side::TopRight,
+            Side::TopLeft,
+        ] {
+            for (pose, strike) in [(Pose::Hold, 0.), (Pose::Press, 1.), (Pose::Drag, 0.)] {
+                avatar.settle(Motion {
+                    pose,
+                    side,
+                    pointing: true,
+                    strike,
+                    ..Default::default()
+                });
+                for size in [104u32, 208u32] {
+                    let pixels = cpu.render(&avatar.uniforms(size));
+                    let m = sprite_metrics(pixels, size as usize, side);
+                    let err = m.tip_err.expect("fingertip pixels");
+                    assert!(err <= 1.0, "{side:?} {pose:?} @{size}: tip_err={err:.2}px");
+                    assert!(
+                        m.min_x > 0
+                            && m.min_y > 0
+                            && m.max_x + 1 < size as usize
+                            && m.max_y + 1 < size as usize,
+                        "{side:?} {pose:?} @{size}: edge contact [{},{}..{},{}]",
+                        m.min_x,
+                        m.min_y,
+                        m.max_x,
+                        m.max_y
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn no_pixels_touch_box_edge_in_any_pose_or_turn() {
+        use Pose::*;
+        let mut cpu = CpuAvatarRenderer::default();
+        let mut avatar = Avatar::default();
+        let check = |cpu: &mut CpuAvatarRenderer, avatar: &Avatar, side: Side, label: &str| {
+            let pixels = cpu.render(&avatar.uniforms(104));
+            let m = sprite_metrics(pixels, 104, side);
+            assert!(
+                m.min_x < m.max_x
+                    && m.min_y < m.max_y
+                    && m.min_x > 0
+                    && m.min_y > 0
+                    && m.max_x < 103
+                    && m.max_y < 103,
+                "{label}: edge contact [{},{}..{},{}]",
+                m.min_x,
+                m.min_y,
+                m.max_x,
+                m.max_y
+            );
+        };
+        for pose in [
+            Hold,
+            Idle,
+            Fly,
+            Press,
+            RightPress,
+            Drag,
+            Scroll,
+            Listening,
+            Transcribing,
+            Thinking,
+            Waiting,
+            Launch,
+            Done,
+            Error,
+            Grabbed,
+            Dragged,
+            Dropped,
+        ] {
+            let pointing = matches!(pose, Fly | Press | RightPress | Drag | Scroll);
+            let sides: &[Side] = if pointing {
+                &[
+                    Side::BottomRight,
+                    Side::BottomLeft,
+                    Side::TopRight,
+                    Side::TopLeft,
+                ]
+            } else {
+                &[Side::BottomRight]
+            };
+            for &side in sides {
+                avatar.settle(Motion {
+                    pose,
+                    side,
+                    pointing,
+                    level: 1.,
+                    strike: if pose == Press { 1. } else { 0. },
+                    drag_x: -1.,
+                    drag_y: 1.,
+                    ..Default::default()
+                });
+                check(&mut cpu, &avatar, side, &format!("{pose:?} {side:?}"));
+            }
+        }
+        // Fast turns between sides across flight directions, including the North -> BottomLeft wrap.
+        for (from, to, fly_dir) in [
+            (Side::BottomRight, Side::BottomLeft, Direction::E),
+            (Side::BottomRight, Side::BottomLeft, Direction::N),
+            (Side::BottomLeft, Side::BottomRight, Direction::W),
+            (Side::BottomRight, Side::TopRight, Direction::S),
+            (Side::TopRight, Side::TopLeft, Direction::E),
+            (Side::BottomLeft, Side::TopRight, Direction::NW),
+        ] {
+            avatar.settle(Motion {
+                pose: Press,
+                side: from,
+                pointing: true,
+                ..Default::default()
+            });
+            for step in 1..=7 {
+                let t = step as f32 * 0.032;
+                for _ in 0..2 {
+                    avatar.step(
+                        Motion {
+                            pose: if t < 0.18 { Fly } else { Press },
+                            direction: if t < 0.09 { fly_dir } else { Direction::Rest },
+                            side: to,
+                            pointing: true,
+                            strike: if (0.18..0.24).contains(&t) { 1. } else { 0. },
+                            ..Default::default()
+                        },
+                        0.016,
+                    );
+                }
+                check(
+                    &mut cpu,
+                    &avatar,
+                    to,
+                    &format!("turn {from:?}->{to:?} {fly_dir:?} step {step}"),
+                );
+            }
+        }
+    }
+    #[test]
+    fn rendered_right_edge_and_freeze_keep_side_and_accuracy() {
+        let mut comp = HudCompositor {
+            renderer: AvatarRenderer::software(),
+            font: Typeface::bundled(),
+        };
+        let mut h = HudState::new(1366, 768);
+        h.reduced_motion = false;
+        h.gnome = false;
+        h.update(ControlState::idle(0));
+        // Fly North from default rest to the right edge; arrives facing right on BottomLeft.
+        h.update(ControlState {
+            phase: "acting".into(),
+            active: true,
+            action: "Click".into(),
+            points: vec![[1000, 500]],
+            ..ControlState::idle(1)
+        });
+        for _ in 0..14 {
+            h.tick(0.016);
+        }
+        assert_eq!(h.side(), Side::BottomLeft);
+        let u = h.avatar.uniforms(104);
+        assert!(u.params[0] > 0.2, "should face right, yaw={}", u.params[0]);
+        let pixels = comp.renderer.render(&u);
+        let m = sprite_metrics(pixels, 104, Side::BottomLeft);
+        let err = m.tip_err.expect("fingertip pixels");
+        assert!(err <= 1.0, "right-edge tip_err={err:.2}px");
+        let s = h.sprite();
+        assert!(s.x + m.min_x as f32 >= 0.);
+        assert!(s.x + m.max_x as f32 <= h.width + 1.5);
+
+        // Freeze on BottomLeft holds the exact same frame across ticks and hover changes.
+        h.update(ControlState {
+            phase: "observing".into(),
+            active: true,
+            freeze_epoch: 11,
+            ..ControlState::idle(2)
+        });
+        assert_eq!(h.side(), Side::BottomLeft);
+        let frozen = comp.render_to_argb8888(&h, 1366, 768, 1.);
+        h.stop_hover = true;
+        h.tick(15.);
+        assert_eq!(h.side(), Side::BottomLeft);
+        assert_eq!(frozen, comp.render_to_argb8888(&h, 1366, 768, 1.));
     }
 }

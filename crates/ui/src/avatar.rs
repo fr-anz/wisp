@@ -1,12 +1,72 @@
 //! Avatar animation in seconds, independent of the presentation clock.
 use bytemuck::{Pod, Zeroable};
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 pub const SIZE: f32 = 104.;
 pub const TIP: [f32; 2] = [0.18, 0.195];
 pub const MINT: [u8; 3] = [108, 229, 181];
 pub const SHADER: &str = include_str!("wisp.wgsl");
 type Color = [f32; 4];
+
+/// Which side of the target the mascot stands on while pointing at it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Side {
+    /// Below and to the right of the target (points up-left).
+    #[default]
+    BottomRight,
+    /// Below and to the left of the target (points up-right).
+    BottomLeft,
+    /// Above and to the right of the target (points down-left).
+    TopRight,
+    /// Above and to the left of the target (points down-right).
+    TopLeft,
+}
+impl Side {
+    /// Normalized fingertip position `[u, v]` inside the square avatar box.
+    pub const fn tip(self) -> [f32; 2] {
+        match self {
+            Self::BottomRight => TIP,
+            Self::BottomLeft => [1. - TIP[0], TIP[1]],
+            Self::TopRight => [0.13, 0.89],
+            Self::TopLeft => [0.87, 0.89],
+        }
+    }
+    /// Unit pointing direction `[dx, dy]` in the screen plane (`+x` right, `+y` up).
+    pub(crate) const fn dir(self) -> [f32; 2] {
+        match self {
+            Self::BottomRight => [-FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            Self::BottomLeft => [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            Self::TopRight => [-FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
+            Self::TopLeft => [FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
+        }
+    }
+    /// Visible silhouette bounds `[u_min, v_min, u_max, v_max]` inside the box.
+    pub(crate) const fn bounds(self) -> [f32; 4] {
+        match self {
+            Self::BottomRight => [TIP[0], 0.14, 0.83, 0.83],
+            Self::BottomLeft => [0.17, 0.14, 1. - TIP[0], 0.83],
+            Self::TopRight => [0.13, 0.14, 0.83, 0.89],
+            Self::TopLeft => [0.17, 0.14, 0.87, 0.89],
+        }
+    }
+    /// Whether the viewer-right hand (`hand_b`) points for this side.
+    const fn right_hand(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::TopLeft)
+    }
+    fn facing_yaw(self) -> f32 {
+        (match self {
+            Self::BottomRight | Self::TopRight => -0.6,
+            Self::BottomLeft | Self::TopLeft => 0.6,
+        }) * (PI / 4.)
+    }
+    fn gaze(self) -> [f32; 2] {
+        match self {
+            Self::BottomRight | Self::BottomLeft => [0., 0.],
+            Self::TopRight => [-0.02, -0.025],
+            Self::TopLeft => [0.02, -0.025],
+        }
+    }
+}
 
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
@@ -164,6 +224,7 @@ pub struct Motion {
     pub pose: Pose,
     pub emotion: Option<Face>,
     pub direction: Direction,
+    pub side: Side,
     pub pointing: bool,
     pub strike: f32,
     pub level: f32,
@@ -349,16 +410,17 @@ impl Motion {
     }
 }
 
-const RATE: [f32; 21] = [
+const CHANNELS: usize = 26;
+const RATE: [f32; CHANNELS] = [
     34., 30., 20., 26., 24., 16., 46., 46., 24., 24., 24., 24., 24., 24., 40., 40., 30., 30., 40.,
-    40., 40.,
+    40., 40., 46., 55., 55., 55., 55.,
 ];
-const DAMPING: [f32; 21] = [
+const DAMPING: [f32; CHANNELS] = [
     0.75, 0.42, 0.6, 0.6, 0.42, 0.3, 0.7, 1., 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.7, 0.7, 0.8, 0.8, 1.,
-    1., 1.,
+    1., 1., 1., 1., 1., 1., 1.,
 ];
 impl Motion {
-    fn goal(self, t: f32, current: f32) -> ([f32; 21], Face) {
+    fn goal(self, t: f32, current: f32, tip_now: [f32; 4]) -> ([f32; CHANNELS], Face) {
         let hold = self.still || self.pose == Pose::Hold;
         let p = if hold {
             Target::default()
@@ -371,25 +433,56 @@ impl Motion {
             self.emotion.unwrap_or(p.face)
         };
         let f = if hold { Face::Neutral } else { face }.channels();
-        let [ax, ay, az] = p.a.unwrap_or([-0.72, 0.80, 0.30]);
-        let [bx, by, bz] = p.b.unwrap_or([0.70, 0.46, 0.32]);
-        let press = if hold { 0. } else { self.strike };
-        let yaw = if hold {
-            Direction::Rest
+        let flip_hand = self.pointing && self.side.right_hand();
+        let (a_def, b_def) = ([-0.72, 0.80, 0.30], [0.70, 0.46, 0.32]);
+        let ([ax, ay, az], [bx, by, bz]) = if flip_hand && p.a.is_none() {
+            let [x, y, z] = p.b.unwrap_or(b_def);
+            ([-x, y, z], b_def)
         } else {
-            self.direction
-        }
-        .yaw(current);
+            (p.a.unwrap_or(a_def), p.b.unwrap_or(b_def))
+        };
+        let roll = if flip_hand && p.a.is_none() {
+            -p.roll
+        } else {
+            p.roll
+        };
+        let press = if hold { 0. } else { self.strike };
+        let face_target = self.pointing && (hold || self.direction == Direction::Rest);
+        let side_gaze = if face_target {
+            self.side.gaze()
+        } else {
+            [0., 0.]
+        };
+        let yaw = if face_target {
+            self.side.facing_yaw()
+        } else if hold {
+            Direction::Rest.yaw(current)
+        } else {
+            self.direction.yaw(current)
+        };
+        let point_a = (self.pointing && !self.side.right_hand()) as u8 as f32;
+        let point_b = (self.pointing && self.side.right_hand()) as u8 as f32;
+        let [tip_x, tip_y, dir_x, dir_y] = if self.pointing {
+            let [tx, ty] = self.side.tip();
+            let [dx, dy] = self.side.dir();
+            [tx, ty, dx, dy]
+        } else if hold {
+            let [tx, ty] = Side::BottomRight.tip();
+            let [dx, dy] = Side::BottomRight.dir();
+            [tx, ty, dx, dy]
+        } else {
+            tip_now
+        };
         (
             [
                 yaw,
                 p.squash - 0.20 * press,
                 p.hover,
                 p.pitch,
-                p.roll,
+                roll,
                 p.tail,
                 0.05 * press,
-                self.pointing as u8 as f32,
+                point_a,
                 ax,
                 ay,
                 az,
@@ -398,11 +491,16 @@ impl Motion {
                 bz,
                 f[1],
                 f[2] * (1. - 0.9 * p.blink),
-                f[3] + p.gaze[0],
-                f[4] + p.gaze[1],
+                f[3] + p.gaze[0] + side_gaze[0],
+                f[4] + p.gaze[1] + side_gaze[1],
                 f[5],
                 f[6],
                 f[7],
+                point_b,
+                tip_x,
+                tip_y,
+                dir_x,
+                dir_y,
             ],
             face,
         )
@@ -411,8 +509,8 @@ impl Motion {
 pub struct Avatar {
     pub color: [u8; 3],
     motion: Motion,
-    now: [f32; 21],
-    speed: [f32; 21],
+    now: [f32; CHANNELS],
+    speed: [f32; CHANNELS],
     face: Face,
     clock: f32,
     elapsed: f32,
@@ -420,11 +518,13 @@ pub struct Avatar {
 impl Default for Avatar {
     fn default() -> Self {
         let motion = Motion::default();
+        let [tx, ty] = Side::BottomRight.tip();
+        let [dx, dy] = Side::BottomRight.dir();
         Self {
             color: MINT,
             motion,
-            now: motion.goal(0., 0.).0,
-            speed: [0.; 21],
+            now: motion.goal(0., 0., [tx, ty, dx, dy]).0,
+            speed: [0.; CHANNELS],
             face: Face::Neutral,
             clock: 0.,
             elapsed: 0.,
@@ -438,8 +538,9 @@ impl Avatar {
     pub fn settle(&mut self, motion: Motion) {
         self.motion = motion;
         self.restart();
-        (self.now, self.face) = motion.goal(0., self.now[0]);
-        self.speed = [0.; 21];
+        let tip_now = [self.now[22], self.now[23], self.now[24], self.now[25]];
+        (self.now, self.face) = motion.goal(0., self.now[0], tip_now);
+        self.speed = [0.; CHANNELS];
     }
     pub fn step(&mut self, motion: Motion, dt: f32) {
         if motion.still || motion.reduced_motion {
@@ -449,16 +550,47 @@ impl Avatar {
         if self.motion.pose != motion.pose {
             self.restart()
         }
+        let was_pointing = self.motion.pointing;
+        let was_right = self.motion.side.right_hand();
+        let old_dir = self.motion.side.dir();
+        let new_right = motion.side.right_hand();
+        let new_dir = motion.side.dir();
+        if motion.pointing && (!was_pointing || was_right != new_right) {
+            let [tx, ty] = motion.side.tip();
+            self.now[22] = tx;
+            self.now[23] = ty;
+            self.now[24] = new_dir[0];
+            self.now[25] = new_dir[1];
+            self.speed[22..26].fill(0.);
+            if was_pointing && was_right != new_right {
+                if was_right {
+                    self.now[21] = 0.;
+                    self.speed[21] = 0.;
+                    self.now[11] = 0.78;
+                    self.now[12] = if old_dir[1] >= 0. { 0.96 } else { 0.44 };
+                    self.now[13] = 0.25;
+                } else {
+                    self.now[7] = 0.;
+                    self.speed[7] = 0.;
+                    self.now[8] = -0.78;
+                    self.now[9] = if old_dir[1] >= 0. { 0.96 } else { 0.44 };
+                    self.now[10] = 0.25;
+                }
+            }
+        }
         self.motion = motion;
         let dt = dt.clamp(0., 0.05);
         self.clock += dt;
         self.elapsed += dt;
-        let (mut target, face) = motion.goal(self.elapsed, self.now[0]);
+        let tip_now = [self.now[22], self.now[23], self.now[24], self.now[25]];
+        let (mut target, face) = motion.goal(self.elapsed, self.now[0], tip_now);
         self.face = face;
+        let delta = (target[0] - self.now[0] + PI).rem_euclid(TAU) - PI;
+        target[0] = self.now[0] + delta;
         target[5] += (-self.speed[0] * 0.02).clamp(-0.2, 0.2) + 0.06 * (self.clock * 3.).sin();
         let n = (dt * 240.).ceil().max(1.) as usize;
         let h = dt / n as f32;
-        for i in 0..21 {
+        for i in 0..CHANNELS {
             let w = RATE[i];
             let c = 2. * DAMPING[i] * w;
             let x = &mut self.now[i];
@@ -473,21 +605,25 @@ impl Avatar {
         } else {
             0.28
         };
+        self.now[0] = (self.now[0] + PI).rem_euclid(TAU) - PI;
         self.now[1] = self.now[1].clamp(-0.3, 0.35);
         self.now[5] = self.now[5].clamp(-swing, swing);
+        self.now[7] = self.now[7].clamp(0., 1.);
+        self.now[21] = self.now[21].clamp(0., 1.);
     }
     pub fn uniforms(&self, size_px: u32) -> AvatarUniforms {
         let s = self.now;
         let [lit, mid, shade, shine, ink, rim] = shades(self.color);
+        let dir_len = s[24].hypot(s[25]).max(1e-6);
         AvatarUniforms {
             params: [s[0], self.face.channels()[0], size_px as f32, 0.],
             body: [s[1], s[2], s[3], s[4]],
-            motion: [s[5], s[6], s[7], s[18]],
-            hand_a: [s[8], s[9], s[10], 0.],
-            hand_b: [s[11], s[12], s[13], 0.],
+            motion: [s[5], s[6], s[7].max(s[21]), s[18]],
+            hand_a: [s[8], s[9], s[10], s[7]],
+            hand_b: [s[11], s[12], s[13], s[21]],
             eyes: [s[14], s[15], s[16], s[17]],
             eye_ratio: [s[19], s[20], 0., 0.],
-            tip: [TIP[0], TIP[1], 0., 0.],
+            tip: [s[22], s[23], s[24] / dir_len, s[25] / dir_len],
             lit,
             mid,
             shade,
@@ -570,6 +706,56 @@ mod tests {
         m.still = true;
         a.step(m, 0.05);
         assert_eq!(a.uniforms(104), hold);
-        assert_eq!(a.speed, [0.; 21]);
+        assert_eq!(a.speed, [0.; CHANNELS]);
+    }
+    #[test]
+    fn side_pointing_hands_shortest_turn_and_frozen_side() {
+        let mut a = Avatar::default();
+        // Flying North wraps cleanly via the shortest arc to BottomLeft (+27 deg), never through -90 deg.
+        a.settle(Motion {
+            pose: Pose::Fly,
+            direction: Direction::N,
+            side: Side::BottomLeft,
+            pointing: true,
+            ..Default::default()
+        });
+        assert!((a.now[0] + PI).abs() < 1e-4 || (a.now[0] - PI).abs() < 1e-4);
+        for _ in 0..10 {
+            a.step(
+                Motion {
+                    pose: Pose::Press,
+                    direction: Direction::Rest,
+                    side: Side::BottomLeft,
+                    pointing: true,
+                    ..Default::default()
+                },
+                0.016,
+            );
+            assert!(
+                a.now[0] >= 0. || a.now[0] <= -2.5,
+                "turned long way: {:.2}",
+                a.now[0]
+            );
+        }
+        assert!((a.now[0] - Side::BottomLeft.facing_yaw()).abs() < 0.15);
+
+        // Frozen pointing frame keeps the chosen side and right-hand pointing weight.
+        a.step(
+            Motion {
+                pose: Pose::Press,
+                side: Side::TopLeft,
+                pointing: true,
+                still: true,
+                ..Default::default()
+            },
+            0.016,
+        );
+        let u = a.uniforms(104);
+        assert_eq!(u.params[0], Side::TopLeft.facing_yaw());
+        assert_eq!(u.hand_a[3], 0.);
+        assert_eq!(u.hand_b[3], 1.);
+        assert_eq!(u.motion[2], 1.);
+        assert_eq!([u.tip[0], u.tip[1]], Side::TopLeft.tip());
+        assert_eq!(a.speed, [0.; CHANNELS]);
     }
 }

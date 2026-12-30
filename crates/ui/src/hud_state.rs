@@ -1,6 +1,6 @@
 //! Event-driven overlay. Coordinates and input regions are in logical pixels.
 //! Call tick with elapsed seconds, including time slept between idle deadlines.
-use crate::avatar::{Avatar, Direction, Motion, Pose, SIZE, TIP};
+use crate::avatar::{Avatar, Direction, Motion, Pose, SIZE, Side};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -125,6 +125,8 @@ struct Flight {
     start: Point,
     target: Point,
     end: Option<Point>,
+    from_tip: Point,
+    to_tip: Point,
     press: bool,
     twice: bool,
     right: bool,
@@ -186,6 +188,7 @@ pub struct HudState {
     pub level: f32,
     pub trail: Vec<Point>,
     position: Point,
+    side: Side,
     flight: Option<Flight>,
     grip: Option<Grip>,
     landing: f32,
@@ -217,6 +220,7 @@ impl HudState {
             height: height.max(1) as f32,
             rest,
             position: rest,
+            side: Side::BottomRight,
             level: 0.,
             trail: vec![],
             flight: None,
@@ -291,16 +295,6 @@ impl HudState {
             && self.heard_left > 0.
             && !self.heard.is_empty())
         .then_some(self.heard.as_str())
-    }
-    /// The box the mascot is drawn in.
-    pub fn sprite(&self) -> HitRect {
-        let [x, y] = self.tip();
-        HitRect {
-            x: x - SIZE * TIP[0],
-            y: y - SIZE * TIP[1],
-            width: SIZE,
-            height: SIZE,
-        }
     }
     /// Candidates start from the pill and screen. The mascot, input regions and the whole
     /// action path only rule candidates out.
@@ -524,12 +518,15 @@ impl HudState {
     fn normalized(&self, [x, y]: Point) -> Point {
         [x * 1000. / self.width, y * 1000. / self.height]
     }
-    fn location(&self, f: Flight) -> Point {
-        let travel = if self.reduced_motion {
+    fn travel(&self, f: Flight) -> f32 {
+        if self.reduced_motion {
             1.
         } else {
             1. - (1. - f.elapsed / 0.18).max(0.).powi(3)
-        };
+        }
+    }
+    fn location(&self, f: Flight) -> Point {
+        let travel = self.travel(f);
         let end = f.end.unwrap_or(f.target);
         let mut point = self.pixels(std::array::from_fn(|i| {
             f.start[i] + (f.target[i] - f.start[i]) * travel + (end[i] - f.target[i]) * f.drag()
@@ -546,6 +543,31 @@ impl HudState {
         self.flight
             .map_or_else(|| self.pixels(self.position), |f| self.location(f))
     }
+    #[cfg(test)]
+    pub(crate) fn side(&self) -> Side {
+        self.side
+    }
+    fn tip_uv(&self) -> Point {
+        let Some(f) = self.flight else {
+            return self.side.tip();
+        };
+        let t = self.travel(f);
+        [
+            f.from_tip[0] + (f.to_tip[0] - f.from_tip[0]) * t,
+            f.from_tip[1] + (f.to_tip[1] - f.from_tip[1]) * t,
+        ]
+    }
+    /// Bounding rectangle in logical pixels where the mascot sprite is drawn.
+    pub fn sprite(&self) -> HitRect {
+        let [x, y] = self.tip();
+        let [u, v] = self.tip_uv();
+        HitRect {
+            x: x - SIZE * u,
+            y: y - SIZE * v,
+            width: SIZE,
+            height: SIZE,
+        }
+    }
     pub fn arrow(&self) -> Option<[Point; 2]> {
         let f = self.flight?;
         (f.gliding() && f.elapsed >= 0.18).then_some([self.pixels(f.target), self.pixels(f.end?)])
@@ -561,6 +583,10 @@ impl HudState {
             return Rest;
         };
         let (a, b) = if f.elapsed < 0.18 {
+            // Bank into the target facing during the final approach so arrival and click face it.
+            if f.elapsed >= 0.09 {
+                return Rest;
+            }
             (f.start, f.target)
         } else {
             (f.target, f.end.unwrap_or(f.target))
@@ -619,6 +645,7 @@ impl HudState {
             still: self.still(),
             reduced_motion: self.reduced_motion,
             direction: self.heading(),
+            side: self.side,
             level: self.level,
             strike: self.flight.map_or(0., Flight::strike),
             drag_x,
@@ -630,12 +657,69 @@ impl HudState {
             emotion: None,
         }
     }
-    fn fly(&mut self, target: Point, end: Option<Point>, press: bool) {
+    fn side_overflow(&self, side: Side, target_px: Point) -> f32 {
+        let [u0, v0, u1, v1] = side.bounds();
+        let tip_uv = side.tip();
+        let bx = target_px[0] - SIZE * tip_uv[0];
+        let by = target_px[1] - SIZE * tip_uv[1];
+        let body_left = bx + SIZE * u0;
+        let body_top = by + SIZE * v0;
+        let body_right = bx + SIZE * u1;
+        let body_bottom = by + SIZE * v1;
+        let body_overflow = (-body_left).max(0.)
+            + (body_right - self.width).max(0.)
+            + (-body_top).max(0.)
+            + (body_bottom - self.height).max(0.);
+        let pill = self.pill_for(target_px, tip_uv, 160.);
+        let pill_overflow = (6. - pill.x).max(0.)
+            + (pill.x + pill.width - (self.width - 6.)).max(0.)
+            + (8. - pill.y).max(0.)
+            + (pill.y + pill.height - (self.height - 8.)).max(0.);
+        let covers_target = (pill.x - 4. ..=pill.x + pill.width + 4.).contains(&target_px[0])
+            && (pill.y - 4. ..=pill.y + pill.height + 4.).contains(&target_px[1]);
+        let overlaps_body = pill.x < body_right
+            && pill.x + pill.width > body_left
+            && pill.y < body_bottom
+            && pill.y + pill.height > body_top;
+        body_overflow
+            + pill_overflow
+            + if covers_target { 1000. } else { 0. }
+            + if overlaps_body { 1000. } else { 0. }
+    }
+    fn choose_side(&self, target: Point, end: Option<Point>) -> Side {
+        let target_px = self.pixels(target);
+        let end_px = end.map(|p| self.pixels(p));
+        let overflow = |side: Side| {
+            self.side_overflow(side, target_px) + end_px.map_or(0., |p| self.side_overflow(side, p))
+        };
+        if self.position != self.rest && overflow(self.side) == 0. {
+            return self.side;
+        }
+        const ORDER: [Side; 4] = [
+            Side::BottomRight,
+            Side::BottomLeft,
+            Side::TopRight,
+            Side::TopLeft,
+        ];
+        if let Some(&side) = ORDER.iter().find(|&&s| overflow(s) == 0.) {
+            return side;
+        }
+        ORDER
+            .into_iter()
+            .min_by(|&a, &b| overflow(a).total_cmp(&overflow(b)))
+            .unwrap_or(Side::BottomRight)
+    }
+    fn fly(&mut self, target: Point, end: Option<Point>, press: bool, to_side: Side) {
         let start = self.normalized(self.tip());
+        let from_tip = self.tip_uv();
+        let to_tip = to_side.tip();
+        self.side = to_side;
         self.flight = Some(Flight {
             start,
             target,
             end,
+            from_tip,
+            to_tip,
             press,
             twice: self.action() == "Double-click",
             right: self.action() == "Right-click",
@@ -650,6 +734,7 @@ impl HudState {
     pub fn settle(&mut self, rest: Point) {
         self.rest = rest;
         self.position = rest;
+        self.side = Side::BottomRight;
         self.flight = None;
         self.trail.clear()
     }
@@ -688,16 +773,15 @@ impl HudState {
         }
         if self.finished() {
             self.dismiss = 5.5;
-            self.fly(self.rest, None, false)
+            self.fly(self.rest, None, false, Side::BottomRight)
         } else if self.control.phase == "acting" && !self.control.points.is_empty() {
             let point = |p: [u32; 2]| p.map(|x| x as f32);
-            self.fly(
-                point(self.control.points[0]),
-                self.control.points.get(1).copied().map(point),
-                self.action() != "Move",
-            )
+            let target = point(self.control.points[0]);
+            let end = self.control.points.get(1).copied().map(point);
+            let side = self.choose_side(target, end);
+            self.fly(target, end, self.action() != "Move", side)
         } else if self.control.phase == "idle" && self.position != self.rest {
-            self.fly(self.rest, None, false)
+            self.fly(self.rest, None, false, Side::BottomRight)
         } else if self.control.phase == "listening" {
             self.settle(self.rest)
         }
@@ -828,32 +912,33 @@ impl HudState {
             self.avatar.step(self.motion(), dt)
         }
     }
-    pub fn pill(&self, label_width: f32) -> HitRect {
-        let [x, y] = self.tip();
+    fn pill_for(&self, [x, y]: Point, [u, v]: Point, label_width: f32) -> HitRect {
         let width = (label_width
             + if self.busy() { 72. } else { 32. }
             + if self.recording() { 37. } else { 0. })
         .min(self.width - 12.)
         .max(1.);
+        let box_x = x - SIZE * u;
+        let box_y = y - SIZE * v;
+        let center_x = box_x + SIZE * 0.5;
+        let above_y = box_y - 58.;
+        let below_y = box_y + SIZE + 6.;
+        let pill_y = if above_y >= 8. { above_y } else { below_y };
         HitRect {
-            x: (x - width / 2.)
+            x: (center_x - width / 2.)
                 .min(self.width - width - 6.)
                 .max(6.)
                 .round(),
-            y: (if y >= 90. {
-                y - 78.
-            } else {
-                y + SIZE * (1. - TIP[1]) + 6.
-            })
-            .min(self.height - 54.)
-            .max(8.)
-            .round(),
+            y: pill_y.min(self.height - 54.).max(8.).round(),
             width,
             height: 46.,
         }
     }
+    pub fn pill(&self, label_width: f32) -> HitRect {
+        self.pill_for(self.tip(), self.tip_uv(), label_width)
+    }
     pub fn input_regions(&self, pill: HitRect) -> InputRegions {
-        let [x, y] = self.tip();
+        let sprite = self.sprite();
         InputRegions {
             stop: (self.shown() && self.busy()).then_some(HitRegion(HitRect {
                 x: pill.x + pill.width - 41.,
@@ -862,8 +947,8 @@ impl HudState {
                 height: 36.,
             })),
             grip: self.grip_ready().then_some(HitRegion(HitRect {
-                x: x + SIZE * (0.24 - TIP[0]),
-                y: y + SIZE * (0.20 - TIP[1]),
+                x: sprite.x + SIZE * 0.24,
+                y: sprite.y + SIZE * 0.20,
                 width: SIZE * 0.54,
                 height: SIZE * 0.62,
             })),
@@ -1294,5 +1379,184 @@ mod tests {
         assert_eq!(h.level, 0.5);
         h.tick(0.0425);
         assert_eq!(h.level, 1.);
+    }
+    #[test]
+    fn grid_of_targets_keeps_body_pill_and_stop_on_screen_and_off_target() {
+        let grid = [0, 20, 80, 250, 500, 750, 920, 980, 1000];
+        for (w, h_px) in [(1366, 768), (800, 600)] {
+            for &v in &grid {
+                for &u in &grid {
+                    let mut h = HudState::new(w, h_px);
+                    h.reduced_motion = false;
+                    h.gnome = false;
+                    h.update(ControlState::idle(0));
+                    h.update(ControlState {
+                        points: vec![[u, v]],
+                        ..event(1, "acting", "Double-click")
+                    });
+                    for _ in 0..16 {
+                        h.tick(0.016);
+                    }
+                    let [tx, ty] = h.tip();
+                    let s = h.sprite();
+                    assert_eq!((s.width, s.height), (SIZE, SIZE));
+                    let [u0, v0, u1, v1] = h.side.bounds();
+                    let body_left = s.x + SIZE * u0;
+                    let body_top = s.y + SIZE * v0;
+                    let body_right = s.x + SIZE * u1;
+                    let body_bottom = s.y + SIZE * v1;
+                    assert!(
+                        body_left >= -0.5 && body_right <= h.width + 0.5,
+                        "{w}x{h_px} [{u},{v}] {:?}: x=[{body_left},{body_right}]",
+                        h.side
+                    );
+                    // At the very top row of the screen (y < 7 px), up to ~6 px of the top
+                    // tail tip extends above y = 0 because the default BottomRight/BottomLeft
+                    // pose keeps TIP[1] = 0.195 unchanged.
+                    let top_allow = if ty < 7. { 6.5 } else { 0.5 };
+                    assert!(
+                        body_top >= -top_allow && body_bottom <= h.height + 0.5,
+                        "{w}x{h_px} [{u},{v}] {:?}: y=[{body_top},{body_bottom}]",
+                        h.side
+                    );
+                    for label_w in [55., 115.] {
+                        let pill = h.pill(label_w);
+                        assert!(
+                            pill.x >= 0.
+                                && pill.x + pill.width <= h.width
+                                && pill.y >= 0.
+                                && pill.y + pill.height <= h.height,
+                            "{w}x{h_px} [{u},{v}] pill off screen: {pill:?}"
+                        );
+                        let covers_target = (pill.x..=pill.x + pill.width).contains(&tx)
+                            && (pill.y..=pill.y + pill.height).contains(&ty);
+                        assert!(
+                            !covers_target,
+                            "{w}x{h_px} [{u},{v}] pill covers target: {pill:?}"
+                        );
+                        let overlaps_body = pill.x < body_right
+                            && pill.x + pill.width > body_left
+                            && pill.y < body_bottom
+                            && pill.y + pill.height > body_top;
+                        assert!(
+                            !overlaps_body,
+                            "{w}x{h_px} [{u},{v}] pill overlaps body: {pill:?}"
+                        );
+                        let stop = h.input_regions(pill).stop.unwrap();
+                        let r = stop.0;
+                        assert!(
+                            r.x >= 0.
+                                && r.x + r.width <= h.width
+                                && r.y >= 0.
+                                && r.y + r.height <= h.height
+                        );
+                        assert!(!stop.contains(tx, ty));
+                    }
+                    match (u, v) {
+                        (0, 0) | (500, 500) => assert_eq!(h.side, Side::BottomRight),
+                        (1000, 0) => assert_eq!(h.side, Side::BottomLeft),
+                        (0, 1000) => assert_eq!(h.side, Side::TopRight),
+                        (1000, 1000) => assert_eq!(h.side, Side::TopLeft),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn stays_on_current_side_for_nearby_targets_and_stable_during_actions() {
+        let mut h = HudState::new(1366, 768);
+        h.reduced_motion = false;
+        h.gnome = false;
+        h.update(ControlState::idle(0));
+
+        // Near right edge picks BottomLeft, then nearby interior target keeps BottomLeft.
+        h.update(ControlState {
+            points: vec![[990, 500]],
+            ..event(1, "acting", "Click")
+        });
+        assert_eq!(h.side, Side::BottomLeft);
+        h.tick(0.3);
+        h.update(ControlState {
+            points: vec![[920, 510]],
+            ..event(2, "acting", "Click")
+        });
+        assert_eq!(h.side, Side::BottomLeft);
+
+        // Moving to the left edge forces a flip to BottomRight.
+        h.update(ControlState {
+            points: vec![[20, 510]],
+            ..event(3, "acting", "Click")
+        });
+        assert_eq!(h.side, Side::BottomRight);
+
+        // Drag chooses one side upfront that fits both endpoints and never changes mid-drag.
+        h.update(ControlState {
+            points: vec![[980, 500], [980, 980]],
+            ..event(4, "acting", "Drag")
+        });
+        assert_eq!(h.side, Side::TopLeft);
+        for _ in 0..40 {
+            h.tick(0.016);
+            assert_eq!(h.side, Side::TopLeft);
+        }
+
+        // Freeze holds the chosen side and exact uniforms/sprite without changing.
+        h.update(ControlState {
+            points: vec![[1000, 500]],
+            ..event(5, "acting", "Click")
+        });
+        h.tick(0.05);
+        assert_eq!(h.side, Side::TopLeft);
+        h.update(ControlState {
+            freeze_epoch: 9,
+            ..event(6, "observing", "")
+        });
+        let frozen_side = h.side;
+        let frozen_uniforms = h.avatar.uniforms(104);
+        let frozen_sprite = h.sprite();
+        assert!(h.still() && !h.needs_redraw());
+        h.tick(25.);
+        assert_eq!(h.side, frozen_side);
+        assert_eq!(h.avatar.uniforms(104), frozen_uniforms);
+        assert_eq!(h.sprite(), frozen_sprite);
+
+        // Returning to rest resets side to BottomRight.
+        h.update(ControlState {
+            phase: "done".into(),
+            ..ControlState::idle(7)
+        });
+        assert_eq!(h.side, Side::BottomRight);
+
+        // Reduced motion uses the exact same sides and sprite boxes without turning animation.
+        for pt in [[0, 0], [1000, 0], [0, 1000], [1000, 1000], [500, 500]] {
+            let mut normal = HudState::new(1366, 768);
+            normal.reduced_motion = false;
+            normal.gnome = false;
+            normal.update(ControlState::idle(0));
+            normal.update(ControlState {
+                points: vec![pt],
+                ..event(1, "acting", "Click")
+            });
+            for _ in 0..40 {
+                normal.tick(0.016);
+            }
+
+            let mut reduced = HudState::new(1366, 768);
+            reduced.reduced_motion = true;
+            reduced.gnome = false;
+            reduced.update(ControlState::idle(0));
+            reduced.update(ControlState {
+                points: vec![pt],
+                ..event(1, "acting", "Click")
+            });
+            assert_eq!(reduced.side, normal.side);
+            assert_eq!(reduced.sprite(), normal.sprite());
+            assert!(
+                (reduced.avatar.uniforms(104).params[0] - normal.avatar.uniforms(104).params[0])
+                    .abs()
+                    < 0.01
+            );
+        }
     }
 }
