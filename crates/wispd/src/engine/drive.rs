@@ -120,6 +120,7 @@ fn find_entry(app: &str) -> Result<(String, String)> {
 enum Step {
     Wait,
     Move(u32, u32),
+    Mascot(u32, u32),
     Click(u32, u32, Button),
     Workspace(u8),
     Drag(u32, u32, u32, u32),
@@ -148,6 +149,7 @@ impl Step {
         Ok(match raw.split(' ').collect::<Vec<_>>().as_slice() {
             ["wait"] => Self::Wait,
             ["move", x, y] => Self::Move(point(x)?, point(y)?),
+            ["mascot", x, y] => Self::Mascot(point(x)?, point(y)?),
             [kind @ ("click" | "double" | "right" | "middle"), x, y] => Self::Click(
                 point(x)?,
                 point(y)?,
@@ -196,6 +198,7 @@ impl Step {
         match self {
             Self::Wait => "Waiting",
             Self::Move(..) => "Move",
+            Self::Mascot(..) => "Mascot",
             Self::Click(_, _, b) => match b {
                 Button::Left => "Click",
                 Button::Double => "Double-click",
@@ -215,7 +218,10 @@ impl Step {
     }
     fn points(&self) -> Vec<[u32; 2]> {
         match *self {
-            Self::Move(x, y) | Self::Click(x, y, _) | Self::Scroll(x, y, _) => vec![[x, y]],
+            Self::Move(x, y)
+            | Self::Mascot(x, y)
+            | Self::Click(x, y, _)
+            | Self::Scroll(x, y, _) => vec![[x, y]],
             Self::Drag(x, y, u, v) => vec![[x, y], [u, v]],
             _ => vec![],
         }
@@ -727,6 +733,38 @@ async fn type_text_checked<F: Future<Output = Option<u64>>>(
 }
 
 impl Engine {
+    async fn execute_mascot_step<F: Future<Output = Result<bool>>>(
+        &self,
+        raw: &str,
+        step: &Step,
+        epoch: u64,
+        indicator: &Controlling<'_>,
+        progress: &mut Progress,
+        recheck: impl FnOnce() -> F,
+    ) -> Result<()> {
+        ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
+        if self.hud_watchers.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return progress.record(raw, "rejected", "Mascot is not on screen");
+        }
+        let unchanged = self
+            .wait_for_pointer_arrival(
+                epoch,
+                || indicator.update("acting", progress.actions as u32 + 1, Some(step)),
+                recheck,
+            )
+            .await?;
+        ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
+        let seq = self.control.borrow().seq;
+        let (frame_epoch, frame_seq) = *self.hud_frozen.borrow();
+        if !unchanged {
+            progress.record(raw, "rejected", "Reassess the changed workspace")
+        } else if frame_epoch < seq || frame_seq < seq {
+            progress.record(raw, "rejected", "Mascot did not confirm arrival")
+        } else {
+            progress.record(raw, "changed", "Mascot moved to its new resting place")
+        }
+    }
+
     async fn dispatch_step(
         &self,
         step: &Step,
@@ -741,6 +779,8 @@ impl Engine {
             epoch,
         };
         match step {
+            // Mascot movement is announced and acknowledged separately, never desktop input.
+            Step::Mascot(..) => bail!("Unsupported desktop action"),
             Step::Wait => sleep(Duration::from_secs(1)).await,
             Step::Workspace(n) => {
                 permit().dispatch(|| Ok(()))?;
@@ -1216,6 +1256,27 @@ impl Engine {
             };
             let acting = Instant::now();
             progress.attempt(&step)?;
+            if matches!(step, Step::Mascot(..)) {
+                self.execute_mascot_step(raw, &step, epoch, indicator, progress, || {
+                    current.scene.recheck(&self.atspi)
+                })
+                .await?;
+                timing.act_ms += acting.elapsed().as_millis();
+                if progress.failures == 0 {
+                    // Keep the whole run ineligible for skill caching, including mixed batches.
+                    executed.push(raw.clone());
+                } else {
+                    *had_error = true;
+                }
+                self.freeze_hud_for_capture(epoch, number).await?;
+                let start = Instant::now();
+                *current = Observation::read(stream, &self.atspi).await?;
+                timing.observe_ms += start.elapsed().as_millis();
+                if progress.failures > 0 {
+                    break;
+                }
+                continue;
+            }
             let target = current.scene.id();
             if !self
                 .wait_for_pointer_arrival(
@@ -1366,6 +1427,234 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn mascot_coordinates_and_control_event_are_distinct_from_pointer_motion() {
+        for [x, y] in [[0, 0], [999, 0], [0, 999], [999, 999], [500, 500]] {
+            let step = Step::parse(&format!("mascot {x} {y}")).unwrap();
+            assert_eq!(step, Step::Mascot(x, y));
+            let (sender, receiver) = tokio::sync::watch::channel(ControlState {
+                active: true,
+                ..ControlState::idle(0)
+            });
+            let indicator = Controlling(&sender);
+            indicator.update("acting", 1, Some(&step));
+            let control = receiver.borrow();
+            assert_eq!(control.phase, "acting");
+            assert_eq!(control.action, "Mascot");
+            assert_eq!(control.points, [[x, y]]);
+        }
+        for raw in [
+            "mascot",
+            "mascot 0",
+            "mascot -1 0",
+            "mascot 0 -1",
+            "mascot 1000 0",
+            "mascot 0 1000",
+            "mascot 0.5 1",
+            "mascot 0 0 extra",
+        ] {
+            assert!(Step::parse(raw).is_err(), "{raw}");
+        }
+        assert_eq!(Step::parse("move 1 2").unwrap(), Step::Move(1, 2));
+    }
+
+    #[tokio::test]
+    async fn mascot_requires_a_hud_and_never_enters_desktop_dispatch_or_live_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        let indicator = Controlling(&engine.control);
+        let mut progress = Progress::default();
+        engine
+            .execute_mascot_step(
+                "mascot 0 999",
+                &Step::Mascot(0, 999),
+                0,
+                &indicator,
+                &mut progress,
+                || async { panic!("Headless mascot steps must not act") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(progress.history[0]["status"], "rejected");
+        assert_eq!(progress.history[0]["note"], "Mascot is not on screen");
+        assert_eq!(progress.actions, 0);
+        assert_ne!(engine.control.borrow().action, "Mascot");
+        let (mut pointer, mut keyboard) = (None, None);
+        assert!(
+            engine
+                .dispatch_step(
+                    &Step::Mascot(0, 999),
+                    0,
+                    None,
+                    None,
+                    &mut pointer,
+                    &mut keyboard,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute_live_tool_step(
+                    &focused_scene(),
+                    "mascot 0 999",
+                    0,
+                    &mut pointer,
+                    &mut keyboard,
+                )
+                .await
+                .is_err()
+        );
+        assert!(pointer.is_none() && keyboard.is_none());
+    }
+
+    #[tokio::test]
+    async fn mascot_waits_for_its_presented_frame_and_records_movement_without_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        engine.control.send_modify(|s| s.active = true);
+        let indicator = Controlling(&engine.control);
+        let mut progress = Progress::default();
+        let mut watcher = Box::pin(
+            engine.handle(wisp_protocol::Command::WatchControlJson { after_seq: Some(0) }),
+        );
+        assert!(watcher.as_mut().now_or_never().is_none());
+        let step = Step::Mascot(500, 999);
+        let mut moving = Box::pin(engine.execute_mascot_step(
+            "mascot 500 999",
+            &step,
+            0,
+            &indicator,
+            &mut progress,
+            || async { Ok(true) },
+        ));
+        assert!(moving.as_mut().now_or_never().is_none());
+        let announced: ControlState =
+            serde_json::from_str(&watcher.now_or_never().unwrap().unwrap()).unwrap();
+        assert_eq!(announced.action, "Mascot");
+        assert_eq!(announced.points, [[500, 999]]);
+        engine
+            .handle(wisp_protocol::Command::HudFrozen {
+                epoch: announced.seq,
+                seq: announced.seq,
+            })
+            .await
+            .unwrap();
+        moving.await.unwrap();
+        assert_eq!(progress.actions, 1);
+        assert_eq!(progress.failures, 0);
+        assert_eq!(progress.history[0]["status"], "changed");
+        assert_eq!(
+            progress.history[0]["note"],
+            "Mascot moved to its new resting place"
+        );
+    }
+
+    #[tokio::test]
+    async fn mascot_missing_ack_or_changed_scene_is_rejected() {
+        for acknowledge in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+            engine.control.send_modify(|s| s.active = true);
+            let indicator = Controlling(&engine.control);
+            let mut progress = Progress::default();
+            let mut watcher = Box::pin(
+                engine.handle(wisp_protocol::Command::WatchControlJson { after_seq: Some(0) }),
+            );
+            assert!(watcher.as_mut().now_or_never().is_none());
+            let step = Step::Mascot(100, 200);
+            let mut moving = Box::pin(engine.execute_mascot_step(
+                "mascot 100 200",
+                &step,
+                0,
+                &indicator,
+                &mut progress,
+                || async { Ok(!acknowledge) },
+            ));
+            assert!(moving.as_mut().now_or_never().is_none());
+            let seq = engine.control.borrow().seq;
+            if acknowledge {
+                engine
+                    .handle(wisp_protocol::Command::HudFrozen { epoch: seq, seq })
+                    .await
+                    .unwrap();
+            }
+            moving.await.unwrap();
+            assert_eq!(progress.history[0]["status"], "rejected");
+            assert_eq!(progress.actions, 0);
+            assert_eq!(
+                progress.history[0]["note"],
+                if acknowledge {
+                    "Reassess the changed workspace"
+                } else {
+                    "Mascot did not confirm arrival"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_before_or_during_mascot_arrival_prevents_success() {
+        for before in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+            engine.control.send_modify(|s| s.active = true);
+            let indicator = Controlling(&engine.control);
+            let mut progress = Progress::default();
+            if before {
+                engine.handle(wisp_protocol::Command::Stop).await.unwrap();
+            }
+            let seq = engine.control.borrow().seq;
+            let mut watcher = Box::pin(engine.handle(wisp_protocol::Command::WatchControlJson {
+                after_seq: Some(seq),
+            }));
+            assert!(watcher.as_mut().now_or_never().is_none());
+            let step = Step::Mascot(100, 200);
+            let mut moving = Box::pin(engine.execute_mascot_step(
+                "mascot 100 200",
+                &step,
+                0,
+                &indicator,
+                &mut progress,
+                || async { panic!("Stopped movement must not finish") },
+            ));
+            if !before {
+                assert!(moving.as_mut().now_or_never().is_none());
+                engine.handle(wisp_protocol::Command::Stop).await.unwrap();
+            }
+            assert!(moving.await.is_err());
+            assert_eq!(progress.actions, 0);
+            assert!(progress.history.is_empty());
+            assert_ne!(engine.control.borrow().action, "Mascot");
+        }
+    }
+
+    #[test]
+    fn mascot_only_and_mixed_workflows_are_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skills.json");
+        let mut cache = crate::skills::SkillCache::open(path.clone()).unwrap();
+        for commands in [
+            vec!["mascot 0 999".into()],
+            vec!["move 10 20".into(), "mascot 500 999".into()],
+        ] {
+            Step::batch(&commands).unwrap();
+            assert!(
+                cache
+                    .record("move Wisp near the bottom", None, &commands)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .match_goal("move Wisp near the bottom", None)
+                    .is_none()
+            );
+            assert!(!path.exists());
+        }
+    }
 
     #[tokio::test]
     async fn stop_invalidates_dispatch_while_keyboard_finish_is_pending() {
