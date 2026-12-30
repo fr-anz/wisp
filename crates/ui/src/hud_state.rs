@@ -147,7 +147,7 @@ struct Flight {
     end: Option<Point>,
     duration: f32,
     /// Clock slope at departure. Shortening P1 while increasing this preserves velocity
-    /// when a retarget close to an edge needs a tighter control polygon.
+    /// when a retarget close to an edge needs a tighter control polygon. Zero from rest.
     rate: f32,
     press: bool,
     twice: bool,
@@ -161,6 +161,10 @@ impl Flight {
         }
         let t = (self.elapsed / self.duration).max(0.);
         let a = 1. - t;
+        if self.rate == 0. {
+            // From rest: slow start, fast middle, soft landing.
+            return (t * t * (3. - 2. * t), 6. * t * a / self.duration);
+        }
         let decay = ((2. - self.rate) * t).exp();
         (
             (1. - a * a * decay).clamp(0., 1.),
@@ -827,29 +831,18 @@ impl HudState {
             }
         }
         // A positive handle keeps both the position and the velocity continuous.
-        let rate = if duration == 0. {
-            1.
+        let resting = velocity == [0.; 2] && tip_velocity == [0.; 2] && bounds_velocity == [0.; 4];
+        let rate = if duration == 0. || resting {
+            0.
         } else {
             duration / (3. * handle.max(0.000_001))
         };
         let control1 = std::array::from_fn(|i| start[i] + velocity[i] * handle);
         let tip1 = std::array::from_fn(|i| from_tip[i] + tip_velocity[i] * handle);
         let bounds1 = std::array::from_fn(|i| from_bounds[i] + bounds_velocity[i] * handle);
-        let arc = 72_f32.min(distance[0].abs() * 0.12);
-        let mut control2 = [
-            start_px[0] + distance[0] * 0.72,
-            start_px[1] + distance[1] * 0.72 - arc,
-        ];
-        for (i, value) in control2.iter_mut().enumerate() {
-            let min = (SIZE * (to_tip[i] - to_bounds[i]) - if i == 1 { 6.5 } else { 0. }).max(0.);
-            let max = (if i == 0 { self.width } else { self.height }
-                + SIZE * (to_tip[i] - to_bounds[i + 2]))
-                .min(if i == 0 { self.width } else { self.height });
-            *value = value.clamp(min.min(max), max);
-        }
         self.side = to_side;
         self.flight = Some(Flight {
-            path: [start, control1, self.normalized(control2), target],
+            path: [start, control1, target, target],
             tips: [from_tip, tip1, to_tip, to_tip],
             bounds: [from_bounds, bounds1, to_bounds, to_bounds],
             target,
@@ -1167,6 +1160,28 @@ mod tests {
         h.settle([0., 0.]);
         h.fly([1000., 1000.], None, false, Side::TopLeft);
         assert_eq!(h.flight.unwrap().duration, 0.450);
+    }
+
+    #[test]
+    fn flight_is_straight_with_a_slow_start_fast_middle_and_soft_landing() {
+        let mut h = hud();
+        h.settle([100., 200.]);
+        let start = h.tip();
+        h.fly([900., 800.], None, false, Side::BottomRight);
+        let f = h.flight.unwrap();
+        let end = h.pixels(f.target);
+        let covered = |part: f32| {
+            let point = h.location(Flight {
+                elapsed: f.duration * part,
+                ..f
+            });
+            let [x, y] = std::array::from_fn(|i| (point[i] - start[i]) / (end[i] - start[i]));
+            assert!((x - y).abs() < 0.001, "left the straight line: {x} {y}");
+            x
+        };
+        assert!(covered(0.25) < 0.08);
+        assert!((covered(0.5) - 0.5).abs() < 0.01);
+        assert!(covered(0.75) > 0.92);
     }
 
     #[test]
