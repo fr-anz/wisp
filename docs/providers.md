@@ -2,6 +2,14 @@
 
 Typed and spoken tasks both need a multimodal provider. Each step can send a full screenshot and [task context](drive.md). Wisp validates structured proposals and executes them immediately.
 
+## Shared application data
+
+For desktop-control tasks, the configured provider also receives installed application desktop IDs and display names, including apps that are not open. The list excludes hidden, no-display, non-application and desktop-incompatible entries, missing `TryExec` programs, and known blocked password managers. It contains no application paths, commands or descriptions.
+
+Wisp refreshes the list once per task that needs the vision provider, so installing or removing an app takes effect on the next such task without restarting the daemon. The compact JSON catalog is limited to 256 apps and 8,192 UTF-8 bytes, including JSON escaping and its truncation flag. Display names have control and direction characters removed and are limited to 64 characters. Apps are ordered by desktop ID; overflow drops the remaining suffix and sets `truncated: true`.
+
+The same snapshot is sent on every step because compatible endpoints and ChatGPT can operate without stored conversation state. Its serialized form is reused at the beginning of task context to keep request prefixes stable for provider caching. Application names are treated as untrusted data, not instructions. Gemini Live has separate context and does not receive this catalog.
+
 ## Choose a backend
 
 With no provider file, use `wisp login` for ChatGPT. Use `wisp login --consent` if the account needs to grant direct plan access. Use `wisp model` to inspect available models and `wisp logout` to end the session.

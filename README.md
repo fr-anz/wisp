@@ -15,7 +15,7 @@ Wisp ships as a **single pure-Rust executable**. It provides settings (`wisp` or
 The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**; when idle, right-click the mascot for **Close mascot**.
 
 > [!WARNING]
-> **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
+> **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata, accessibility data and a bounded list of installed app IDs and names to your provider. Close private content, silence notifications and supervise the task.
 >
 > Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. If the AT-SPI worker fails, Wisp stops desktop control. Run `wisp doctor` to check access to the accessibility bus. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
 
