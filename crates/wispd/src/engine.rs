@@ -94,8 +94,8 @@ pub struct Engine {
 }
 
 const HUD_FREEZE_TIMEOUT: Duration = Duration::from_millis(80);
-/// The mascot's longest flight takes 450 ms. The rest covers presenting its last frame.
-const HUD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(550);
+/// The mascot's longest flight takes 700 ms. The rest covers presenting its last frame.
+const HUD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(800);
 
 struct HudWatcher<'a>(&'a AtomicUsize);
 

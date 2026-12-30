@@ -788,9 +788,9 @@ impl HudState {
         {
             0.
         } else {
-            // 160 ms minimum, saturating at 450 ms by 80% of the screen diagonal.
+            // 160 ms minimum, saturating at 700 ms by 80% of the screen diagonal.
             0.160
-                + 0.290
+                + 0.540
                     * (distance[0].hypot(distance[1]) / (0.8 * self.width.hypot(self.height)))
                         .min(1.)
                         .sqrt()
@@ -1132,7 +1132,7 @@ mod tests {
             h.position = h.rest;
             h.fly([x, 500.], None, false, Side::BottomLeft);
             let f = h.flight.unwrap();
-            assert!((0.160..=0.450).contains(&f.duration));
+            assert!((0.160..=0.700).contains(&f.duration));
             assert!(f.duration >= previous);
             previous = f.duration;
             assert_eq!(h.velocity(f), [0.; 2]);
@@ -1159,7 +1159,7 @@ mod tests {
         }
         h.settle([0., 0.]);
         h.fly([1000., 1000.], None, false, Side::TopLeft);
-        assert_eq!(h.flight.unwrap().duration, 0.450);
+        assert!((h.flight.unwrap().duration - 0.700).abs() < 0.001);
     }
 
     #[test]
@@ -1317,7 +1317,7 @@ mod tests {
             }
             assert_eq!(h.tip(), point);
             assert!(h.gliding());
-            h.tick(0.451);
+            h.tick(0.701);
             assert_eq!(h.tip(), h.pixels(h.rest));
             h.settle([500., 500.]);
             assert_eq!(h.tip(), [500., 500.]);
@@ -1361,7 +1361,7 @@ mod tests {
                 ..event(1, "acting", "Move")
             });
             if home {
-                h.tick(0.451);
+                h.tick(0.701);
                 h.update(ControlState::idle(2));
             }
             h.tick(0.050);
@@ -1384,7 +1384,7 @@ mod tests {
             assert!(!h.needs_redraw());
             h.update(event(5, "thinking", ""));
             assert_eq!(h.tip(), point);
-            h.tick(0.451);
+            h.tick(0.701);
             assert!(!h.gliding());
         }
     }
@@ -1957,7 +1957,7 @@ mod tests {
                 points: vec![pt],
                 ..event(1, "acting", "Click")
             });
-            for _ in 0..40 {
+            for _ in 0..50 {
                 normal.tick(0.016);
             }
 
