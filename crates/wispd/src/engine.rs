@@ -94,6 +94,8 @@ pub struct Engine {
 }
 
 const HUD_FREEZE_TIMEOUT: Duration = Duration::from_millis(80);
+/// The mascot's longest flight takes 450 ms. The rest covers presenting its last frame.
+const HUD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(550);
 
 struct HudWatcher<'a>(&'a AtomicUsize);
 
@@ -293,6 +295,31 @@ impl Engine {
         self.wait_for_hud_frame(request, cancel).await
     }
 
+    /// Publish before waiting, remembering HUD subscribers before waking their long polls.
+    /// Only a scene read after arrival may authorize pointer input.
+    async fn wait_for_pointer_arrival<F: Future<Output = Result<bool>>>(
+        &self,
+        epoch: u64,
+        announce: impl FnOnce(),
+        recheck: impl FnOnce() -> F,
+    ) -> Result<bool> {
+        let cancel = self.cancel.subscribe();
+        let request = {
+            let state = self.state.lock().unwrap();
+            ensure!(state.epoch == epoch, "Cancelled");
+            let connected = self.hud_watchers.load(Ordering::Relaxed) != 0;
+            announce();
+            let control = self.control.borrow();
+            if control.phase != "acting" || control.points.is_empty() {
+                return Ok(true);
+            }
+            connected.then_some((control.seq, control.seq))
+        };
+        self.wait_for_hud_frame(request, cancel).await?;
+        ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
+        recheck().await
+    }
+
     async fn wait_for_hud_frame(
         &self,
         request: Option<(u64, u64)>,
@@ -301,11 +328,23 @@ impl Engine {
         let Some((freeze_epoch, seq)) = request else {
             return Ok(());
         };
+        let limit = {
+            let control = self.control.borrow();
+            if control.seq == seq
+                && control.freeze_epoch == 0
+                && control.phase == "acting"
+                && !control.points.is_empty()
+            {
+                HUD_ARRIVAL_TIMEOUT
+            } else {
+                HUD_FREEZE_TIMEOUT
+            }
+        };
         let mut frozen = self.hud_frozen.subscribe();
         tokio::select! {
             biased;
             _ = cancel.changed() => bail!("Cancelled"),
-            _ = tokio::time::timeout(HUD_FREEZE_TIMEOUT,
+            _ = tokio::time::timeout(limit,
                 frozen.wait_for(|&(e, s)| e >= freeze_epoch && s >= seq)) => Ok(()),
         }
     }
@@ -926,6 +965,239 @@ mod hud_tests {
         assert!(poll.as_mut().now_or_never().is_none());
         assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 1);
         poll
+    }
+
+    fn pointer(engine: &Engine, action: &str) {
+        engine.control.send_modify(|s| {
+            s.seq += 1;
+            s.active = true;
+            s.freeze_epoch = 0;
+            s.phase = "acting".into();
+            s.action = action.into();
+            s.points = if action == "Drag" {
+                vec![[100, 200], [700, 800]]
+            } else {
+                vec![[100, 200]]
+            };
+        });
+    }
+
+    #[tokio::test]
+    async fn pointer_actions_wait_for_arrival_then_recheck_but_other_actions_do_not() -> Result<()>
+    {
+        use std::cell::Cell;
+        let (_dir, engine) = setup()?;
+        let checks = Cell::new(0);
+        for action in [
+            "Move",
+            "Click",
+            "Double-click",
+            "Right-click",
+            "Middle-click",
+            "Drag",
+            "Scroll",
+        ] {
+            let watcher = watch(&engine);
+            pointer(&engine, action);
+            let mut pending = Box::pin(engine.wait_for_pointer_arrival(
+                0,
+                || {},
+                || async {
+                    checks.set(checks.get() + 1);
+                    Ok(true)
+                },
+            ));
+            assert!(pending.as_mut().now_or_never().is_none(), "{action}");
+            let before = checks.get();
+            let control: ControlState = serde_json::from_str(&watcher.now_or_never().unwrap()?)?;
+            engine
+                .handle(Command::HudFrozen {
+                    epoch: control.seq,
+                    seq: control.seq,
+                })
+                .await?;
+            assert!(pending.now_or_never().unwrap()?);
+            assert_eq!(checks.get(), before + 1);
+        }
+        for action in ["Type", "Key", "Launch", "Focus", "Workspace", "Wait"] {
+            let _watcher = watch(&engine);
+            engine.control.send_modify(|s| {
+                s.seq += 1;
+                s.phase = if action == "Wait" {
+                    "waiting"
+                } else {
+                    "acting"
+                }
+                .into();
+                s.action = action.into();
+                s.points.clear();
+            });
+            assert!(
+                engine
+                    .wait_for_pointer_arrival(
+                        0,
+                        || {},
+                        || async {
+                            panic!("Non-pointer steps must not add a HUD wait or a scene read");
+                        }
+                    )
+                    .now_or_never()
+                    .unwrap()?
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arrival_keeps_its_subscriber_snapshot_when_announcement_finishes_a_long_poll()
+    -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let mut watcher = Some(watch(&engine));
+        let mut pending = Box::pin(engine.wait_for_pointer_arrival(
+            0,
+            || {
+                pointer(&engine, "Click");
+                watcher.take().unwrap().now_or_never().unwrap().unwrap();
+                assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 0);
+            },
+            || async { Ok(true) },
+        ));
+        assert!(pending.as_mut().now_or_never().is_none());
+        let seq = engine.control.borrow().seq;
+        engine
+            .handle(Command::HudFrozen { epoch: seq, seq })
+            .await?;
+        assert!(pending.now_or_never().unwrap()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn headless_pointer_arrival_rechecks_without_yielding() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        drop(watch(&engine));
+        pointer(&engine, "Click");
+        assert!(
+            engine
+                .wait_for_pointer_arrival(0, || {}, || async { Ok(true) })
+                .now_or_never()
+                .unwrap()?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn silent_and_killed_hud_pointer_waits_have_a_fixed_deadline() -> Result<()> {
+        for killed in [false, true] {
+            let (_dir, engine) = setup()?;
+            let mut watcher = Some(watch(&engine));
+            pointer(&engine, "Click");
+            let start = Instant::now();
+            let mut pending =
+                Box::pin(engine.wait_for_pointer_arrival(0, || {}, || async { Ok(true) }));
+            assert!(pending.as_mut().now_or_never().is_none());
+            if killed {
+                drop(watcher.take());
+            }
+            assert!(tokio::time::timeout(Duration::from_secs(1), pending).await??);
+            drop(watcher);
+            assert!(start.elapsed() >= HUD_ARRIVAL_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_during_arrival_prevents_input_even_when_ack_is_ready() -> Result<()> {
+        use std::cell::Cell;
+        for acknowledge in [false, true] {
+            let (_dir, engine) = setup()?;
+            let _watcher = watch(&engine);
+            pointer(&engine, "Click");
+            let seq = engine.control.borrow().seq;
+            let inputs = Cell::new(0);
+            let mut action = Box::pin(async {
+                if engine
+                    .wait_for_pointer_arrival(0, || {}, || async { Ok(true) })
+                    .await?
+                {
+                    Permit {
+                        state: &engine.state,
+                        epoch: 0,
+                    }
+                    .dispatch(|| {
+                        inputs.set(inputs.get() + 1);
+                        Ok(())
+                    })?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            assert!(action.as_mut().now_or_never().is_none());
+            engine.handle(Command::Stop).await?;
+            if acknowledge {
+                engine
+                    .handle(Command::HudFrozen { epoch: seq, seq })
+                    .await?;
+            }
+            assert_eq!(
+                action.now_or_never().unwrap().unwrap_err().to_string(),
+                "Cancelled"
+            );
+            assert_eq!(inputs.get(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scene_change_or_sensitive_field_during_arrival_prevents_input() -> Result<()> {
+        use std::cell::Cell;
+        for sensitive in [false, true] {
+            let (_dir, engine) = setup()?;
+            let _watcher = watch(&engine);
+            pointer(&engine, "Click");
+            let seq = engine.control.borrow().seq;
+            let changed = Cell::new(false);
+            let inputs = Cell::new(0);
+            let mut action = Box::pin(async {
+                if engine
+                    .wait_for_pointer_arrival(
+                        0,
+                        || {},
+                        || async {
+                            if sensitive && changed.get() {
+                                bail!("Close sensitive fields before desktop control");
+                            }
+                            Ok(!changed.get())
+                        },
+                    )
+                    .await?
+                {
+                    Permit {
+                        state: &engine.state,
+                        epoch: 0,
+                    }
+                    .dispatch(|| {
+                        inputs.set(inputs.get() + 1);
+                        Ok(())
+                    })?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            assert!(action.as_mut().now_or_never().is_none());
+            changed.set(true);
+            engine
+                .handle(Command::HudFrozen { epoch: seq, seq })
+                .await?;
+            let result = action.now_or_never().unwrap();
+            if sensitive {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Close sensitive fields before desktop control"
+                );
+            } else {
+                result?;
+            }
+            assert_eq!(inputs.get(), 0);
+        }
+        Ok(())
     }
 
     #[tokio::test]
