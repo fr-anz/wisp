@@ -98,6 +98,30 @@ class RetryBehaviorTests(unittest.TestCase):
         self.assertEqual(attempts[0], 3)
         self.assertEqual(sleeps, [10.0, 15.0])
 
+    def test_no_retry_when_delay_uses_remaining_budget(self) -> None:
+        clock = [0.0]
+        attempts: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        def fake_create() -> str:
+            attempts.append(clock[0])
+            if len(attempts) == 1:
+                raise RuntimeError("Total memory limit exceeded. Maximum allowed: 10GiB.")
+            clock[0] += 30
+            return "sandbox-ok"
+
+        with self.assertRaisesRegex(SystemExit, "Timed out after 5s"):
+            ci_daytona.create_sandbox_with_retry(
+                fake_create,
+                wait_timeout=5.0,
+                monotonic=lambda: clock[0],
+                sleep=fake_sleep,
+                jitter=lambda: 0.0,
+            )
+        self.assertEqual(attempts, [0.0])
+
     def test_fails_fast_on_non_capacity_error(self) -> None:
         sleeps: list[float] = []
 

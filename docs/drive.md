@@ -29,7 +29,7 @@ The daemon keeps up to eight recent turns in memory, including short goals, summ
 
 ## Execution and limits
 
-Wisp observes the desktop, requests one step, validates the proposal, executes it and observes the result. The model sees coordinate marks and a ring at the previous click on its copy of the screenshot. A `submit TEXT` proposal types one line (up to 512 bytes) and presses Return without another observation. Animations and window changes do not invalidate a screenshot. A keyboard proposal aimed at a different focused window goes back to the model for reassessment. Pointer motion can move focus. The model may act on outdated coordinates, so supervise tasks and stop if the target changes unexpectedly.
+Wisp observes the desktop and can execute a proposal containing one to six actions. Before each action it checks cancellation and the action limit, rechecks the workspace, windows, output and accessibility safety, and validates the action. A changed scene causes reassessment. Between actions, intermediate key, type, submit and move actions defer screenshot capture; Wisp captures after the next other action or the last action in the batch. A rejected action triggers a fresh observation and ends the batch. The model sees coordinate marks and a ring at the previous click on its copy of the screenshot. A `submit TEXT` action types one line (up to 512 bytes) and presses Return without another observation between typing and Return. Pointer motion can move focus. The model may act on outdated coordinates, so supervise tasks and stop if the target changes unexpectedly.
 
 The loop allows 25 proposals, four unsuccessful attempts and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
 
