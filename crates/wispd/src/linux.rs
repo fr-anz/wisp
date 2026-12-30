@@ -47,9 +47,6 @@ pub(crate) async fn query(program: &str, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
-pub async fn focus_id() -> Option<u64> {
-    desktop::focus_id().await
-}
 pub(crate) fn application(name: &str) -> Result<&'static [&'static str]> {
     Ok(match name {
         "calculator" => &[

@@ -126,10 +126,31 @@ impl Drop for Mic {
     }
 }
 
+pub struct Focus {
+    pub id: u64,
+    pub app_id: String,
+}
+
+impl Focus {
+    async fn capture() -> Option<Self> {
+        Self::from_windows(crate::linux::desktop::snapshot().await.ok()?.windows)
+    }
+
+    fn from_windows(windows: Vec<crate::linux::desktop::Window>) -> Option<Self> {
+        windows
+            .into_iter()
+            .find(|window| window.is_focused)
+            .map(|window| Self {
+                id: window.id,
+                app_id: window.app_id,
+            })
+    }
+}
+
 pub struct Recording {
     onset: Option<oneshot::Receiver<()>>,
     release: Option<oneshot::Sender<()>>,
-    worker: JoinHandle<Result<(Vec<u8>, Option<u64>)>>,
+    worker: JoinHandle<Result<(Vec<u8>, Option<Focus>)>>,
     recognizer: Recognizer,
 }
 
@@ -167,7 +188,7 @@ impl Recording {
                 drop(mic);
                 result
             };
-            let (audio, focus) = tokio::join!(capture, crate::linux::focus_id());
+            let (audio, focus) = tokio::join!(capture, Focus::capture());
             Ok((audio?, focus))
         });
         Self {
@@ -189,11 +210,11 @@ impl Recording {
         self.worker.is_finished()
     }
 
-    pub async fn finish(mut self) -> Result<(String, Option<u64>)> {
+    pub async fn finish(mut self) -> Result<(String, Option<Focus>)> {
         let _ = self.release.take().unwrap().send(());
         self.transcribe(|| {}).await
     }
-    pub async fn transcribe(mut self, ready: impl FnOnce()) -> Result<(String, Option<u64>)> {
+    pub async fn transcribe(mut self, ready: impl FnOnce()) -> Result<(String, Option<Focus>)> {
         let (samples, focus) = (&mut self.worker).await??;
         ready();
         let (model, vad) = match &self.recognizer {
@@ -595,6 +616,32 @@ fn wav_header(n: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_focus_captures_only_the_focused_window_identity() {
+        let settings = crate::linux::desktop::Window {
+            id: 7,
+            pid: 6,
+            app_id: "dev.wisp.App".into(),
+            title: "Wisp".into(),
+            is_focused: false,
+            workspace_id: 1,
+            layout: serde_json::Value::Null,
+        };
+        let mut target = settings.clone();
+        target.id = 9;
+        target.app_id = "kitty".into();
+        target.is_focused = true;
+        let focus = Focus::from_windows(vec![settings.clone(), target]).unwrap();
+        assert_eq!(focus.id, 9);
+        assert_eq!(focus.app_id, "kitty");
+        assert!(Focus::from_windows(vec![settings.clone()]).is_none());
+        let mut settings = settings;
+        settings.is_focused = true;
+        let focus = Focus::from_windows(vec![settings]).unwrap();
+        assert_eq!(focus.id, 7);
+        assert_eq!(focus.app_id, "dev.wisp.App");
+    }
 
     #[test]
     fn backend_selection() {

@@ -761,7 +761,7 @@ impl Engine {
                     }
                 }),
             );
-            let (text, _) = tokio::select! {
+            let transcript = tokio::select! {
                 biased;
                 res = transcribe => res.context("Transcription timed out")??,
                 _ = async {
@@ -769,7 +769,7 @@ impl Engine {
                     std::future::pending::<()>().await;
                 } => unreachable!(),
             };
-            return self.spoken(text, epoch).await;
+            return self.spoken(transcript, epoch).await;
         }
         let recording = {
             let mut state = self.state.lock().unwrap();
@@ -796,16 +796,16 @@ impl Engine {
             }
         };
         if let Some(recording) = recording {
-            let (text, _) = tokio::time::timeout(Duration::from_secs(45), recording.finish())
+            let transcript = tokio::time::timeout(Duration::from_secs(45), recording.finish())
                 .await
                 .context("Transcription timed out")??;
-            return self.spoken(text, epoch).await;
+            return self.spoken(transcript, epoch).await;
         }
         if delay_secs > 0 {
             tokio::time::sleep(Duration::from_secs(delay_secs.into())).await;
         }
         match command {
-            Command::Drive { goal } => self.drive(&goal, epoch).await,
+            Command::Drive { goal } => self.drive(&goal, epoch, None).await,
             Command::LiveDuplex => self.live_duplex(epoch, None).await,
             Command::LiveDuplexAt { origin } => self.live_duplex(epoch, Some(&origin)).await,
             Command::Login { consent } => self.provider.lock().await.login(consent).await,
@@ -829,7 +829,11 @@ impl Engine {
             _ => unreachable!("handled before running task"),
         }
     }
-    async fn spoken(&self, text: String, epoch: u64) -> Result<String> {
+    async fn spoken(
+        &self,
+        (text, focus): (String, Option<voice::Focus>),
+        epoch: u64,
+    ) -> Result<String> {
         let heard = format!("Heard: {text}");
         {
             let state = self.state.lock().unwrap();
@@ -853,7 +857,10 @@ impl Engine {
         } else {
             text
         };
-        let outcome = self.drive(&text, epoch).await.context(heard.clone())?;
+        let outcome = self
+            .drive(&text, epoch, focus.as_ref())
+            .await
+            .context(heard.clone())?;
         Ok(format!("{heard}\n{outcome}"))
     }
 }
