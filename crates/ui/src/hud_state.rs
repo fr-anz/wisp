@@ -204,6 +204,7 @@ struct Grip {
     last: Point,
     age: f32,
     lean: Point,
+    overrides_mascot: bool,
 }
 pub struct HudState {
     pub avatar: Avatar,
@@ -490,7 +491,7 @@ impl HudState {
                 "Double-click" => "Double-clicking",
                 "Right-click" => "Right-clicking",
                 "Middle-click" => "Middle-clicking",
-                "Move" => "Moving",
+                "Move" | "Mascot" => "Moving",
                 "Drag" => "Dragging",
                 "Scroll" => "Scrolling",
                 "Type" | "Key" => "Typing",
@@ -683,6 +684,7 @@ impl HudState {
         match self.action() {
             "Launch" => Launch,
             "Scroll" => Scroll,
+            "Mascot" => Hold,
             "" => match self.control.phase.as_str() {
                 "transcribing" => Transcribing,
                 "thinking" => Thinking,
@@ -796,6 +798,7 @@ impl HudState {
                         .sqrt()
         };
         let to_bounds = to_side.bounds();
+        let top_allow = if target == self.rest { 0. } else { 6.5 };
         let start_px = self.pixels(start);
         let velocity_px = self.pixels(velocity);
         // Each body edge is affine in fingertip, tip offset and silhouette bound.
@@ -807,7 +810,7 @@ impl HudState {
             let edge = start_px[axis] + SIZE * (from_bounds[i] - from_tip[axis]);
             let speed = velocity_px[axis] + SIZE * (bounds_velocity[i] - tip_velocity[axis]);
             let limit = if i < 2 {
-                if axis == 1 { -6.5 } else { 0. }
+                if axis == 1 { -top_allow } else { 0. }
             } else if axis == 0 {
                 self.width
             } else {
@@ -864,17 +867,22 @@ impl HudState {
             self.trail.push(self.tip())
         }
     }
-    pub fn settle(&mut self, rest: Point) {
+    fn resting_point(&self, rest: Point) -> Point {
         let tip = Side::BottomRight.tip();
         let bounds = Side::BottomRight.bounds();
         let mut rest = self.pixels(rest);
         if self.width > 1. && self.height > 1. {
             for (i, value) in rest.iter_mut().enumerate() {
                 let edge = if i == 0 { self.width } else { self.height };
-                *value = value.clamp(0., (edge - SIZE * (bounds[i + 2] - tip[i])).max(0.));
+                let min = (SIZE * (tip[i] - bounds[i])).max(0.);
+                let max = (edge - SIZE * (bounds[i + 2] - tip[i])).max(0.);
+                *value = value.clamp(min.min(max), max);
             }
         }
-        let rest = self.normalized(rest);
+        self.normalized(rest)
+    }
+    pub fn settle(&mut self, rest: Point) {
+        let rest = self.resting_point(rest);
         self.rest = rest;
         self.position = rest;
         self.side = Side::BottomRight;
@@ -917,19 +925,32 @@ impl HudState {
         if self.show_heard && new_heard && self.control.phase != "listening" {
             self.remember_heard();
         }
+        let mascot = self.control.active && self.action() == "Mascot";
+        if mascot && let Some(grip) = &mut self.grip {
+            grip.overrides_mascot = true;
+        }
         if self.finished() {
             self.dismiss = 5.5;
-            self.fly(self.rest, None, false, Side::BottomRight)
-        } else if self.control.phase == "acting" && !self.control.points.is_empty() {
-            let point = |p: [u32; 2]| p.map(|x| x as f32);
-            let target = point(self.control.points[0]);
-            let end = self.control.points.get(1).copied().map(point);
-            let side = self.choose_side(target, end);
-            self.fly(target, end, self.action() != "Move", side)
-        } else if matches!(self.control.phase.as_str(), "idle" | "listening")
-            && self.position != self.rest
-        {
-            self.fly(self.rest, None, false, Side::BottomRight)
+        }
+        if !self.drag_overrides_mascot() {
+            if self.finished() {
+                self.fly(self.rest, None, false, Side::BottomRight)
+            } else if self.control.phase == "acting" && !self.control.points.is_empty() {
+                let point = |p: [u32; 2]| p.map(|x| x as f32);
+                let target = point(self.control.points[0]);
+                if mascot {
+                    self.rest = self.resting_point(target);
+                    self.fly(self.rest, None, false, Side::BottomRight)
+                } else {
+                    let end = self.control.points.get(1).copied().map(point);
+                    let side = self.choose_side(target, end);
+                    self.fly(target, end, self.action() != "Move", side)
+                }
+            } else if matches!(self.control.phase.as_str(), "idle" | "listening")
+                && self.position != self.rest
+            {
+                self.fly(self.rest, None, false, Side::BottomRight)
+            }
         }
         self.tick(0.);
     }
@@ -944,6 +965,7 @@ impl HudState {
             last,
             age: 0.,
             lean: [0.; 2],
+            overrides_mascot: false,
         });
         self.tick(0.);
         true
@@ -964,6 +986,9 @@ impl HudState {
         self.avatar.step(self.motion(), 0.);
         Some(self.rest)
     }
+    fn drag_overrides_mascot(&self) -> bool {
+        self.grip.as_ref().is_some_and(|g| g.overrides_mascot) && !self.recording()
+    }
     pub fn tick(&mut self, dt: f32) {
         let dt = dt.max(0.);
         // Captures omit the transcript entirely. Pause its reading allowance while hidden.
@@ -975,7 +1000,7 @@ impl HudState {
             // must neither snap to the destination nor advance between compared frames.
             return;
         }
-        if !self.grip_ready() {
+        if !self.grip_ready() && !self.drag_overrides_mascot() {
             self.end_drag();
         }
         if !self.busy() {
@@ -1122,6 +1147,166 @@ mod tests {
             ..ControlState::idle(seq)
         }
     }
+    #[test]
+    fn mascot_home_survives_task_pointer_targets_and_saved_position_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mascot-position");
+        let mut h = hud();
+        let initial = h.tip();
+        h.update(ControlState {
+            points: vec![[200, 700]],
+            ..event(1, "acting", "Mascot")
+        });
+        assert_eq!(h.tip(), initial);
+        assert_eq!(h.rest, [200., 700.]);
+        assert!(h.gliding());
+        assert_eq!(h.frame_requested(), None);
+        h.tick(0.701);
+        assert_eq!(h.tip(), [200., 700.]);
+        assert_eq!(h.frame_requested(), Some((1, 1)));
+        assert_eq!(h.side, Side::BottomRight);
+        assert_eq!(h.heading(), Direction::Rest);
+        assert_eq!(h.pose(), Pose::Hold);
+        assert!(!h.motion().pointing);
+        assert!(h.ripple().is_none() && h.arrow().is_none());
+        save_position(&path, h.rest).unwrap();
+        h.update(ControlState {
+            phase: "done".into(),
+            ..ControlState::idle(2)
+        });
+        h.tick(6.);
+        assert_eq!(h.tip(), [200., 700.]);
+        h.update(ControlState {
+            points: vec![[900, 100]],
+            ..event(3, "acting", "Click")
+        });
+        h.tick(1.);
+        assert_eq!(h.tip(), [900., 100.]);
+        h.update(ControlState::idle(4));
+        h.tick(0.701);
+        assert_eq!(h.tip(), [200., 700.]);
+        let mut restarted = hud();
+        restarted.settle(load_position(&path).unwrap());
+        assert_eq!(restarted.rest, h.rest);
+        assert_eq!(restarted.tip(), h.tip());
+        assert!(restarted.begin_drag(200., 700.));
+        restarted.drag_to(300., 400.);
+        assert_eq!(restarted.end_drag(), Some([300., 400.]));
+    }
+
+    #[test]
+    fn mascot_repeated_sequence_never_restarts_flight_or_reapplies_home() {
+        let mut h = hud();
+        let moving = ControlState {
+            points: vec![[300, 400]],
+            ..event(1, "acting", "Mascot")
+        };
+        h.update(moving.clone());
+        h.tick(0.1);
+        let elapsed = h.flight.unwrap().elapsed;
+        let tip = h.tip();
+        h.update(moving.clone());
+        assert_eq!(h.flight.unwrap().elapsed, elapsed);
+        assert_eq!(h.tip(), tip);
+        h.tick(1.);
+        h.update(moving);
+        assert_eq!(h.rest, [300., 400.]);
+        assert_eq!(h.tip(), [300., 400.]);
+        assert!(h.flight.is_none());
+    }
+
+    #[test]
+    fn active_drag_wins_over_mascot_then_the_next_drag_still_works() {
+        let mut h = hud();
+        h.settle([400., 500.]);
+        assert!(h.begin_drag(400., 500.));
+        h.drag_to(450., 550.);
+        let moving = ControlState {
+            points: vec![[0, 999]],
+            ..event(1, "acting", "Mascot")
+        };
+        h.update(moving.clone());
+        assert!(h.held());
+        assert_eq!(h.rest, [450., 550.]);
+        assert!(h.flight.is_none());
+        h.drag_to(550., 650.);
+        h.update(moving.clone());
+        assert!(h.held());
+        assert_eq!(h.end_drag(), Some([550., 650.]));
+        h.update(moving);
+        assert_eq!(h.rest, [550., 650.]);
+        assert!(h.flight.is_none());
+        h.update(event(2, "thinking", ""));
+        h.update(ControlState::idle(3));
+        assert!(h.begin_drag(550., 650.));
+        h.drag_to(600., 700.);
+        assert_eq!(h.end_drag(), Some([600., 700.]));
+    }
+
+    #[test]
+    fn mascot_corners_edges_and_reduced_motion_keep_body_bubble_and_stop_visible() {
+        for [width, height] in [[800, 600], [1366, 768]] {
+            for reduced_motion in [false, true] {
+                for y in [0, 500, 999] {
+                    for x in [0, 500, 999] {
+                        let mut h = HudState::new(width, height);
+                        h.reduced_motion = reduced_motion;
+                        h.gnome = false;
+                        h.update(ControlState::idle(0));
+                        h.update(ControlState {
+                            points: vec![[x, y]],
+                            ..event(1, "acting", "Mascot")
+                        });
+                        if reduced_motion {
+                            assert!(h.flight.is_none());
+                            assert_eq!(h.tip(), h.pixels(h.rest));
+                            assert_eq!(h.frame_requested(), Some((1, 1)));
+                        } else if let Some(flight) = h.flight {
+                            // A corner can already be his home, and then he does not fly.
+                            assert_eq!(h.frame_requested(), None);
+                            for frame in 0..=60 {
+                                let flight = Flight {
+                                    elapsed: flight.duration * frame as f32 / 60.,
+                                    ..flight
+                                };
+                                let t = flight.timing().0;
+                                let point = h.location(flight);
+                                let tip = bezier(flight.tips, t);
+                                let bounds = bezier(flight.bounds, t);
+                                let edges: [f32; 4] = std::array::from_fn(|i| {
+                                    point[i % 2] + SIZE * (bounds[i] - tip[i % 2])
+                                });
+                                assert!(edges[0] >= -0.001 && edges[1] >= -0.001);
+                                assert!(edges[2] <= h.width + 0.001);
+                                assert!(edges[3] <= h.height + 0.001);
+                            }
+                            h.tick(0.701);
+                        }
+                        let sprite = h.sprite();
+                        let [left, top, right, bottom] = Side::BottomRight.bounds();
+                        assert!(sprite.x + SIZE * left >= -0.001);
+                        assert!(sprite.y + SIZE * top >= -0.001);
+                        assert!(sprite.x + SIZE * right <= h.width + 0.001);
+                        assert!(sprite.y + SIZE * bottom <= h.height + 0.001);
+                        for label in [55., 115., 160.] {
+                            let pill = h.pill(label);
+                            let stop = h.input_regions(pill).stop.unwrap().0;
+                            for rect in [pill, stop] {
+                                assert!(rect.x >= 0. && rect.y >= 0.);
+                                assert!(rect.x + rect.width <= h.width);
+                                assert!(rect.y + rect.height <= h.height);
+                            }
+                        }
+                        assert_eq!(h.side, Side::BottomRight);
+                        assert_eq!(h.pose(), Pose::Hold);
+                        assert!(!h.motion().pointing);
+                        assert!(h.ripple().is_none());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn flight_duration_scales_and_starts_and_stops_at_rest() {
         let mut h = hud();

@@ -408,7 +408,11 @@ impl Window {
         match event {
             Update::Control(state) => {
                 if let Some(state) = state {
-                    self.hud.update(state)
+                    let rest = self.hud.rest;
+                    self.hud.update(state);
+                    if self.hud.action() == "Mascot" && self.hud.rest != rest {
+                        self.save_home();
+                    }
                 } else {
                     self.hud.disconnect()
                 }
@@ -471,12 +475,15 @@ impl Window {
             self.dirty = true;
         }
     }
+    fn save_home(&self) {
+        if let Err(e) = self.hud.save_home() {
+            eprintln!("Wisp mascot position: {e}")
+        }
+    }
     fn release(&mut self) {
         if self.hud.end_drag().is_some() {
             self.dirty = true;
-            if let Err(e) = self.hud.save_home() {
-                eprintln!("Wisp mascot position: {e}")
-            }
+            self.save_home();
         }
     }
     fn press(&mut self) {
