@@ -1,7 +1,7 @@
 //! Only source literals in this module can opt out of error-reply redaction.
 use std::fmt;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SafeMessage(&'static str);
 
 // No public constructor, String conversion, or error source: callers can only

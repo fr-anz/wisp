@@ -8,7 +8,7 @@ Before comparing screenshots, the daemon sends `Freeze(epoch, seq)` to the activ
 
 On Niri, Wisp uses pure-Rust Wayland clients for the virtual keyboard (`zwp_virtual_keyboard_v1`, with full Unicode support through XKB) and pointer (`zwlr_virtual_pointer_v1`). On [GNOME](gnome.md), Wisp sends input through the RemoteDesktop portal using EIS, with `Notify*` as a fallback in a new session.
 
-**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The worker does not request field values or document text.
+**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus, available accessibility context and a bounded list of installed app IDs and display names, including apps that are not open. The [application catalog](providers.md#shared-application-data) refreshes on the next task and excludes known blocked password managers. Gemini Live uses separate context without this catalog. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The worker does not request field values or document text.
 
 ```sh
 wisp open firefox
@@ -30,6 +30,8 @@ With Parakeet selected, Wisp streams microphone PCM to a separate Rust worker fo
 The daemon keeps up to eight recent turns in memory, including short goals, summaries, status and action counts. Reset cancels work and clears memory. Logout and daemon exit also clear it.
 
 ## Execution and limits
+
+The model can launch an app by copying an exact installed desktop ID, including spaces or punctuation. These IDs are resolved to installed entries before GIO launches them, never passed to a shell. Unusual IDs are not saved in the workflow cache; its existing stricter app-name rules remain unchanged.
 
 Wisp observes the desktop and can execute a proposal containing one to six actions. Before each action it checks cancellation and the action limit, rechecks the workspace, windows, output and accessibility safety, and validates the action. A changed scene causes reassessment. Between actions, intermediate key, type, submit and move actions defer screenshot capture; Wisp captures after the next other action or the last action in the batch. A rejected action triggers a fresh observation and ends the batch. The model sees coordinate marks and a ring at the previous click on its copy of the screenshot. A `submit TEXT` action types one line (up to 512 bytes) and presses Return without another observation between typing and Return. Pointer motion can move focus. The model may act on outdated coordinates, so supervise tasks and stop if the target changes unexpectedly.
 

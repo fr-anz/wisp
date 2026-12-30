@@ -1,10 +1,12 @@
 use crate::provider::{InferenceError, Input, Proposal, safe};
 mod auth;
+mod store;
 use anyhow::{Context, Result, bail, ensure};
+pub(crate) use auth::Sessions;
 use reqwest::{Client, RequestBuilder, redirect::Policy};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 fn client() -> Result<Client> {
     Client::builder()
@@ -78,7 +80,7 @@ pub struct Account {
     pub(crate) effort: Option<String>,
     /// The slug the user chose. Until then, or if the account loses it, the catalog's first model is used.
     pub(crate) preferred: Option<String>,
-    session: Option<auth::Session>,
+    pub(crate) sessions: Sessions,
     models: Vec<Model>,
     http: Option<Client>,
     store: bool,
@@ -94,7 +96,7 @@ impl Account {
     }
 
     pub async fn warm(&mut self) {
-        if self.session.as_ref().is_some_and(|session| session.direct)
+        if self.sessions.direct()
             && let Ok(http) = self.client()
         {
             let _ = http
@@ -117,46 +119,31 @@ impl Account {
     }
 
     pub fn status(&self) -> String {
-        match &self.session {
-            None => "ChatGPT signed out · wisp login".into(),
-            Some(s) if !s.direct => {
-                "ChatGPT signed in · plan use disabled · wisp login --consent".into()
-            }
-            Some(_) => format!(
-                "ChatGPT signed in · session only · {}",
+        let mut status = self.sessions.status();
+        if self.sessions.signed_in() && self.sessions.direct() {
+            status.push_str(" · ");
+            status.push_str(
                 self.models
                     .first()
-                    .map_or("model not loaded", |m| m.display_name.as_str())
-            ),
+                    .map_or("model not loaded", |m| m.display_name.as_str()),
+            );
         }
+        status
     }
     pub async fn login(&mut self, consent: bool) -> Result<String> {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-            .context("Missing state directory")?;
-        ensure!(base.is_absolute(), "Expected absolute state directory");
-        let path = base.join("wisp/chatgpt.json");
-        let session = auth::Session::login(&path, consent).await?;
+        self.sessions.login(consent).await?;
         self.set_chaining(false);
-        self.session = Some(session);
         self.models.clear();
         Ok(self.status())
     }
     pub async fn logout(&mut self) -> Result<String> {
         self.models.clear();
         self.set_chaining(false);
-        if let Some(s) = self.session.take() {
-            s.revoke().await?;
-        }
+        self.sessions.logout().await?;
         Ok("Signed out of ChatGPT. Local commands remain available.".into())
     }
-    async fn access(&mut self) -> Result<&str> {
-        self.session
-            .as_mut()
-            .context("ChatGPT signed out. Run wisp login.")?
-            .access()
-            .await
+    async fn access(&self) -> Result<String> {
+        self.sessions.access().await
     }
     pub async fn model(&mut self) -> Result<&str> {
         if self.models.is_empty() {

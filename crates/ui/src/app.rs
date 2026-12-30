@@ -335,8 +335,10 @@ impl Mailbox {
                     }
                     if (changed || refresh)
                         && !self.post(move |app| {
-                            app.stream.observe(state);
-                            if refresh {
+                            if !app.mismatch {
+                                app.stream.observe(state);
+                            }
+                            if refresh && !app.polling {
                                 app.poll();
                             }
                         })
@@ -345,10 +347,7 @@ impl Mailbox {
                     }
                 }
                 Err(_) => {
-                    if !self.post(|app| {
-                        app.stream = Stream::default();
-                        app.snapshot = None;
-                    }) {
+                    if !self.post(|app| app.watch_failed()) {
                         break;
                     }
                     seq = None;
@@ -368,6 +367,11 @@ struct WispApp {
     draft: Draft,
     root: PathBuf,
     snapshot: Option<StatusSnapshot>,
+    mismatch: bool,
+    restarting: bool,
+    restart_error: Option<String>,
+    /// A restart was tried, so a mismatch that stays means systemd does not own the daemon.
+    restarted: bool,
     stream: Stream,
     polling: bool,
     pending: bool,
@@ -447,6 +451,10 @@ impl WispApp {
             show_heard: false,
             tab: 0,
             snapshot: None,
+            mismatch: false,
+            restarting: false,
+            restart_error: None,
+            restarted: false,
             stream: Stream::default(),
             polling: false,
             pending: false,
@@ -559,19 +567,55 @@ impl WispApp {
                 app.poll();
                 return;
             }
-            let was_signed = app.signed();
-            app.snapshot = result.ok().map(|mut snap| {
-                if (snap.provider.busy || snap.provider.kind == ProviderKind::Busy)
-                    && let Some(old) = &app.snapshot
-                {
-                    snap.provider = old.provider.clone();
-                }
-                snap
-            });
-            if !was_signed && app.signed() && !app.draft.api() && !app.busy {
-                app.refresh(false);
-            }
+            app.status_result(result);
         });
+    }
+    fn watch_failed(&mut self) {
+        self.stream = Stream::default();
+        if !self.polling {
+            self.poll();
+        }
+    }
+    fn status_result(&mut self, result: Result<StatusSnapshot>) {
+        let was_signed = self.signed();
+        self.mismatch = result
+            .as_ref()
+            .is_err_and(|e| e.downcast_ref::<wisp_protocol::BuildMismatch>().is_some());
+        self.snapshot = result.ok().map(|mut snap| {
+            if (snap.provider.busy || snap.provider.kind == ProviderKind::Busy)
+                && let Some(old) = &self.snapshot
+            {
+                snap.provider = old.provider.clone();
+            }
+            snap
+        });
+        if self.snapshot.is_none() {
+            self.stream = Stream::default();
+        } else {
+            self.restart_error = None;
+            self.restarted = false;
+        }
+        if !was_signed && self.signed() && !self.draft.api() && !self.busy {
+            self.refresh(false);
+        }
+    }
+    fn restart(&mut self) {
+        if self.restarting {
+            return;
+        }
+        self.restarting = true;
+        self.restart_error = None;
+        self.worker(
+            || system::daemon(true),
+            |app, result| {
+                app.restarting = false;
+                app.restarted = true;
+                if let Err(e) = result {
+                    app.restart_error = Some(e.to_string());
+                }
+                app.poll();
+            },
+        );
     }
     fn signed(&self) -> bool {
         self.snapshot
@@ -723,6 +767,9 @@ impl WispApp {
         }
     }
     fn badge(&self) -> (&'static str, Pose) {
+        if self.mismatch {
+            return ("Update required", Pose::Idle);
+        }
         let mode = self
             .stream
             .mode
@@ -837,6 +884,19 @@ impl WispApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(16))
             .show(ui, |ui| {
+                if self.mismatch {
+                    ui.strong("Wisp was updated. Restart it to continue.");
+                    ui.label("A running task will stop. ChatGPT may ask you to sign in again.");
+                    if self.restarted {
+                        ui.label("Still the old version? If you started the daemon in a terminal, stop it there, then choose Restart.");
+                    }
+                    if ui.add_enabled(!self.restarting, primary("Restart")).clicked() {
+                        self.restart();
+                    }
+                }
+                if let Some(error) = &self.restart_error {
+                    ui.colored_label(ERROR, error);
+                }
                 ui.heading(RichText::new(TABS[self.tab]).size(23.));
                 ui.add_space(4.);
                 egui::ScrollArea::vertical()
@@ -945,12 +1005,14 @@ impl WispApp {
         ui.strong("System");
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let restart = self.snapshot.is_some();
-                if ui
-                    .button(if restart { "Restart" } else { "Start Daemon" })
-                    .clicked()
-                {
-                    self.action(move || system::daemon(restart));
+                if !self.mismatch {
+                    let restart = self.snapshot.is_some();
+                    if ui
+                        .button(if restart { "Restart" } else { "Start Daemon" })
+                        .clicked()
+                    {
+                        self.action(move || system::daemon(restart));
+                    }
                 }
                 if ui.button("Launch / Reload HUD").clicked() {
                     self.action(|| system::hud(true));
@@ -1071,11 +1133,14 @@ impl WispApp {
             } else {
                 let signed = self.signed();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        self.snapshot
-                            .as_ref()
-                            .map_or("Daemon offline", |snap| chat_account_text(&snap.provider)),
-                    );
+                    ui.label(self.snapshot.as_ref().map_or(
+                        if self.mismatch {
+                            "Update required"
+                        } else {
+                            "Daemon offline"
+                        },
+                        |snap| chat_account_text(&snap.provider),
+                    ));
                     if ui
                         .button(if signed {
                             "Sign out"
@@ -1847,6 +1912,93 @@ fn run_smoke_test() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mismatch_is_accessible_on_every_tab_and_worker_failures_do_not_clear_it() -> Result<()> {
+        let mut app = WispApp::new(AvatarRenderer::software(), None)?;
+        app.status_result(Err(wisp_protocol::BuildMismatch {
+            message: "old build".into(),
+        }
+        .into()));
+        app.watch_failed();
+        assert_eq!(app.badge().0, "Update required");
+        for tab in 0..4 {
+            let ctx = smoke_context();
+            app.tab = tab;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(460., 420.),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| app.ui(ui));
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.unwrap();
+            assert!(tree_has(&tree, "Wisp was updated. Restart it to continue."));
+            assert!(tree_has(
+                &tree,
+                "A running task will stop. ChatGPT may ask you to sign in again."
+            ));
+            assert!(tree_has(&tree, "Restart"));
+            assert!(tree_has(&tree, "Stop"));
+            assert!(!tree_has(&tree, "Offline"));
+        }
+        assert!(
+            !format!("{:?}", smoke_frame(&smoke_context(), &mut app, vec![])?)
+                .contains("in a terminal")
+        );
+        app.restarted = true;
+        assert!(
+            format!("{:?}", smoke_frame(&smoke_context(), &mut app, vec![])?)
+                .contains("in a terminal")
+        );
+        app.restarting = true;
+        let tree = smoke_frame(&smoke_context(), &mut app, vec![])?;
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Restart") && node.is_disabled())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_recovers_and_other_errors_are_not_mismatches() -> Result<()> {
+        let mut app = WispApp::new(AvatarRenderer::software(), None)?;
+        app.status_result(Err(wisp_protocol::BuildMismatch {
+            message: "old build".into(),
+        }
+        .into()));
+        let snap: StatusSnapshot = serde_json::from_value(serde_json::json!({
+            "version": wisp_protocol::VERSION, "build_id": wisp_protocol::BUILD_ID, "mode": "idle",
+            "provider": {"kind":"chat_completions","label":"Custom","endpoint":null,"model":"demo","effort":"low","signed_in":false,"plan_use_disabled":false,"busy":false,"summary":""},
+            "stt":{"preference":"auto","active":"whisper","parakeet_available":false,"whisper_available":true,"summary":""},
+            "microphone":{"current":"default","env_override":false},
+            "speech":{"mode":"off","summary":""},
+            "capabilities":{"desktop":"test","summary":"","items":[]}
+        }))?;
+        app.status_result(Ok(snap));
+        assert_eq!(app.badge().0, "Running");
+        assert_eq!(summary(app.snapshot.as_ref().unwrap())[1], "demo");
+        for error in [
+            anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        ] {
+            app.stream = Stream::default();
+            app.status_result(Err(error));
+            assert!(!app.mismatch);
+            assert_eq!(app.badge().0, "Offline");
+            app.tab = 0;
+            let tree = smoke_frame(&smoke_context(), &mut app, vec![])?;
+            assert!(tree_has(&tree, "Start Daemon"));
+            assert!(!tree_has(
+                &tree,
+                "Wisp was updated. Restart it to continue."
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn mascot_setting_only_changes_after_successful_save() -> Result<()> {
