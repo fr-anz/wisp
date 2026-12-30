@@ -207,6 +207,13 @@ pub fn error_notice(error: &anyhow::Error) -> String {
     if let Some(remote) = error.downcast_ref::<wisp_protocol::CommandError>() {
         return remote.display.clone();
     }
+    // The daemon's own text has build IDs, which the filter would hide.
+    if error
+        .downcast_ref::<wisp_protocol::BuildMismatch>()
+        .is_some()
+    {
+        return "Error: Wisp was updated. Restart it to continue.".into();
+    }
     if let Some(message) = error.downcast_ref::<SafeMessage>() {
         return format!("Error: {message}");
     }

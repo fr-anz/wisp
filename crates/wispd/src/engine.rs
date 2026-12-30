@@ -101,6 +101,7 @@ pub struct Engine {
     stt: voice::Stt,
     source_override: Option<String>,
     provider: tokio::sync::Mutex<Provider>,
+    chatgpt: crate::chatgpt::Sessions,
     atspi: tokio::sync::Mutex<AtspiWorker>,
     skills: Mutex<Option<SkillCache>>,
     state: Mutex<State>,
@@ -188,6 +189,10 @@ fn permission_state(
 }
 impl Engine {
     pub fn new(path: PathBuf) -> Result<Self> {
+        Self::with_sessions(path, crate::chatgpt::Sessions::default())
+    }
+
+    fn with_sessions(path: PathBuf, chatgpt: crate::chatgpt::Sessions) -> Result<Self> {
         let mut provider = Provider::load(&path.with_file_name("provider.toml"));
         let mut settings: Settings = match wisp_protocol::read_settings(&path) {
             Ok(s) => toml::from_str(&s).map_err(|_| anyhow::anyhow!("Invalid config.toml"))?,
@@ -201,6 +206,10 @@ impl Engine {
             }
         }
         settings.apply(&mut provider);
+        if let Provider::ChatGpt(account) = &mut provider {
+            account.sessions = chatgpt.clone();
+            chatgpt.restore();
+        }
         if let Some(name) = &settings.audio_source {
             voice::validate_source(name)?;
         }
@@ -217,6 +226,7 @@ impl Engine {
             source_override,
             stt: voice::Stt::default(),
             provider: tokio::sync::Mutex::new(provider),
+            chatgpt,
             atspi: tokio::sync::Mutex::new(AtspiWorker::new()),
             skills: Mutex::new(SkillCache::load().ok()),
             path,
@@ -514,6 +524,10 @@ impl Engine {
             ) {
                 *provider = next;
                 self.state.lock().unwrap().settings.apply(&mut provider);
+                if let Provider::ChatGpt(account) = &mut *provider {
+                    account.sessions = self.chatgpt.clone();
+                    self.chatgpt.restore();
+                }
             } else {
                 provider.reset_chain();
             }
@@ -546,7 +560,13 @@ impl Engine {
                 self.invalidate(&mut state);
                 state.memory.clear();
             }
-            return self.provider.lock().await.logout().await;
+            let mut provider = self.provider.lock().await;
+            if matches!(&*provider, Provider::ChatGpt(_)) {
+                return provider.logout().await;
+            }
+            drop(provider);
+            self.chatgpt.logout().await?;
+            return Ok("Signed out of ChatGPT. Local commands remain available.".into());
         }
         let live = if let LiveTurn { token, .. } = command {
             Some(token)
@@ -913,7 +933,10 @@ mod hud_tests {
 
     fn setup() -> Result<(tempfile::TempDir, Engine)> {
         let dir = tempfile::tempdir()?;
-        let engine = Engine::new(dir.path().join("config.toml"))?;
+        let engine = Engine::with_sessions(
+            dir.path().join("config.toml"),
+            crate::chatgpt::Sessions::isolated(),
+        )?;
         engine.control.send_modify(|s| {
             s.active = true;
             s.phase = "acting".into();
@@ -1086,12 +1109,30 @@ mod ipc_tests {
     use super::*;
 
     #[tokio::test]
+    async fn logout_clears_chatgpt_without_changing_the_active_backend() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sessions = crate::chatgpt::Sessions::isolated();
+        sessions.sign_in_session_only().await;
+        let engine = Engine::with_sessions(dir.path().join("config.toml"), sessions.clone())?;
+        *engine.provider.lock().await =
+            Provider::Disabled(crate::safe_message::SafeMessage::PROVIDER_CONFIG);
+        assert!(sessions.signed_in());
+        engine.handle(Command::Logout).await?;
+        assert!(!sessions.signed_in());
+        assert_eq!(
+            engine.provider.lock().await.status(),
+            crate::safe_message::SafeMessage::PROVIDER_CONFIG.to_string()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn detached_effort_commits_after_serve_returns() -> Result<()> {
         use wisp_protocol::{Request, RequestOwnership, write};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         let server = std::sync::Arc::new(crate::Server {
-            engine: Engine::new(path.clone())?,
+            engine: Engine::with_sessions(path.clone(), crate::chatgpt::Sessions::isolated())?,
             session: Uuid::new_v4(),
         });
         let guard = server.engine.provider.lock().await;
@@ -1121,7 +1162,10 @@ mod ipc_tests {
     #[tokio::test]
     async fn typed_and_text_status_share_probes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let engine = Engine::new(dir.path().join("config.toml"))?;
+        let engine = Engine::with_sessions(
+            dir.path().join("config.toml"),
+            crate::chatgpt::Sessions::isolated(),
+        )?;
         let status: StatusSnapshot =
             serde_json::from_str(&engine.handle(Command::StatusJson).await?)?;
         assert_eq!(status.version, VERSION);
