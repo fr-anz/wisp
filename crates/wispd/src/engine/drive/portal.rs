@@ -4,6 +4,7 @@
 //! Nothing here blocks: input is queued for the helper, and every wait is async,
 //! so Stop never waits on the portal or a stalled helper.
 use super::wayland::{Frame, Slot, downscale, scaled_size};
+use crate::safe_message::SafeMessage;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -187,7 +188,7 @@ impl Shared {
                 if let Some(path) = &self.token
                     && !token.is_empty()
                 {
-                    save_token(path, &token).context("Cannot save the GNOME restore token")?;
+                    save_token(path, &token).context(SafeMessage::SAVE_SHARING_PERMISSION)?;
                 }
                 ASKING.send_replace(None);
                 self.unicode_text.store(unicode_text, Ordering::Release);

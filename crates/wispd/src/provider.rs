@@ -1,4 +1,4 @@
-use crate::chatgpt::Account;
+use crate::{chatgpt::Account, safe_message::SafeMessage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use secret_service::{EncryptionType, SecretService};
@@ -10,18 +10,18 @@ pub(crate) async fn lookup_key(attribute: &str, value: &str) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let service = SecretService::connect(EncryptionType::Dh)
             .await
-            .map_err(|_| anyhow::anyhow!("Cannot access Secret Service"))?;
+            .map_err(|_| anyhow::anyhow!(SafeMessage::KEYRING_ACCESS))?;
         let matches = service
             .search_items(HashMap::from([("application", "wisp"), (attribute, value)]))
             .await
-            .map_err(|_| anyhow::anyhow!("Secret Service search failed"))?;
+            .map_err(|_| anyhow::anyhow!(SafeMessage::KEYRING_SEARCH))?;
         let item = if let Some(item) = matches.unlocked.first() {
             item
         } else {
             let item = matches
                 .locked
                 .first()
-                .context("Missing key in Secret Service")?;
+                .ok_or(SafeMessage::KEYRING_MISSING_KEY)?;
             item.unlock()
                 .await
                 .map_err(|_| anyhow::anyhow!("Cannot unlock key"))?;
@@ -34,14 +34,14 @@ pub(crate) async fn lookup_key(attribute: &str, value: &str) -> Result<String> {
         decode_key(&bytes)
     })
     .await
-    .context("Secret Service timed out")?
+    .context(SafeMessage::KEYRING_TIMEOUT)?
 }
 
 fn decode_key(bytes: &[u8]) -> Result<String> {
     let key = std::str::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("Invalid key encoding"))?
         .trim();
-    ensure!(!key.is_empty(), "Empty key in Secret Service");
+    ensure!(!key.is_empty(), SafeMessage::KEYRING_EMPTY_KEY);
     Ok(key.to_owned())
 }
 
@@ -90,9 +90,7 @@ impl InferenceError {
     pub fn connection(error: reqwest::Error, message: &str) -> anyhow::Error {
         // A malformed request (e.g. invalid authorization header) cannot recover.
         if error.is_builder() {
-            anyhow::anyhow!(
-                "Cannot build provider request. Check provider settings and credentials."
-            )
+            anyhow::anyhow!(SafeMessage::PROVIDER_REQUEST)
         } else {
             Self::Transient(message.into()).into()
         }
@@ -221,7 +219,7 @@ impl Compatible {
                 && url.path().ends_with("/chat/completions")
                 && url.as_str().len() <= 512
                 && url.port() != Some(0),
-            "Use a full HTTPS chat/completions URL or HTTP on loopback without credentials or query"
+            SafeMessage::PROVIDER_URL
         );
         ensure!(safe(&config.model, 128), "Invalid model");
         if let Some(effort) = &config.reasoning_effort {
@@ -235,7 +233,10 @@ impl Compatible {
             );
         }
         if let Some(limit) = config.max_tokens {
-            ensure!((1..=1_000_000).contains(&limit), "Invalid max_tokens");
+            ensure!(
+                (1..=1_000_000).contains(&limit),
+                SafeMessage::PROVIDER_TOKEN_LIMIT
+            );
         }
         let client = reqwest::Client::builder()
             .tcp_nodelay(true)
@@ -470,10 +471,7 @@ impl Provider {
     }
     pub async fn vision_model(&mut self) -> Result<String> {
         if let Self::Compatible(c) = self {
-            ensure!(
-                c.config.vision,
-                "Image input disabled. Set vision = true for a compatible multimodal model."
-            );
+            ensure!(c.config.vision, SafeMessage::PROVIDER_IMAGES);
         }
         self.model().await
     }
@@ -520,7 +518,7 @@ impl Provider {
     pub async fn logout(&mut self) -> Result<String> {
         match self {
             Self::ChatGpt(a) => a.logout().await,
-            _ => bail!("No ChatGPT session. Configured endpoints use their own credentials."),
+            _ => bail!(SafeMessage::PROVIDER_LOGOUT),
         }
     }
     pub async fn infer(
@@ -568,9 +566,46 @@ mod tests {
     #[test]
     fn keyring_keys_are_trimmed_and_invalid_values_are_redacted() {
         assert_eq!(decode_key(b"  token\n").unwrap(), "token");
-        assert!(decode_key(b" \t\n").is_err());
+        let error = decode_key(b" \t\n").unwrap_err();
+        assert_eq!(
+            crate::speech::error_reply(&error),
+            format!("Error: {}", SafeMessage::KEYRING_EMPTY_KEY)
+        );
         let error = decode_key(b"private-token\xff").unwrap_err();
         assert_eq!(format!("{error:?}"), "Invalid key encoding");
+    }
+
+    #[test]
+    fn provider_builder_errors_show_only_the_fixed_recovery_message() {
+        let client = reqwest::Client::new();
+        let error = client.get("not a URL").build().unwrap_err();
+        let error = InferenceError::connection(error, "token=untrusted fallback");
+        assert_eq!(
+            crate::speech::error_reply(&error),
+            format!("Error: {}", SafeMessage::PROVIDER_REQUEST)
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_setup_errors_keep_their_safe_type() {
+        let mut cfg = config("https://host/chat/completions");
+        cfg.vision = false;
+        let mut provider = Provider::Compatible(Compatible::new(cfg).unwrap());
+        for (error, message) in [
+            (
+                provider.vision_model().await.unwrap_err(),
+                SafeMessage::PROVIDER_IMAGES,
+            ),
+            (
+                provider.logout().await.unwrap_err(),
+                SafeMessage::PROVIDER_LOGOUT,
+            ),
+        ] {
+            assert_eq!(
+                crate::speech::error_reply(&error),
+                format!("Error: {message}")
+            );
+        }
     }
 
     #[test]
@@ -834,7 +869,11 @@ mod tests {
             "https://host/chat/completions?key=secret",
             "file:///chat/completions",
         ] {
-            assert!(Compatible::new(config(url)).is_err());
+            let error = Compatible::new(config(url)).err().unwrap();
+            assert_eq!(
+                crate::speech::error_reply(&error),
+                format!("Error: {}", SafeMessage::PROVIDER_URL)
+            );
         }
         let c = Compatible::new(config("http://127.0.0.1:8000/v1/chat/completions")).unwrap();
         let image = Input::Drive {
@@ -897,7 +936,14 @@ mod tests {
         for (limit, valid) in [(0, false), (1, true), (1_000_000, true), (1_000_001, false)] {
             let mut c = config(endpoint);
             c.max_tokens = Some(limit);
-            assert_eq!(Compatible::new(c).is_ok(), valid, "{limit}");
+            let result = Compatible::new(c);
+            assert_eq!(result.is_ok(), valid, "{limit}");
+            if let Err(error) = result {
+                assert_eq!(
+                    crate::speech::error_reply(&error),
+                    format!("Error: {}", SafeMessage::PROVIDER_TOKEN_LIMIT)
+                );
+            }
         }
     }
 

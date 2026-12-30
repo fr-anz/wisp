@@ -1,5 +1,6 @@
 pub mod gemini;
 
+use crate::safe_message::SafeMessage;
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use serde::Deserialize;
@@ -120,7 +121,8 @@ impl LiveConfig {
         let key = if self.keyring {
             crate::provider::lookup_key("live", "gemini").await?
         } else {
-            env::var("GEMINI_API_KEY").map_err(|_| anyhow::anyhow!("Missing GEMINI_API_KEY"))?
+            env::var("GEMINI_API_KEY")
+                .map_err(|_| anyhow::anyhow!(SafeMessage::GEMINI_MISSING_KEY))?
         };
         ensure!(safe(key.trim(), 4096), "Invalid Gemini key");
         Ok(key.trim().into())

@@ -8,6 +8,81 @@ fn setup() -> (tempfile::TempDir, Engine) {
 }
 
 #[test]
+fn every_safe_message_survives_the_task_reply_path_whole() {
+    use crate::safe_message::SafeMessage;
+
+    for &message in SafeMessage::ALL {
+        let expected = format!("Error: {message}");
+        // Stay within the existing display budget, including the Error prefix.
+        assert!(expected.chars().count() <= 200, "{message}");
+        for error in [
+            anyhow::Error::new(message),
+            anyhow::Error::new(message).context("password=private context"),
+        ] {
+            let result = Err(error);
+            let (phase, reply) = task_reply(&result, None);
+            assert_eq!(phase, "error");
+            assert_eq!(reply, expected);
+        }
+    }
+}
+
+#[test]
+fn task_reply_keeps_untrusted_successes_and_errors_filtered() {
+    for secret in [
+        "password=planted-password",
+        "token=planted-token",
+        "sk-planted-key",
+    ] {
+        for message in [secret.to_owned(), format!("Heard: open files\n{secret}")] {
+            let result = Ok(message);
+            assert_eq!(task_reply(&result, None), ("done", "[redacted]".into()));
+        }
+        let mut current = turn("open files");
+        current.summary = secret.into();
+        assert_eq!(
+            task_reply(&Ok("done".into()), Some(&current)),
+            ("done", "[redacted]".into())
+        );
+        let result = Err(anyhow::anyhow!(secret.to_owned()));
+        let (phase, reply) = task_reply(&result, None);
+        assert_eq!(phase, "error");
+        assert_eq!(
+            reply,
+            "Error: Wisp hid this message because it may contain private information."
+        );
+    }
+    assert_eq!(
+        task_reply(
+            &Ok("Heard: open files\nOpened Files.\nDetails".into()),
+            None
+        ),
+        ("done", "Opened Files.".into())
+    );
+}
+
+#[tokio::test]
+async fn failed_task_publishes_an_error_but_only_remembers_task_failed() {
+    let (_dir, engine) = setup();
+    engine.state.lock().unwrap().current = Some(turn("open files"));
+    // Rejected before compositor, capture, microphone, or provider access.
+    let result = engine
+        .handle(Drive {
+            goal: String::new(),
+        })
+        .await;
+    assert!(result.is_err());
+    let control = engine.control.borrow();
+    assert_eq!(control.phase, "error");
+    assert_eq!(control.reply, "Error: Expected a plain text goal");
+    let state = engine.state.lock().unwrap();
+    assert!(state.current.is_none());
+    let saved = state.memory.last().unwrap();
+    assert_eq!(saved.status, "error");
+    assert_eq!(saved.summary, "Task failed");
+}
+
+#[test]
 fn settings_writes_replace_links_without_touching_their_targets() {
     use std::os::unix::fs::{MetadataExt, symlink};
     let dir = tempfile::tempdir().unwrap();

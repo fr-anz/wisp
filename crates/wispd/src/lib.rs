@@ -4,6 +4,7 @@ mod fastpath;
 mod linux;
 mod live;
 mod provider;
+mod safe_message;
 mod skills;
 mod speech;
 mod voice;

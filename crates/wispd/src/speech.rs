@@ -1,4 +1,5 @@
 //! Fixed cues and optional local synthesis share one cancellable playback gate.
+use crate::safe_message::SafeMessage;
 use anyhow::{Result, ensure};
 use std::{
     process::Stdio,
@@ -78,7 +79,15 @@ impl Output {
         if self.mode == SpeechMode::Off {
             return;
         }
-        let text = plain(text, 240);
+        self.speak(plain(text, 240));
+    }
+    pub fn speak_error(&mut self, error: &anyhow::Error) {
+        if self.mode == SpeechMode::Off {
+            return;
+        }
+        self.speak(error_reply(error));
+    }
+    fn speak(&mut self, text: String) {
         let cue = if text.starts_with("Error:") {
             include_bytes!("../prompts/error.pcm").as_slice()
         } else {
@@ -108,6 +117,29 @@ impl Output {
             }
             sleep(Duration::from_millis(400)).await;
         }));
+    }
+}
+
+const HIDDEN_ERROR: &str =
+    "Error: Wisp hid this message because it may contain private information.";
+
+/// Shows a message Wisp wrote itself when the error has one, on its own. Everything else in
+/// the chain can carry outside text, so without one the root goes through the filter.
+pub(crate) fn error_reply(error: &anyhow::Error) -> String {
+    if let Some(message) = error.downcast_ref::<SafeMessage>() {
+        return format!("Error: {message}");
+    }
+    let reply = plain(&format!("Error: {}", error.root_cause()), 200);
+    if reply == "[redacted]" {
+        return HIDDEN_ERROR.into();
+    }
+    // Keep the old pre-synthesis pass, including redaction of markers formed
+    // by normalization. Display it too, so the bubble and voice agree.
+    let reply = plain(&reply, 240);
+    if reply == "[redacted]" {
+        HIDDEN_ERROR.into()
+    } else {
+        reply
     }
 }
 
@@ -300,6 +332,95 @@ mod tests {
         off.speak_reply("No playback");
         assert!(!off.busy());
     }
+    #[test]
+    fn a_safe_message_is_shown_without_the_text_around_it() {
+        use anyhow::Context;
+
+        fn required(value: Option<()>, message: SafeMessage) -> Result<()> {
+            value.ok_or(message)?;
+            Ok(())
+        }
+
+        let safe = SafeMessage::PASSWORD_CHECK_FAILED;
+        let expected = format!("Error: {safe}");
+        let missing = required(None, safe).unwrap_err();
+        for error in [
+            anyhow::Error::new(safe),
+            missing,
+            anyhow::Error::new(safe).context("ordinary context"),
+            anyhow::Error::new(safe).context("password=planted-password"),
+            anyhow::Error::new(safe).context("token=planted-token"),
+            // A safe message replaces the outside error it wraps.
+            anyhow::anyhow!("password=planted-password")
+                .context(safe)
+                .context("sk-planted-key"),
+            Err::<(), _>(std::io::Error::other("token=planted-token"))
+                .context(safe)
+                .unwrap_err(),
+            anyhow::anyhow!("Connection refused").context(safe),
+        ] {
+            assert_eq!(error_reply(&error), expected);
+        }
+    }
+
+    #[test]
+    fn outside_errors_never_inherit_safe_message_trust() {
+        use crate::provider::InferenceError;
+
+        for secret in [
+            "password=planted-password",
+            "token=planted-token",
+            "sk-planted-key",
+        ] {
+            let app = format!("No installed desktop entry for {secret}");
+            let path = format!("/home/example/{secret}/config.toml");
+            let lookalike = format!("{} {secret}", SafeMessage::PASSWORD_CHECK_FAILED);
+            for error in [
+                InferenceError::http(
+                    reqwest::StatusCode::BAD_REQUEST,
+                    format!("Provider rejected request: {secret}"),
+                ),
+                InferenceError::Transient(format!("Provider failed: {secret}")).into(),
+                anyhow::anyhow!(app),
+                std::io::Error::other(path).into(),
+                anyhow::anyhow!(secret.to_owned()).context("Cannot read the page"),
+                anyhow::anyhow!(lookalike),
+                anyhow::anyhow!(format!(
+                    "{:#}",
+                    anyhow::anyhow!(secret.to_owned()).context(SafeMessage::KEYRING_ACCESS)
+                )),
+            ] {
+                assert_eq!(error_reply(&error), HIDDEN_ERROR, "{error:?}");
+            }
+        }
+        // Even an exact copy of trusted wording is not a trusted error.
+        let error = anyhow::anyhow!(SafeMessage::PASSWORD_CHECK_FAILED.to_string());
+        assert_eq!(error_reply(&error), HIDDEN_ERROR);
+    }
+
+    #[test]
+    fn error_display_limits_and_non_error_filtering_stay_strict() {
+        let ordinary = "Connection refused. ".repeat(30);
+        let error = anyhow::anyhow!(ordinary.clone());
+        let expected = plain(&format!("Error: {ordinary}"), 200);
+        assert_eq!(error_reply(&error), expected);
+        assert_eq!(expected.chars().count(), 200);
+
+        let error = anyhow::anyhow!(format!("{ordinary}password=planted-password"));
+        assert_eq!(error_reply(&error), HIDDEN_ERROR);
+
+        // Normalization must not bypass the existing second speech filter.
+        let error = anyhow::anyhow!("pass\u{202e}word: example");
+        assert_eq!(error_reply(&error), HIDDEN_ERROR);
+        for message in [
+            SafeMessage::PASSWORD_CHECK_FAILED,
+            SafeMessage::KEYRING_ACCESS,
+            SafeMessage::PROVIDER_TOKEN_LIMIT,
+        ] {
+            assert_eq!(plain(&message.to_string(), 200), "[redacted]");
+        }
+    }
+
     #[test]
     fn ordinary_replies_survive_redaction() {
         for reply in [
