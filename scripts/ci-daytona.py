@@ -44,6 +44,10 @@ CHECKS: dict[str, str] = {
     "elf": "cargo build --locked -p wisp && ./scripts/check-elf.sh target/debug/wisp",
 }
 
+# Debug info can fill the 8 GiB sandbox, and the linker then dies with a bus error.
+# Panics still report their file and line. The trap shows how much disk each check leaves.
+CHECK_SETUP = "export CARGO_PROFILE_DEV_DEBUG=0; trap 'df -h . | tail -1' EXIT; "
+
 CAPACITY_ERROR_MARKERS: tuple[str, ...] = (
     "memory limit exceeded",
     "cpu limit exceeded",
@@ -408,7 +412,12 @@ def run_ci(args) -> None:
                 cwd="/",
             )
             for name in selected:
-                exec_step(sandbox, name, CHECKS[name], timeout=args.step_timeout)
+                exec_step(
+                    sandbox,
+                    name,
+                    CHECK_SETUP + CHECKS[name],
+                    timeout=args.step_timeout,
+                )
             print("\nAll Daytona CI checks passed.", flush=True)
         except SandboxCancelled as exc:
             print(f"\n{exc}; aborting CI run.", file=sys.stderr, flush=True)
