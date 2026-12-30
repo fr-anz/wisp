@@ -75,25 +75,57 @@ impl Request {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Command {
-    Stt { backend: Option<SttBackend> },
-    WatchControlJson { after_seq: Option<u64> },
-    HudFrozen { epoch: u64, seq: u64 },
-    WatchControl { after: Option<bool> },
-    Drive { goal: String },
-    Login { consent: bool },
+    Stt {
+        backend: Option<SttBackend>,
+    },
+    WatchControlJson {
+        after_seq: Option<u64>,
+    },
+    HudFrozen {
+        epoch: u64,
+        seq: u64,
+    },
+    WatchControl {
+        after: Option<bool>,
+    },
+    Drive {
+        goal: String,
+    },
+    Login {
+        consent: bool,
+    },
     Logout,
     ReloadProvider,
-    Effort { effort: Option<String> },
-    Model { slug: Option<String> },
-    AudioSource { source: Option<String> },
-    Speech { mode: SpeechMode },
-    Mic { after: Option<bool> },
+    Effort {
+        effort: Option<String>,
+    },
+    Model {
+        slug: Option<String>,
+    },
+    AudioSource {
+        source: Option<String>,
+    },
+    Speech {
+        mode: SpeechMode,
+    },
+    VoiceSettings {
+        stt: SttBackend,
+        audio_source: String,
+        speech: SpeechMode,
+    },
+    Mic {
+        after: Option<bool>,
+    },
     Talk,
     Ptt,
     LiveToken,
-    LiveTurn { token: Uuid },
+    LiveTurn {
+        token: Uuid,
+    },
     LiveDuplex,
-    LiveDuplexAt { origin: String },
+    LiveDuplexAt {
+        origin: String,
+    },
     Reset,
     Listen,
     Release,
@@ -564,6 +596,29 @@ mod tests {
         assert_eq!(serde_json::to_string(&ack).unwrap(), wire);
         assert_eq!(ack.default_ownership(), RequestOwnership::Connection);
         assert_eq!(ack.timeout(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn voice_settings_wire_format_and_request_policy() {
+        let wire = r#"{"voice_settings":{"stt":"whisper","audio_source":"usb","speech":"always"}}"#;
+        let command: Command = serde_json::from_str(wire).unwrap();
+        assert!(matches!(
+            &command,
+            Command::VoiceSettings {
+                stt: SttBackend::Whisper,
+                audio_source,
+                speech: SpeechMode::Always,
+            } if audio_source == "usb"
+        ));
+        assert_eq!(serde_json::to_string(&command).unwrap(), wire);
+        assert_eq!(command.default_ownership(), RequestOwnership::Connection);
+        assert_eq!(command.timeout(), Duration::from_secs(10));
+        assert!(
+            serde_json::from_str::<Command>(
+                r#"{"voice_settings":{"stt":"whisper","audio_source":"usb","speech":"invalid"}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

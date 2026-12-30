@@ -426,6 +426,24 @@ impl Engine {
                 capabilities.summary
             ));
         }
+        if let VoiceSettings {
+            stt,
+            audio_source,
+            speech,
+        } = command
+        {
+            voice::validate_source(&audio_source)?;
+            let mut state = self.state.lock().unwrap();
+            let settings = Settings {
+                stt,
+                audio_source: (audio_source != "default").then_some(audio_source),
+                speech,
+                ..state.settings.clone()
+            };
+            Self::save(&self.path, &settings)?;
+            state.settings = settings;
+            return Ok(state.speech.configure(speech));
+        }
         if let AudioSource { source } = command {
             let mut message = {
                 let mut state = self.state.lock().unwrap();
