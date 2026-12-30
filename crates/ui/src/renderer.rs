@@ -878,8 +878,8 @@ impl Canvas<'_> {
             x += self.font.advance(c, px);
         }
     }
-    fn toast(&mut self, h: &HudState, pill: HitRect) {
-        let heard = if h.control.heard.is_empty() {
+    fn toast(&mut self, h: &HudState, pill: HitRect) -> Option<HitRect> {
+        let heard = if h.show_heard || h.control.heard.is_empty() {
             String::new()
         } else {
             format!("“{}”", h.control.heard)
@@ -895,16 +895,20 @@ impl Canvas<'_> {
         let lines = self.font.lines(&h.control.reply, 14., width - 32., 5);
         let header = if heard.is_empty() { 0. } else { 21. };
         let height = (24. + header + 17. * lines.len() as f32).max(46.);
-        let x = (pill.x + (pill.width - width) / 2.)
-            .min(h.width - width - 8.)
-            .max(8.);
-        let y = (pill.y + pill.height - height).max(8.);
-        self.glass(HitRect {
-            x,
-            y,
-            width,
-            height,
-        });
+        let rect = if h.show_heard && (h.pill_visible() || h.busy()) {
+            h.heard_rect(pill, width, height, None)?
+        } else {
+            HitRect {
+                x: (pill.x + (pill.width - width) / 2.)
+                    .min(h.width - width - 8.)
+                    .max(8.),
+                y: (pill.y + pill.height - height).max(8.),
+                width,
+                height,
+            }
+        };
+        let HitRect { x, y, .. } = rect;
+        self.glass(rect);
         if !heard.is_empty() {
             self.text(
                 &self.font.lines(&heard, 13., width - 32., 1)[0],
@@ -916,6 +920,41 @@ impl Canvas<'_> {
         }
         for (i, line) in lines.iter().enumerate() {
             self.text(line, x + 16., y + header + 20.5 + i as f32 * 17., 14., TEXT)
+        }
+        Some(rect)
+    }
+    fn heard_layout(
+        &self,
+        h: &HudState,
+        pill: HitRect,
+        reply: Option<HitRect>,
+    ) -> Option<(HitRect, Vec<String>)> {
+        let heard = h.heard()?;
+        let natural_width = self.font.width(heard, 14.) + 32.;
+        // Try every full-text layout before shortening; never scroll a moving overlay.
+        for limit in [usize::MAX, 5, 4, 3, 2, 1] {
+            for preferred in [340., 260., 180.] {
+                let width = natural_width.clamp(64., preferred).min(h.width - 16.);
+                if width <= 32. {
+                    continue;
+                }
+                let lines = self.font.lines(heard, 14., width - 32., limit);
+                let height = 44. + lines.len() as f32 * 18.;
+                if let Some(rect) = h.heard_rect(pill, width, height, reply) {
+                    return Some((rect, lines));
+                }
+            }
+        }
+        None
+    }
+    fn heard(&mut self, h: &HudState, pill: HitRect, reply: Option<HitRect>) {
+        let Some((rect, lines)) = self.heard_layout(h, pill, reply) else {
+            return;
+        };
+        self.glass(rect);
+        self.text("Heard", rect.x + 16., rect.y + 18., 12., [171, 195, 183]);
+        for (i, line) in lines.iter().enumerate() {
+            self.text(line, rect.x + 16., rect.y + 40. + i as f32 * 18., 14., TEXT);
         }
     }
     fn widgets(&mut self, h: &HudState, accent: Rgb) -> InputRegions {
@@ -965,9 +1004,12 @@ impl Canvas<'_> {
                 fg,
             )
         }
-        if h.toast_visible() {
+        let reply = if h.toast_visible() {
             self.toast(h, pill)
-        }
+        } else {
+            None
+        };
+        self.heard(h, pill, reply);
         regions
     }
     fn effects(&mut self, h: &HudState, accent: Rgb, tint: Rgb) {
@@ -1329,6 +1371,254 @@ mod tests {
             );
             assert_eq!(h.input_regions(pill).close.unwrap().0, pill);
         }
+    }
+
+    #[test]
+    fn heard_off_preserves_frames_and_on_removes_only_the_reply_transcript() {
+        let mut h = HudState::new(800, 600);
+        h.reduced_motion = true;
+        h.update(ControlState {
+            phase: "thinking".into(),
+            heard: "open downloads".into(),
+            active: true,
+            ..ControlState::idle(1)
+        });
+        let mut renderer = HudCompositor::software();
+        let original = renderer.render_to_argb8888(&h, 800, 600, 1.);
+        h.control.heard.clear();
+        assert_eq!(original, renderer.render_to_argb8888(&h, 800, 600, 1.));
+        h.update(ControlState {
+            phase: "done".into(),
+            heard: "open downloads".into(),
+            reply: "Opened downloads".into(),
+            ..ControlState::idle(2)
+        });
+        h.tick(0.6);
+        let font = Typeface::bundled();
+        let toast = |h: &HudState| {
+            let mut canvas = Canvas {
+                image: Pixmap::new(800, 600).unwrap(),
+                font: &font,
+                scale: 1.,
+            };
+            assert!(canvas.toast(h, h.pill(90.)).is_some());
+            canvas.image.take()
+        };
+        let legacy = toast(&h);
+        h.control.heard.clear();
+        assert_ne!(legacy, toast(&h), "Off must keep the legacy reply header");
+        h.show_heard = true;
+        let separate = toast(&h);
+        h.control.heard = "open downloads".into();
+        assert_eq!(
+            separate,
+            toast(&h),
+            "On must never duplicate the transcript in the reply"
+        );
+    }
+
+    #[test]
+    fn full_transcript_wraps_at_all_screen_edges_and_leaves_reply_and_stop_clear() {
+        let font = Typeface::bundled();
+        let heard: String = "Open the downloads folder and find the latest document, then move it into the project folder without changing its name."
+            .chars().take(120).collect();
+        for [width, height] in [[1366, 768], [800, 600]] {
+            let mut canvas = Canvas {
+                image: Pixmap::new(width, height).unwrap(),
+                font: &font,
+                scale: 1.,
+            };
+            let mut h = HudState::new(width, height);
+            h.reduced_motion = true;
+            h.show_heard = true;
+            for home in [
+                [0., 0.],
+                [500., 0.],
+                [1000., 0.],
+                [0., 500.],
+                [1000., 500.],
+                [0., 1000.],
+                [500., 1000.],
+                [1000., 1000.],
+            ] {
+                h.settle(home);
+                for phase in ["thinking", "acting", "done"] {
+                    h.update(ControlState {
+                        phase: phase.into(),
+                        active: phase != "done",
+                        action: if phase == "acting" {
+                            "Click".into()
+                        } else {
+                            String::new()
+                        },
+                        points: if phase == "acting" {
+                            vec![home.map(|v| v as u32)]
+                        } else {
+                            Vec::new()
+                        },
+                        heard: heard.clone(),
+                        reply: if phase == "done" {
+                            "Opened the folder and moved the document.".repeat(3)
+                        } else {
+                            String::new()
+                        },
+                        ..ControlState::idle(h.control.seq + 1)
+                    });
+                    h.tick(0.6);
+                    let pill = h.pill(font.width(h.activity(), 14.));
+                    let reply = if h.toast_visible() {
+                        canvas.toast(&h, pill)
+                    } else {
+                        None
+                    };
+                    let (rect, lines) = canvas.heard_layout(&h, pill, reply).unwrap();
+                    assert!(lines.len() > 1 && lines.iter().all(|s| !s.contains('…')));
+                    assert_eq!(
+                        lines
+                            .concat()
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>(),
+                        heard
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>(),
+                    );
+                    assert!(
+                        lines
+                            .iter()
+                            .all(|line| font.width(line, 14.) <= rect.width - 32. + 0.01)
+                    );
+                    assert!(rect.x >= 0. && rect.y >= 0.);
+                    assert!(rect.x + rect.width <= h.width && rect.y + rect.height <= h.height);
+                    assert!(!rect.overlaps(pill));
+                    assert!(reply.is_none_or(|reply| !rect.overlaps(reply)));
+                    let input = h.input_regions(pill);
+                    assert!(!rect.overlaps(h.sprite()));
+                    assert!(input.stop.is_none_or(|stop| !rect.overlaps(stop.0)));
+                    assert!(input.grip.is_none_or(|grip| !rect.overlaps(grip.0)));
+                    assert!(input.close.is_none_or(|close| !rect.overlaps(close.0)));
+                    if phase == "acting" {
+                        assert!(!rect.overlaps(HitRect {
+                            x: home[0] * h.width / 1000. - 24.,
+                            y: home[1] * h.height / 1000. - 24.,
+                            width: 48.,
+                            height: 48.,
+                        }));
+                    }
+                    let actual = canvas.widgets(&h, MINT);
+                    assert_eq!(input, actual, "The transcript must not add an input region");
+                }
+                // Start a fresh voice turn so the previous timer cannot affect the next home.
+                h.update(ControlState {
+                    phase: "listening".into(),
+                    ..ControlState::idle(h.control.seq + 1)
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn heard_shortens_only_when_full_text_cannot_fit_and_hides_without_space() {
+        let font = Typeface::bundled();
+        let mut h = HudState::new(220, 220);
+        h.show_heard = true;
+        h.update(ControlState {
+            phase: "thinking".into(),
+            heard: "W".repeat(120),
+            ..ControlState::idle(1)
+        });
+        let canvas = Canvas {
+            image: Pixmap::new(220, 220).unwrap(),
+            font: &font,
+            scale: 1.,
+        };
+        let pill = HitRect {
+            x: 8.,
+            y: 150.,
+            width: 204.,
+            height: 46.,
+        };
+        let (rect, lines) = canvas.heard_layout(&h, pill, None).unwrap();
+        assert!(lines.last().unwrap().ends_with('…'));
+        assert!(!rect.overlaps(pill));
+        let screen = HitRect {
+            x: 0.,
+            y: 0.,
+            width: 220.,
+            height: 220.,
+        };
+        assert!(canvas.heard_layout(&h, pill, Some(screen)).is_none());
+    }
+
+    #[test]
+    fn frozen_captures_are_identical_with_heard_on_or_off_even_after_timeout() {
+        let mut off = HudState::new(800, 600);
+        let mut on = HudState::new(800, 600);
+        off.reduced_motion = true;
+        on.reduced_motion = true;
+        on.show_heard = true;
+        let mut compositor = HudCompositor::software();
+        let mut frames = |off: &HudState, on: &HudState| {
+            (
+                compositor.render_to_argb8888(off, 800, 600, 1.),
+                compositor.render_to_argb8888(on, 800, 600, 1.),
+            )
+        };
+        let spoken = ControlState {
+            phase: "thinking".into(),
+            active: true,
+            heard: "Open downloads and move the newest document into the project folder".into(),
+            ..ControlState::idle(1)
+        };
+        off.update(spoken.clone());
+        on.update(spoken.clone());
+        let (a, b) = frames(&off, &on);
+        assert_ne!(a.0, b.0, "The transcript is visible before any action");
+        assert_eq!(a.1, b.1, "Clicks must pass through the transcript");
+        for seq in [2, 4] {
+            let capture = ControlState {
+                seq,
+                phase: "observing".into(),
+                freeze_epoch: seq,
+                ..spoken.clone()
+            };
+            off.update(capture.clone());
+            on.update(capture);
+            let (a, b) = frames(&off, &on);
+            assert_eq!(
+                a, b,
+                "Neither capture nor visual-change detection may see the bubble"
+            );
+            off.tick(20.);
+            on.tick(20.);
+            let (later_off, later_on) = frames(&off, &on);
+            assert_eq!(a, later_off);
+            assert_eq!(
+                b, later_on,
+                "The frozen bytes must not change at the transcript deadline"
+            );
+            off.update(ControlState {
+                seq: seq + 1,
+                ..spoken.clone()
+            });
+            on.update(ControlState {
+                seq: seq + 1,
+                ..spoken.clone()
+            });
+            assert!(
+                on.heard().is_some(),
+                "Hidden capture time must not consume reading time"
+            );
+        }
+        off.tick(20.);
+        on.tick(20.);
+        assert_eq!(on.heard(), None);
+        let (a, b) = frames(&off, &on);
+        assert_eq!(
+            a, b,
+            "Expiry restores the original HUD without changing any input region"
+        );
     }
 
     #[test]

@@ -237,7 +237,7 @@ pub async fn run_hud(opts: HudOptions) -> Result<()> {
 enum Update {
     Control(Option<ControlState>),
     Mic(bool),
-    Color,
+    Settings,
 }
 
 async fn request(command: Command) -> Result<String> {
@@ -296,7 +296,7 @@ async fn watch(tx: mpsc::Sender<Update>, mic: bool) {
     }
 }
 
-async fn colors(dir: &Path, tx: mpsc::Sender<Update>) -> Result<()> {
+async fn settings(dir: &Path, tx: mpsc::Sender<Update>) -> Result<()> {
     use inotify::{CreateFlags, WatchFlags};
     fs::create_dir_all(dir)?;
     let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
@@ -310,7 +310,7 @@ async fn colors(dir: &Path, tx: mpsc::Sender<Update>) -> Result<()> {
     )?;
     // SAFETY: AsyncFd owns the inotify descriptor until deregistration.
     let fd = unsafe { AsyncFd::register(fd) }?;
-    while tx.send(Update::Color).await.is_ok() {
+    while tx.send(Update::Settings).await.is_ok() {
         fd.async_io(tokio::io::Interest::READABLE, |fd| {
             let mut buf = [0u8; 4096];
             rustix::io::read(fd, &mut buf[..]).map_err(io::Error::from)
@@ -365,7 +365,7 @@ struct Window {
     closed: bool,
     synced: Option<(u64, u64)>,
     listening: bool,
-    color_pending: bool,
+    settings_pending: bool,
 }
 
 impl Window {
@@ -385,7 +385,7 @@ impl Window {
             closed: false,
             synced: None,
             listening: false,
-            color_pending: false,
+            settings_pending: false,
         }
     }
     fn resize(&mut self, w: i32, h: i32) {
@@ -415,7 +415,7 @@ impl Window {
                 self.dirty = true;
             }
             Update::Mic(on) => self.listening = on,
-            Update::Color => self.color_pending = true,
+            Update::Settings => self.settings_pending = true,
         }
         // Preserve the displayed bytes until the daemon releases the freeze.
         if self.hud.freeze_requested.is_some() {
@@ -426,11 +426,16 @@ impl Window {
             self.hud.set_listening(self.listening);
             self.dirty = true;
         }
-        if std::mem::take(&mut self.color_pending) {
+        if std::mem::take(&mut self.settings_pending) {
             match self.hud.reload_color(dir) {
                 Ok(changed) => self.dirty |= changed && self.hud.shown(),
                 Err(e) => eprintln!("Wisp HUD color: {e}"),
             }
+            let before = self.hud.show_heard;
+            if let Err(e) = self.hud.reload_show_heard(dir) {
+                eprintln!("Wisp HUD transcript setting: {e}");
+            }
+            self.dirty |= before != self.hud.show_heard && self.hud.shown();
         }
     }
 
@@ -583,10 +588,10 @@ impl Surface {
         self.surface.commit();
         slot.busy = true;
         win.dirty = false;
-        if let Some(key) = win.hud.freeze_requested
+        if let Some(key) = win.hud.frame_requested()
             && win.synced != Some(key)
         {
-            // Asynchronous roundtrip ordered after the exact frozen commit.
+            // Asynchronous roundtrip ordered after the capture or transcript commit.
             conn.display().sync(qh, key);
             win.synced = Some(key);
         }
@@ -658,15 +663,15 @@ async fn display(renderer: HudCompositor, gnome: bool) -> Result<()> {
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .context("Set HOME or XDG_CONFIG_HOME")?
         .join("wisp");
-    win.update(Update::Color, &dir);
+    win.update(Update::Settings, &dir);
     let (tx, mut rx) = mpsc::channel(16);
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(watch(tx.clone(), false));
     tasks.spawn(watch(tx.clone(), true));
     let config = dir.clone();
     tasks.spawn(async move {
-        if let Err(e) = colors(&config, tx).await {
-            eprintln!("Wisp HUD color watch: {e}")
+        if let Err(e) = settings(&config, tx).await {
+            eprintln!("Wisp HUD settings watch: {e}")
         }
     });
     // SAFETY: the borrowed display socket stays open and stable until fd drops.
@@ -710,10 +715,17 @@ async fn display(renderer: HudCompositor, gnome: bool) -> Result<()> {
             _ = sleep(delay.unwrap_or_default().saturating_sub(last.elapsed())), if delay.is_some() => timer = true,
         }
         let now = Instant::now();
-        let (animated, menu) = (win.hud.needs_redraw(), win.hud.menu_open());
+        let (animated, menu, heard) = (
+            win.hud.needs_redraw(),
+            win.hud.menu_open(),
+            win.hud.heard().is_some(),
+        );
         win.hud.tick((now - last).as_secs_f32());
         last = now;
-        win.dirty |= timer || (animated && !win.hud.needs_redraw()) || menu != win.hud.menu_open();
+        win.dirty |= timer
+            || (animated && !win.hud.needs_redraw())
+            || menu != win.hud.menu_open()
+            || heard != win.hud.heard().is_some();
         if let Some(event) = update {
             win.update(event, &dir)
         }
@@ -763,7 +775,7 @@ impl Dispatch<wl_callback::WlCallback, (u64, u64)> for Window {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if win.hud.freeze_requested == Some(key) {
+        if win.hud.frame_requested() == Some(key) {
             tokio::task::spawn_blocking(move || {
                 if let Err(e) = ipc::hud_frozen_sync(key.0, key.1) {
                     eprintln!("Wisp Frozen: {e}")
@@ -1004,6 +1016,84 @@ mod tests {
         assert!(!win.hud.listening && !win.dirty);
         win.update(Update::Control(Some(ControlState::idle(5))), dir);
         assert!(win.hud.listening && win.dirty);
+    }
+
+    #[test]
+    fn transcript_setting_applies_live_and_invalid_values_disable_it() -> Result<()> {
+        use crate::app_backend::{Toggle, write_toggle};
+        let dir = tempfile::tempdir()?;
+        let mut win = Window::new(false);
+        win.resize(800, 600);
+        win.hud.reduced_motion = true;
+        win.update(
+            Update::Control(Some(ControlState {
+                phase: "thinking".into(),
+                heard: "open downloads".into(),
+                active: true,
+                ..ControlState::idle(1)
+            })),
+            dir.path(),
+        );
+        win.update(Update::Settings, dir.path());
+        assert!(!win.hud.show_heard && win.hud.heard().is_none());
+        write_toggle(dir.path(), Toggle::ShowHeard, true)?;
+        win.dirty = false;
+        win.update(Update::Settings, dir.path());
+        assert_eq!(win.hud.heard(), Some("open downloads"));
+        assert!(win.dirty);
+        win.dirty = false;
+        win.update(Update::Settings, dir.path());
+        assert!(!win.dirty, "Unchanged settings must not schedule a frame");
+        write_toggle(dir.path(), Toggle::ShowHeard, false)?;
+        win.update(Update::Settings, dir.path());
+        assert!(!win.hud.show_heard && win.hud.heard().is_none() && win.dirty);
+        write_toggle(dir.path(), Toggle::ShowHeard, true)?;
+        win.update(Update::Settings, dir.path());
+        fs::write(dir.path().join("show-heard"), "invalid")?;
+        win.dirty = false;
+        win.update(Update::Settings, dir.path());
+        assert!(!win.hud.show_heard && win.hud.heard().is_none() && win.dirty);
+        fs::remove_file(dir.path().join("show-heard"))?;
+        win.dirty = false;
+        win.update(Update::Settings, dir.path());
+        assert!(!win.hud.show_heard && !win.dirty);
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_setting_changes_wait_for_the_frozen_frame_to_be_released() -> Result<()> {
+        use crate::app_backend::{Toggle, write_toggle};
+        let dir = tempfile::tempdir()?;
+        write_toggle(dir.path(), Toggle::ShowHeard, true)?;
+        let mut win = Window::new(false);
+        win.resize(800, 600);
+        win.update(Update::Settings, dir.path());
+        win.update(
+            Update::Control(Some(ControlState {
+                phase: "observing".into(),
+                heard: "open downloads".into(),
+                active: true,
+                freeze_epoch: 2,
+                ..ControlState::idle(2)
+            })),
+            dir.path(),
+        );
+        assert!(win.hud.heard().is_none());
+        write_toggle(dir.path(), Toggle::ShowHeard, false)?;
+        win.dirty = false;
+        win.update(Update::Settings, dir.path());
+        assert!(win.hud.show_heard && !win.dirty);
+        win.update(
+            Update::Control(Some(ControlState {
+                phase: "thinking".into(),
+                heard: "open downloads".into(),
+                active: true,
+                ..ControlState::idle(3)
+            })),
+            dir.path(),
+        );
+        assert!(!win.hud.show_heard && win.hud.heard().is_none() && win.dirty);
+        Ok(())
     }
 
     #[test]
