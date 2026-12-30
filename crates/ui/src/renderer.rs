@@ -1308,6 +1308,30 @@ mod tests {
         }
     }
     #[test]
+    fn close_pill_fits_label_and_stays_clear_at_screen_edges() {
+        let font = Typeface::bundled();
+        let mut h = HudState::new(800, 600);
+        h.update(ControlState::idle(1));
+        h.toggle_menu();
+        assert_eq!(h.activity(), "Close mascot");
+        let label = "Close mascot";
+        let width = font.width(label, 14.);
+        for [x, y] in [[8., 8.], [730., 8.], [8., 530.], [730., 530.]] {
+            h.settle([x * 1000. / 800., y * 1000. / 600.]);
+            let pill = h.pill(width);
+            assert_eq!(font.lines(label, 14., pill.width - 32. + 0.01, 1), [label]);
+            assert!(pill.x >= 0. && pill.x + pill.width <= h.width);
+            assert!(pill.y >= 0. && pill.y + pill.height <= h.height);
+            let [_, tip_y] = h.tip();
+            assert!(
+                pill.y + pill.height <= tip_y - SIZE * TIP[1]
+                    || pill.y >= tip_y + SIZE * (1. - TIP[1])
+            );
+            assert_eq!(h.input_regions(pill).close.unwrap().0, pill);
+        }
+    }
+
+    #[test]
     fn bundled_text_and_toast() {
         let font = Typeface::bundled();
         let mut c = Canvas {

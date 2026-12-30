@@ -33,7 +33,7 @@ Every stage of this migration must preserve or strengthen these guarantees:
    - Password-manager workspace blocking, AT-SPI password-field detection, editable-field redaction, secret redaction, and `wisp stop` cancellation must never be weakened.
    - Missing or incomplete window/accessibility evidence must disable unsafe capture and input rather than silently degrading into unguarded automation.
 4. **Preserve mascot and session lifecycle contracts.**
-   - The mascot HUD remains transparent, non-focus-stealing, click-through except on **Stop** and idle drag handles, and freezes pixel-identically during screenshot comparisons.
+   - The mascot HUD remains transparent, non-focus-stealing, click-through except on **Stop**, idle drag handles and the idle **Close mascot** option, and freezes pixel-identically during screenshot comparisons.
    - Closing the settings window while a task or Live session is active must keep **Stop** accessible until work finishes (matching the existing `close_mascot` contract in `crates/wisp-app/src/main.rs`).
 
 ---

@@ -378,6 +378,7 @@ struct WispApp {
     microphones: Vec<String>,
     mic: usize,
     login: Option<bool>,
+    keep_mascot: bool,
     copied: Option<Instant>,
     opening: Option<thread::JoinHandle<()>>,
     colors: Option<(mpsc::Sender<String>, thread::JoinHandle<()>)>,
@@ -396,6 +397,7 @@ impl WispApp {
         let mut preview = Preview::new(renderer);
         let mut notice = None;
         let mut login = None;
+        let mut keep_mascot = true;
         let mut preset = 0;
         if !smoke {
             match backend::read::<Provider>(&root.join("provider.toml")) {
@@ -421,6 +423,10 @@ impl WispApp {
                 Ok(enabled) => login = Some(enabled),
                 Err(e) => notice = Some((e.to_string(), true)),
             }
+            match backend::read_keep_mascot(&root) {
+                Ok(keep) => keep_mascot = keep,
+                Err(e) => notice = Some((e.to_string(), true)),
+            }
         }
         draft.chat_effort = settings.reasoning_effort;
         draft.switch(preset);
@@ -434,6 +440,7 @@ impl WispApp {
             wordmark: None,
             notice,
             login,
+            keep_mascot,
             tab: 0,
             snapshot: None,
             stream: Stream::default(),
@@ -510,6 +517,12 @@ impl WispApp {
     }
     fn error(&mut self, e: anyhow::Error) {
         self.notice = Some((e.to_string(), true));
+    }
+    fn set_keep_mascot(&mut self, keep: bool) {
+        match backend::write_keep_mascot(&self.root, keep) {
+            Ok(()) => self.keep_mascot = keep,
+            Err(e) => self.error(e),
+        }
     }
     fn poll(&mut self) {
         if self.polling {
@@ -968,6 +981,13 @@ impl WispApp {
                     }
                 }
             });
+            let mut keep = self.keep_mascot;
+            if ui
+                .checkbox(&mut keep, "Keep mascot when the app closes")
+                .changed()
+            {
+                self.set_keep_mascot(keep);
+            }
         });
     }
     fn provider(&mut self, ui: &mut Ui) {
@@ -1432,7 +1452,7 @@ impl Desktop {
     }
 }
 
-/// The window is gone. The mascot follows once Wisp is idle, unless the app is reopened first.
+/// The window is gone; wait for work before exiting, unless the app is reopened first.
 struct Closing {
     reopened: Arc<AtomicBool>,
     job: thread::JoinHandle<()>,
@@ -1471,6 +1491,7 @@ impl Handler {
         };
         let opening = desktop.app.opening.take();
         let colors = desktop.app.colors.take();
+        let keep_mascot = desktop.app.keep_mascot;
         drop(desktop);
         let reopened = Arc::new(AtomicBool::new(false));
         let (flag, proxy) = (reopened.clone(), self.proxy.clone());
@@ -1482,7 +1503,7 @@ impl Handler {
             if let Some(job) = opening {
                 let _ = job.join();
             }
-            let result = system::wait_until_idle_then_close_hud(|| flag.load(Ordering::Relaxed));
+            let result = system::finish(keep_mascot, || flag.load(Ordering::Relaxed));
             if !flag.load(Ordering::Relaxed) {
                 let _ = proxy.send_event(Event::Closed(result));
             }
@@ -1738,6 +1759,12 @@ fn run_smoke_test() -> Result<()> {
         ][tab];
         ensure!(tree_has(&tree, expected), "Missing {expected}");
         ensure!(tree_has(&tree, "Stop"), "Missing Stop on page {tab}");
+        if tab == 0 {
+            ensure!(
+                tree_has(&tree, "Keep mascot when the app closes"),
+                "Missing mascot setting"
+            );
+        }
     }
     check_presets(&ctx, &mut app)?;
     app.tab = 0;
@@ -1764,6 +1791,22 @@ fn run_smoke_test() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mascot_setting_only_changes_after_successful_save() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = WispApp::new(AvatarRenderer::software(), None)?;
+        app.root = tmp.path().join("wisp");
+        app.set_keep_mascot(false);
+        assert!(!app.keep_mascot);
+        assert!(!backend::read_keep_mascot(&app.root)?);
+        std::fs::remove_file(app.root.join("keep-mascot"))?;
+        std::fs::create_dir(app.root.join("keep-mascot"))?;
+        app.set_keep_mascot(true);
+        assert!(!app.keep_mascot);
+        assert!(app.notice.as_ref().is_some_and(|(_, error)| *error));
+        Ok(())
+    }
 
     #[test]
     fn settings_smoke() -> Result<()> {

@@ -36,10 +36,34 @@ impl HitRegion {
         })
     }
 }
+/// Rounded pill matching the visible close button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitPill(pub HitRect);
+impl HitPill {
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        let r = self.0;
+        let radius = r.height.min(r.width) / 2.;
+        let center_x = x.clamp(r.x + radius, r.x + r.width - radius);
+        (x - center_x).powi(2) + (y - (r.y + r.height / 2.)).powi(2) <= radius.powi(2)
+    }
+
+    pub fn rows(self) -> impl Iterator<Item = (i32, i32, i32, i32)> {
+        let r = self.0;
+        let radius = r.height.min(r.width) / 2.;
+        (r.y.floor() as i32..(r.y + r.height).ceil() as i32).filter_map(move |y| {
+            let dy = y as f32 + 0.5 - (r.y + r.height / 2.);
+            let dx = (radius * radius - dy * dy).max(0.).sqrt();
+            let x = (r.x + radius - dx - 0.5).ceil() as i32;
+            let end = (r.x + r.width - radius + dx - 0.5).floor() as i32 + 1;
+            (dy.abs() <= radius && end > x).then_some((x, y, end - x, 1))
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct InputRegions {
     pub stop: Option<HitRegion>,
     pub grip: Option<HitRegion>,
+    pub close: Option<HitPill>,
 }
 
 pub fn position_path() -> Option<PathBuf> {
@@ -146,6 +170,8 @@ pub struct HudState {
     grip: Option<Grip>,
     landing: f32,
     dismiss: f32,
+    /// Seconds left to choose Close mascot after a right-click.
+    menu: f32,
     idle_time: f32,
     level_from: f32,
     level_age: f32,
@@ -174,6 +200,7 @@ impl HudState {
             grip: None,
             landing: 0.,
             dismiss: 0.,
+            menu: 0.,
             idle_time: 0.,
             level_from: 0.,
             level_age: 0.,
@@ -244,6 +271,9 @@ impl HudState {
         }
     }
     pub fn activity(&self) -> &str {
+        if self.menu_open() {
+            return "Close mascot";
+        }
         if self.recording() {
             return "Listening";
         }
@@ -283,6 +313,20 @@ impl HudState {
     pub fn grip_ready(&self) -> bool {
         self.connected && !self.busy() && self.flight.is_none() && !self.still()
     }
+    pub fn menu_open(&self) -> bool {
+        self.menu > 0.
+    }
+    /// Offered only at rest, so the mascot cannot take Stop away from a running task.
+    fn menu_ready(&self) -> bool {
+        self.idle() && self.grip_ready() && !self.held()
+    }
+    pub fn toggle_menu(&mut self) {
+        self.menu = if self.menu_ready() && !self.menu_open() {
+            5.
+        } else {
+            0.
+        }
+    }
     pub fn held(&self) -> bool {
         self.grip.is_some()
     }
@@ -290,7 +334,7 @@ impl HudState {
         !self.gliding() && self.finished() && !self.control.reply.is_empty() && self.dismiss > 0.
     }
     pub fn pill_visible(&self) -> bool {
-        !self.idle() && (!self.finished() || self.control.reply.is_empty())
+        self.menu_open() || !self.idle() && (!self.finished() || self.control.reply.is_empty())
     }
     pub fn gliding(&self) -> bool {
         self.flight.is_some_and(Flight::gliding)
@@ -307,6 +351,8 @@ impl HudState {
     pub fn next_wakeup(&self) -> Option<f32> {
         if !self.shown() || self.still() {
             None
+        } else if self.menu_open() {
+            Some(self.menu)
         } else if self.idle() && self.fidgets && !self.reduced_motion {
             Some(9. - self.idle_time)
         } else if self.finished() && self.dismiss > 0. {
@@ -529,6 +575,11 @@ impl HudState {
         if !self.busy() {
             self.stop_hover = false
         }
+        self.menu = if self.menu_ready() {
+            (self.menu - dt).max(0.)
+        } else {
+            0.
+        };
         if !self.shown() {
             self.avatar.settle(Motion::default());
             self.idle_time = 0.;
@@ -614,10 +665,14 @@ impl HudState {
                 .min(self.width - width - 6.)
                 .max(6.)
                 .round(),
-            y: (if y >= 90. { y - 78. } else { y + SIZE - 24. })
-                .min(self.height - 54.)
-                .max(8.)
-                .round(),
+            y: (if y >= 90. {
+                y - 78.
+            } else {
+                y + SIZE * (1. - TIP[1]) + 6.
+            })
+            .min(self.height - 54.)
+            .max(8.)
+            .round(),
             width,
             height: 46.,
         }
@@ -637,6 +692,7 @@ impl HudState {
                 width: SIZE * 0.54,
                 height: SIZE * 0.62,
             })),
+            close: self.menu_open().then_some(HitPill(pill)),
         }
     }
 }
@@ -678,6 +734,63 @@ mod tests {
         assert!(!h.shown());
         h.set_listening(true);
         assert!(h.shown() && h.recording());
+    }
+    #[test]
+    fn close_pill_input_matches_rounded_shape() {
+        let pill = HitPill(HitRect {
+            x: 10.,
+            y: 20.,
+            width: 140.,
+            height: 46.,
+        });
+        let rows: Vec<_> = pill.rows().collect();
+        for y in 19..67 {
+            for x in 9..151 {
+                let covered = rows
+                    .iter()
+                    .any(|&(left, top, width, _)| y == top && x >= left && x < left + width);
+                assert_eq!(covered, pill.contains(x as f32 + 0.5, y as f32 + 0.5));
+            }
+        }
+        assert!(pill.contains(12., 43.));
+        assert!(!pill.contains(10., 20.));
+    }
+
+    #[test]
+    fn close_menu_times_out_and_yields_to_work() {
+        let mut h = hud();
+        h.tick(8.);
+        h.toggle_menu();
+        assert!(h.pill_visible() && h.input_regions(h.pill(90.)).close.is_some());
+        assert_eq!(h.next_wakeup(), Some(5.));
+        h.tick(5.);
+        assert!(!h.menu_open() && !h.pill_visible());
+        h.toggle_menu();
+        h.toggle_menu();
+        assert!(!h.menu_open());
+        for start in ["thinking", "listening", "acting", "observing", "permission"] {
+            h.toggle_menu();
+            assert!(h.menu_open());
+            h.update(ControlState {
+                active: true,
+                ..event(h.control.seq + 1, start, "")
+            });
+            assert!(!h.menu_open(), "{start}");
+            h.toggle_menu();
+            assert!(!h.menu_open(), "{start}");
+            assert!(h.input_regions(h.pill(90.)).stop.is_some());
+            h.update(ControlState::idle(h.control.seq + 1));
+            h.tick(1.);
+        }
+        h.toggle_menu();
+        let [x, y] = h.tip();
+        assert!(h.begin_drag(x, y) && !h.menu_open());
+        h.toggle_menu();
+        assert!(!h.menu_open());
+        h.end_drag();
+        h.toggle_menu();
+        h.disconnect();
+        assert!(!h.menu_open());
     }
     #[test]
     fn software_idle_gesture_runs_once() {

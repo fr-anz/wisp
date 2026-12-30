@@ -231,6 +231,31 @@ pub fn mascot_color(value: Option<&str>) -> Result<String> {
     wisp_protocol::mascot_color(&config_dir()?, value)
 }
 
+pub fn read_keep_mascot(dir: &Path) -> Result<bool> {
+    let path = dir.join("keep-mascot");
+    match wisp_protocol::read_settings(&path) {
+        Ok(text) => match text.trim() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            _ => anyhow::bail!("Invalid {}", path.display()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
+pub fn write_keep_mascot(dir: &Path, keep: bool) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{}", if keep { "on" } else { "off" })?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join("keep-mascot"))?;
+    Ok(())
+}
+
 pub fn stored(url: &str) -> bool {
     keyring::has_secret(url)
 }
@@ -433,6 +458,30 @@ pub fn apply_voice(settings: &Settings) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn keep_mascot_setting_is_private_atomic_and_validated() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("wisp");
+        let path = dir.join("keep-mascot");
+        assert!(read_keep_mascot(&dir)?);
+        write_keep_mascot(&dir, false)?;
+        assert!(!read_keep_mascot(&dir)?);
+        assert_eq!(fs::read_to_string(&path)?.trim(), "off");
+        let old = fs::metadata(&path)?;
+        write_keep_mascot(&dir, true)?;
+        let new = fs::metadata(&path)?;
+        assert_ne!(old.ino(), new.ino());
+        assert_eq!(new.mode() & 0o777, 0o600);
+        assert!(read_keep_mascot(&dir)?);
+        assert_eq!(fs::read_to_string(&path)?.trim(), "on");
+        fs::write(&path, "invalid")?;
+        assert!(read_keep_mascot(&dir).is_err());
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink("missing", &path)?;
+        assert!(read_keep_mascot(&dir).is_err());
+        Ok(())
+    }
 
     #[test]
     fn live_preview_uses_config_presence_and_only_discloses_origin() -> Result<()> {
