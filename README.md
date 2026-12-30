@@ -12,7 +12,7 @@ Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ow
 
 Wisp ships as a **single pure-Rust executable**. It provides settings (`wisp` or `wisp app`), the background daemon (`wisp daemon`), the mascot HUD (`wisp hud`), voice and desktop commands, and isolated worker processes. It runs without GTK, Qt or Python.
 
-The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**.
+The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**; when idle, right-click the mascot for **Close mascot**.
 
 > [!WARNING]
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
@@ -51,7 +51,7 @@ Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 
 ### Open the desktop app
 
-Launch **Wisp** from the desktop launcher after installation, or run `wisp` or `wisp app`. Opening it starts the daemon and the mascot if they aren’t running. Closing it also closes the mascot, once any current task ends. The daemon keeps running, so shortcuts still work. The settings window has four tabs.
+Launch **Wisp** from the desktop launcher after installation, or run `wisp` or `wisp app`. Opening it starts the daemon and the mascot if they aren’t running. By default the mascot stays when the app closes; turn off **Keep mascot when the app closes** on the Control tab to close it after any current task ends. To close the mascot without the app, right-click it while idle and click **Close mascot**. The daemon keeps running, so shortcuts still work. The settings window has four tabs.
 
 - **Control** shows live status, runs typed goals and offers **Start Live**, **Push-to-Talk** and **Stop**. Start or restart the daemon, launch or reload the HUD and pick the mascot color here.
 - **Provider & Models** starts ChatGPT browser sign-in with one click. Choose SubQ AI, OpenAI API, OpenRouter, Local (Ollama or LM Studio) or Custom for compatible endpoints. Refresh the live model picker or enter a model, then set thinking effort.

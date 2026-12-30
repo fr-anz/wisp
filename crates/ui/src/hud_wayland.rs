@@ -1,6 +1,6 @@
 //! Native overlay. All Wayland objects and pose changes live on the UI thread.
 use crate::{
-    hud_state::{HudState, InputRegions},
+    hud_state::{HitRegion, HudState, InputRegions},
     renderer::{AvatarRenderer, HudCompositor},
 };
 use anyhow::{Context, Result, ensure};
@@ -447,14 +447,14 @@ impl Window {
         }
     }
 
-    fn over_stop(&self) -> bool {
+    fn over(&self, region: impl FnOnce(InputRegions) -> Option<HitRegion>) -> bool {
         self.cursor
-            .zip(self.regions.and_then(|r| r.stop))
+            .zip(self.regions.and_then(region))
             .is_some_and(|([x, y], r)| r.contains(x, y))
     }
     fn motion(&mut self, position: Option<[f32; 2]>) {
         self.cursor = position;
-        let hover = self.over_stop();
+        let hover = self.over(|r| r.stop);
         if hover != self.hud.stop_hover {
             self.hud.stop_hover = hover;
             self.dirty |= !self.hud.still();
@@ -475,19 +475,29 @@ impl Window {
         }
     }
     fn press(&mut self) {
-        if self.over_stop() {
+        if self.over(|r| r.stop) {
             tokio::task::spawn_blocking(|| {
                 if let Err(e) = ipc::request_sync(Command::Stop, 0, RequestOwnership::Connection) {
                     eprintln!("Wisp Stop: {e}")
                 }
             });
-        } else if let Some([x, y]) = self.cursor
+        } else if self.hud.menu_open()
             && self
-                .regions
-                .and_then(|r| r.grip)
-                .is_some_and(|r| r.contains(x, y))
+                .cursor
+                .zip(self.regions.and_then(|r| r.close))
+                .is_some_and(|([x, y], r)| r.contains(x, y))
+        {
+            self.closed = true;
+        } else if let Some([x, y]) = self.cursor
+            && self.over(|r| r.grip)
         {
             self.dirty |= self.hud.begin_drag(x, y);
+        }
+    }
+    fn menu(&mut self) {
+        if self.over(|r| r.grip) {
+            self.hud.toggle_menu();
+            self.dirty = true;
         }
     }
 }
@@ -554,6 +564,11 @@ impl Surface {
         if win.regions != Some(regions) {
             let region = self.compositor.create_region(qh, ());
             for hit in [regions.stop, regions.grip].into_iter().flatten() {
+                for (x, y, width, height) in hit.rows() {
+                    region.add(x, y, width, height)
+                }
+            }
+            if let Some(hit) = regions.close {
                 for (x, y, width, height) in hit.rows() {
                     region.add(x, y, width, height)
                 }
@@ -695,10 +710,10 @@ async fn display(renderer: HudCompositor, gnome: bool) -> Result<()> {
             _ = sleep(delay.unwrap_or_default().saturating_sub(last.elapsed())), if delay.is_some() => timer = true,
         }
         let now = Instant::now();
-        let animated = win.hud.needs_redraw();
+        let (animated, menu) = (win.hud.needs_redraw(), win.hud.menu_open());
         win.hud.tick((now - last).as_secs_f32());
         last = now;
-        win.dirty |= timer || (animated && !win.hud.needs_redraw());
+        win.dirty |= timer || (animated && !win.hud.needs_redraw()) || menu != win.hud.menu_open();
         if let Some(event) = update {
             win.update(event, &dir)
         }
@@ -909,6 +924,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Window {
                 state: WEnum::Value(ButtonState::Released),
                 ..
             } => win.release(),
+            Event::Button {
+                button: 0x111,
+                state: WEnum::Value(ButtonState::Pressed),
+                ..
+            } => win.menu(),
             _ => (),
         }
     }
@@ -1002,6 +1022,42 @@ mod tests {
         assert!(win.hud.held());
         win.motion(Some([250., 250.]));
         assert_ne!(win.hud.rest, [500., 500.]);
+    }
+
+    #[test]
+    fn right_click_offers_close_and_a_task_withdraws_it() {
+        let mut win = Window::new(false);
+        win.resize(800, 600);
+        win.hud.settle([500., 500.]);
+        win.hud.update(ControlState::idle(1));
+        let refresh = |win: &mut Window| {
+            win.regions = Some(win.hud.input_regions(win.hud.pill(90.)));
+            win.regions.unwrap()
+        };
+        let center = |r: crate::hud_state::HitRect| Some([r.x + r.width / 2., r.y + r.height / 2.]);
+        let grip = refresh(&mut win).grip.unwrap();
+        win.motion(Some([1., 1.]));
+        win.menu();
+        assert!(!win.hud.menu_open());
+        win.motion(center(grip.0));
+        win.menu();
+        let close = refresh(&mut win).close.unwrap();
+        win.motion(center(close.0));
+        // The daemon starts work before the next frame, so the old button is still on screen.
+        win.hud.update(ControlState {
+            phase: "thinking".into(),
+            active: true,
+            ..ControlState::idle(2)
+        });
+        win.press();
+        assert!(!win.closed);
+        win.hud.update(ControlState::idle(3));
+        win.motion(center(grip.0));
+        win.menu();
+        refresh(&mut win);
+        win.motion(center(close.0));
+        win.press();
+        assert!(win.closed);
     }
 
     #[test]

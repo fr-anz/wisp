@@ -111,11 +111,19 @@ pub fn working() -> bool {
 
 /// Run on a worker after the settings window closes. A reopened window
 /// takes ownership of the HUD, even during the final grace period.
-pub fn wait_until_idle_then_close_hud(reopened: impl FnMut() -> bool) -> Result<()> {
-    wait_for_idle(reopened, working, std::thread::sleep, close_hud)
+/// The wait applies even when the mascot stays, because work the app started ends with its process.
+pub fn finish(keep_mascot: bool, reopened: impl FnMut() -> bool) -> Result<()> {
+    wait_for_idle(
+        keep_mascot,
+        reopened,
+        working,
+        std::thread::sleep,
+        close_hud,
+    )
 }
 
 fn wait_for_idle(
+    keep_mascot: bool,
     mut reopened: impl FnMut() -> bool,
     mut active: impl FnMut() -> bool,
     mut sleep: impl FnMut(Duration),
@@ -130,7 +138,11 @@ fn wait_for_idle(
         idle = if active() { 0 } else { idle + 1 };
         sleep(Duration::from_millis(400));
     }
-    if reopened() { Ok(()) } else { close() }
+    if reopened() || keep_mascot {
+        Ok(())
+    } else {
+        close()
+    }
 }
 
 pub fn runtime_dir() -> Result<PathBuf> {
@@ -260,20 +272,23 @@ mod tests {
 
     #[test]
     fn activity_resets_the_idle_count() -> Result<()> {
-        let mut samples = [false, true, true, false, false].into_iter();
-        let mut waits = vec![];
-        let mut closed = false;
-        wait_for_idle(
-            || false,
-            || samples.next().unwrap(),
-            |delay| waits.push(delay),
-            || {
-                closed = true;
-                Ok(())
-            },
-        )?;
-        assert!(closed);
-        assert_eq!(waits, [Duration::from_millis(400); 5]);
+        for keep in [false, true] {
+            let mut samples = [false, true, true, false, false].into_iter();
+            let mut waits = vec![];
+            let mut closed = false;
+            wait_for_idle(
+                keep,
+                || false,
+                || samples.next().unwrap(),
+                |delay| waits.push(delay),
+                || {
+                    closed = true;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(closed, !keep);
+            assert_eq!(waits, [Duration::from_millis(400); 5]);
+        }
         Ok(())
     }
 
@@ -283,6 +298,7 @@ mod tests {
         for reopen_after in 0..=2 {
             let waits = Cell::new(0);
             wait_for_idle(
+                false,
                 || waits.get() == reopen_after,
                 || false,
                 |_| waits.set(waits.get() + 1),
