@@ -106,6 +106,95 @@ async fn memory_bounds_reset_and_logout() {
     }
 }
 
+fn legacy_message_cache(dir: &std::path::Path) -> SkillCache {
+    let entry = |pattern: &str, steps: &[&str]| {
+        serde_json::json!({
+            "id": uuid::Uuid::new_v4(),
+            "pattern": pattern,
+            "app_id": "firefox",
+            "steps": steps,
+            "hits": 0,
+            "failures": 0,
+            "last_used": 0,
+        })
+    };
+    let entries = [
+        entry("wait locally", &["wait"]),
+        entry("message Alice {arg0}", &["submit {arg0}"]),
+        entry("message Alice {arg0}", &["type {arg0}", "key Return"]),
+        entry("message Alice {arg0}", &["click 20 30", "type {arg0}"]),
+    ];
+    let path = dir.join("legacy-skills.json");
+    std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+    SkillCache::open(path).unwrap()
+}
+
+#[tokio::test]
+async fn reset_does_not_restore_committing_replay_for_changed_instructions() {
+    let (dir, e) = setup();
+    *e.skills.lock().unwrap() = Some(legacy_message_cache(dir.path()));
+    // Only the instruction changes; the focused app/window stays the same.
+    for reset in [false, true] {
+        if reset {
+            e.state
+                .lock()
+                .unwrap()
+                .memory
+                .push(turn("message Alice hello"));
+            e.handle(Reset).await.unwrap();
+            assert!(e.state.lock().unwrap().memory.is_empty());
+        }
+        let skills = e.skills.lock().unwrap();
+        let cache = skills.as_ref().unwrap();
+        assert!(cache.match_goal("wait locally", Some("firefox")).is_some());
+        assert!(
+            cache
+                .match_goal("message Alice hello", Some("firefox"))
+                .is_none()
+        );
+        assert!(
+            cache
+                .match_goal("message Alice later but do not send", Some("firefox"))
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn reset_does_not_restore_committing_replay_for_changed_window() {
+    let (dir, e) = setup();
+    *e.skills.lock().unwrap() = Some(legacy_message_cache(dir.path()));
+    let original = crate::linux::desktop::Window {
+        id: 7,
+        pid: 6,
+        app_id: "firefox".into(),
+        title: "Alice".into(),
+        is_focused: true,
+        workspace_id: 1,
+        layout: serde_json::Value::Null,
+    };
+    let mut changed = original.clone();
+    changed.id = 8;
+    // Only the window changes; the app and instruction stay identical.
+    for reset in [false, true] {
+        if reset {
+            e.handle(Reset).await.unwrap();
+        }
+        let skills = e.skills.lock().unwrap();
+        let cache = skills.as_ref().unwrap();
+        assert!(cache.match_goal("wait locally", Some("firefox")).is_some());
+        for window in [&original, &changed] {
+            assert!(
+                cache
+                    .match_goal("message Alice hello", Some(&window.app_id))
+                    .is_none(),
+                "window {}",
+                window.id
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn talk_and_ptt_redirect_before_reacquiring_busy_lock() {
     for command in [Talk, Ptt] {
