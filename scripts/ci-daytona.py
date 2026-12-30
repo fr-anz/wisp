@@ -163,7 +163,7 @@ def create_sandbox_with_retry(
     sleep: Callable[[float], None] = time.sleep,
     jitter: Callable[[], float] = random.random,
 ) -> T:
-    """Retry sandbox creation on transient Daytona capacity limits up to wait_timeout."""
+    """Limit elapsed time before retries; running attempts count but are not cancelled."""
     start = monotonic()
     interval = max(1.0, float(retry_interval))
     cap = max(interval, float(max_interval))
@@ -191,6 +191,11 @@ def create_sandbox_with_retry(
                 flush=True,
             )
             sleep(delay)
+            elapsed = monotonic() - start
+            if elapsed >= float(wait_timeout):
+                raise SystemExit(
+                    f"Timed out after {elapsed:.0f}s waiting for Daytona capacity: {exc}"
+                ) from exc
             interval = min(cap, interval * 1.5)
 
 
@@ -465,7 +470,10 @@ def parse_args() -> argparse.Namespace:
         "--capacity-wait-timeout",
         type=int,
         default=600,
-        help="Max seconds to wait and retry when Daytona capacity is full (default: 600).",
+        help=(
+            "Elapsed seconds allowed before a capacity retry (default: 600); "
+            "running creation attempts count toward the limit but are not cancelled."
+        ),
     )
     parser.add_argument(
         "--capacity-retry-interval",
