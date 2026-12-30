@@ -4,7 +4,8 @@ use Command::*;
 fn setup() -> (tempfile::TempDir, Engine) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    (dir, Engine::new(path).unwrap())
+    let sessions = crate::chatgpt::Sessions::isolated();
+    (dir, Engine::with_sessions(path, sessions).unwrap())
 }
 
 #[test]
