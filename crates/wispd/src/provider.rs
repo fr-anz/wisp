@@ -208,7 +208,7 @@ pub struct Compatible {
 }
 impl Compatible {
     fn new(config: Config) -> Result<Self> {
-        let url = reqwest::Url::parse(&config.endpoint)?;
+        let url = reqwest::Url::parse(&config.endpoint).context(SafeMessage::PROVIDER_URL)?;
         let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
         ensure!(
             (url.scheme() == "https" || (url.scheme() == "http" && local))
@@ -366,7 +366,7 @@ fn parse_completion(body: &[u8]) -> Result<Proposal> {
 pub enum Provider {
     ChatGpt(Account),
     Compatible(Compatible),
-    Disabled(String),
+    Disabled(SafeMessage),
 }
 impl Provider {
     pub fn load(path: &Path) -> Self {
@@ -375,16 +375,18 @@ impl Provider {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Self::ChatGpt(Account::default());
             }
-            Err(_) => return Self::Disabled("Cannot read provider.toml".into()),
+            Err(_) => return Self::Disabled(SafeMessage::PROVIDER_CONFIG),
         };
-        match toml::from_str(&text)
-            .ok()
-            .and_then(|c| Compatible::new(c).ok())
-        {
-            Some(c) => Self::Compatible(c),
-            None => {
-                Self::Disabled("Invalid provider.toml. Check endpoint, model and options.".into())
-            }
+        let Ok(config) = toml::from_str(&text) else {
+            return Self::Disabled(SafeMessage::PROVIDER_CONFIG);
+        };
+        match Compatible::new(config) {
+            Ok(provider) => Self::Compatible(provider),
+            Err(error) => Self::Disabled(
+                error
+                    .downcast::<SafeMessage>()
+                    .unwrap_or(SafeMessage::PROVIDER_CONFIG),
+            ),
         }
     }
     pub async fn warm(&mut self) {
@@ -420,7 +422,7 @@ impl Provider {
                 a.effort = effort;
                 Ok(())
             }
-            Self::Disabled(reason) => bail!("{reason}"),
+            Self::Disabled(reason) => bail!(*reason),
         }
     }
     pub fn status(&self) -> String {
@@ -430,7 +432,7 @@ impl Provider {
                 "Chat Completions · {} · {} · vision {}",
                 c.url, c.config.model, c.config.vision
             ),
-            Self::Disabled(reason) => reason.clone(),
+            Self::Disabled(reason) => reason.to_string(),
         };
         if let Some(effort) = self.effort() {
             status.push_str(&format!(" · effort {effort}"));
@@ -482,13 +484,13 @@ impl Provider {
                 "{} · {} · provider charges may apply",
                 c.url, c.config.model
             )),
-            Self::Disabled(reason) => bail!("{reason}"),
+            Self::Disabled(reason) => bail!(*reason),
         }
     }
     pub async fn select(&mut self, path: &Path, slug: Option<String>) -> Result<String> {
         match self {
             Self::ChatGpt(a) => a.select(slug).await,
-            Self::Disabled(reason) => bail!("{reason}"),
+            Self::Disabled(reason) => bail!(*reason),
             Self::Compatible(c) => {
                 if let Some(model) = slug {
                     c.update(path, |config| config.model = model)?;
@@ -534,7 +536,7 @@ impl Provider {
             let result = match self {
                 Self::ChatGpt(a) => a.infer(input, &check).await,
                 Self::Compatible(c) => c.infer(input, &check).await,
-                Self::Disabled(reason) => bail!("{reason}"),
+                Self::Disabled(reason) => bail!(*reason),
             };
             let Err(error) = &result else { return result };
             if !matches!(error.downcast_ref(), Some(InferenceError::Transient(_))) {
@@ -712,9 +714,9 @@ mod tests {
         assert_eq!(status.effort, "low");
         assert_eq!(status.summary, provider.status());
         assert!(!status.busy && !status.signed_in && !status.plan_use_disabled);
-        let disabled = Provider::Disabled("invalid configuration".into()).status_snapshot();
+        let disabled = Provider::Disabled(SafeMessage::PROVIDER_CONFIG).status_snapshot();
         assert_eq!(disabled.kind, ProviderKind::Disabled);
-        assert_eq!(disabled.summary, "invalid configuration");
+        assert_eq!(disabled.summary, SafeMessage::PROVIDER_CONFIG.to_string());
         assert!(disabled.endpoint.is_none() && disabled.model.is_none());
         Ok(())
     }

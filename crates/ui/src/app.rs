@@ -387,6 +387,10 @@ struct WispApp {
     colors: Option<(mpsc::Sender<String>, thread::JoinHandle<()>)>,
 }
 
+fn notice_text(message: &str) -> (String, &str) {
+    (message.chars().take(240).collect(), message)
+}
+
 impl WispApp {
     fn new(renderer: AvatarRenderer, mailbox: Option<Mailbox>) -> Result<Self> {
         let smoke = mailbox.is_none();
@@ -410,12 +414,12 @@ impl WispApp {
                 }
                 Err(e) => {
                     preset = 5;
-                    notice = Some((e.to_string(), true));
+                    notice = Some((backend::error_notice(&e), true));
                 }
             }
             match backend::read::<Settings>(&root.join("config.toml")) {
                 Ok(s) => settings = s.unwrap_or_default(),
-                Err(e) => notice = Some((e.to_string(), true)),
+                Err(e) => notice = Some((backend::error_notice(&e), true)),
             }
             if let Ok(color) = backend::mascot_color(None)
                 && let Some(c) = rgb(&color)
@@ -424,11 +428,11 @@ impl WispApp {
             }
             match system::enabled(&system::autostart_dir()?.join("wisp.desktop")) {
                 Ok(enabled) => login = Some(enabled),
-                Err(e) => notice = Some((e.to_string(), true)),
+                Err(e) => notice = Some((backend::error_notice(&e), true)),
             }
             match backend::read_toggle(&root, Toggle::KeepMascot) {
                 Ok(keep) => keep_mascot = keep,
-                Err(e) => notice = Some((e.to_string(), true)),
+                Err(e) => notice = Some((backend::error_notice(&e), true)),
             }
         }
         draft.chat_effort = settings.reasoning_effort;
@@ -524,7 +528,7 @@ impl WispApp {
         }
     }
     fn error(&mut self, e: anyhow::Error) {
-        self.notice = Some((e.to_string(), true));
+        self.notice = Some((backend::error_notice(&e), true));
     }
     fn set_keep_mascot(&mut self, keep: bool) {
         match backend::write_toggle(&self.root, Toggle::KeepMascot, keep) {
@@ -823,14 +827,16 @@ impl WispApp {
                         self.action(|| backend::send(Command::Stop));
                     }
                     if let Some((message, error)) = &self.notice {
+                        let (visible, hover) = notice_text(message);
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(message.chars().take(240).collect::<String>())
-                                    .color(if *error { ERROR } else { MUTED }),
-                            )
+                            egui::Label::new(RichText::new(visible).color(if *error {
+                                ERROR
+                            } else {
+                                MUTED
+                            }))
                             .truncate(),
                         )
-                        .on_hover_text(message);
+                        .on_hover_text(hover);
                     }
                 });
             });
@@ -1847,6 +1853,35 @@ fn run_smoke_test() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_notices_and_hover_only_use_daemon_display_text() -> Result<()> {
+        use wisp_protocol::{Reply, privacy::HIDDEN_ERROR};
+        let mut app = WispApp::new(AvatarRenderer::software(), None)?;
+        let secret = "Recognizer setup: /missing/token=planted-token";
+        let safe = format!(
+            "Error: {}",
+            wisp_protocol::safe_message::SafeMessage::PASSWORD_CHECK_FAILED
+        );
+        for display in [None, Some(HIDDEN_ERROR), Some(safe.as_str())] {
+            let mut reply = Reply::new(uuid::Uuid::nil(), uuid::Uuid::nil(), false, secret);
+            reply.display_error = display.map(str::to_owned);
+            let wire = serde_json::to_vec(&reply)?;
+            let received: Reply = serde_json::from_slice(&wire)?;
+            app.error(received.into_result().unwrap_err());
+            let (message, true) = app.notice.as_ref().unwrap() else {
+                panic!("expected error")
+            };
+            let (visible, hover) = notice_text(message);
+            for text in [visible.as_str(), hover] {
+                assert_eq!(text, display.unwrap_or(HIDDEN_ERROR));
+                assert!(!text.contains("planted-token"));
+            }
+        }
+        app.error(anyhow::anyhow!(secret));
+        assert_eq!(app.notice.unwrap().0, HIDDEN_ERROR);
+        Ok(())
+    }
 
     #[test]
     fn mascot_setting_only_changes_after_successful_save() -> Result<()> {

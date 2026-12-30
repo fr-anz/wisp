@@ -70,9 +70,9 @@ impl Stt {
         if preference != SttBackend::Whisper {
             let runtime = self.0.get().await;
             if select(preference, runtime.is_ok()) == SttBackend::Parakeet {
-                return Ok(Recognizer::Parakeet(runtime.map_err(|e| {
-                    anyhow::anyhow!("Parakeet unavailable ({e}). Run wisp models install-parakeet")
-                })?));
+                return Ok(Recognizer::Parakeet(runtime.context(
+                    "Parakeet unavailable. Run wisp models install-parakeet",
+                )?));
             }
         }
         let (model, vad) = whisper()?;

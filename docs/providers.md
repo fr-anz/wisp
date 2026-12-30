@@ -34,7 +34,7 @@ Provider billing, retention and usage limits depend on your endpoint. Wisp does 
 
 ## Task errors
 
-Wisp's fixed safety and setup errors include recovery advice in the app and mascot. Spoken error replies use the same messages when enabled. Other error text still passes through the privacy filter; hidden errors say that Wisp hid a message because it may contain private information. Error details are not saved in session memory.
+Wisp's fixed safety and setup errors include recovery advice in the app and mascot. When Wisp synthesizes a task error, it speaks the same text shown in the mascot bubble. Other failures may play a cue or stay silent. Other error text passes through the privacy filter. If Wisp hides a message, it explains that the message may contain private information. Error details are not saved in session memory.
 
 ## Live settings
 

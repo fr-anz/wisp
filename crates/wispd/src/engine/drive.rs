@@ -756,7 +756,7 @@ impl Engine {
                     Some(kb) => kb,
                     None => tokio::task::spawn_blocking(Keyboard::open)
                         .await?
-                        .map_err(|err| anyhow::anyhow!("Virtual keyboard unavailable: {err}"))?,
+                        .context("Virtual keyboard unavailable")?,
                 };
                 let mut sink = DesktopKeys {
                     keyboard: &kb,

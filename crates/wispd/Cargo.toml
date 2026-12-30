@@ -33,3 +33,6 @@ ndarray.workspace = true
 parakeet-rs.workspace = true
 wisp-audio.workspace = true
 wisp-capture.workspace = true
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }

@@ -551,8 +551,7 @@ async fn request(command: Command, delay_secs: u8, ownership: RequestOwnership) 
         reply.version == VERSION && reply.id == req.id,
         "Unexpected daemon response"
     );
-    ensure!(reply.ok, "{}", reply.message);
-    Ok(reply.message)
+    Ok(reply.into_result()?.message)
 }
 
 #[cfg(test)]

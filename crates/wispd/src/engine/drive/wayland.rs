@@ -1,6 +1,6 @@
 //! Single-output capture and input: direct wlr protocols or a portal lease.
 //! A watch slot overwrites queued frames even during inference.
-use super::portal::Lease;
+use super::portal::{Failure, Lease};
 use crate::linux::desktop::Desktop;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -254,7 +254,7 @@ fn jpeg(rgb: &[u8], (w, h): (u32, u32), quality: u8) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) type Slot = Option<Result<Arc<Frame>, String>>;
+pub(super) type Slot = Option<Result<Arc<Frame>, Failure>>;
 enum Source {
     Wlr(std::os::unix::net::UnixStream),
     Portal(Lease),
@@ -287,7 +287,7 @@ impl Stream {
         let (tx, rx) = watch::channel(None);
         std::thread::spawn(move || {
             if let Err(e) = produce(conn, &tx, flip_y) {
-                let _ = tx.send(Some(Err(e.to_string())));
+                let _ = tx.send(Some(Err(Failure::new(e))));
             }
         });
         Ok(Self {
@@ -315,7 +315,7 @@ impl Stream {
         loop {
             // Drop the watch guard before scanning pixels so capture can continue.
             let current = self.frames.borrow_and_update().clone();
-            let frame = current.transpose().map_err(anyhow::Error::msg)?;
+            let frame = current.transpose().map_err(|e| e.error())?;
             if let Some(f) = &frame
                 && f.started > baseline.started
                 && (f.size != baseline.size
@@ -344,7 +344,7 @@ impl Stream {
                 self.frames.changed().await.context("Capture closed")?;
                 match self.frames.borrow_and_update().as_ref() {
                     Some(Ok(f)) if f.started >= after => return Ok(f.clone()),
-                    Some(Err(e)) => bail!("{e}"),
+                    Some(Err(e)) => return Err(e.error()),
                     _ => (),
                 }
             }
@@ -521,6 +521,10 @@ impl Keyboard {
         Ok(())
     }
 
+    fn manager_error(error: wayland_client::globals::BindError) -> anyhow::Error {
+        anyhow::Error::new(error).context(crate::safe_message::SafeMessage::VIRTUAL_KEYBOARD)
+    }
+
     pub fn open() -> Result<Self> {
         let desktop = Desktop::current();
         ensure!(desktop.supports_automation(), Desktop::UNSUPPORTED);
@@ -530,9 +534,7 @@ impl Keyboard {
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<State>(&conn)?;
         let q = &queue.handle();
-        let manager: KeyboardManager = globals
-            .bind(q, 1..=1, ())
-            .context("Compositor lacks zwp_virtual_keyboard_manager_v1")?;
+        let manager: KeyboardManager = globals.bind(q, 1..=1, ()).map_err(Self::manager_error)?;
         let seat: WlSeat = globals.bind(q, 1..=1, ()).context("No Wayland seat")?;
         let device = manager.create_virtual_keyboard(&seat, q, ());
         conn.roundtrip()
@@ -915,6 +917,22 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn missing_virtual_keyboard_keeps_the_recovery_message() {
+        use wayland_client::globals::BindError;
+        for cause in [BindError::NotPresent, BindError::UnsupportedVersion] {
+            let error = Keyboard::manager_error(cause).context("Virtual keyboard unavailable");
+            assert!(error.downcast_ref::<BindError>().is_some());
+            assert_eq!(
+                crate::speech::error_reply(&error),
+                format!(
+                    "Error: {}",
+                    crate::safe_message::SafeMessage::VIRTUAL_KEYBOARD
+                )
+            );
+        }
+    }
+
+    #[test]
     fn virtual_keyboard_maps_unicode_and_shortcuts_to_xkb_codes() {
         fn inspect(prepared: PreparedKeys, expected_keys: &[u32], expected_mask: u32) -> String {
             let PreparedKeys::Wlr {
@@ -1037,7 +1055,7 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert!(!changed && Arc::ptr_eq(&frame, &next));
-        tx.send_replace(Some(Err("Disconnected".into())));
+        tx.send_replace(Some(Err(Failure::new(anyhow::anyhow!("Disconnected")))));
         assert!(
             stream
                 .wait_for_change(&baseline, 0.5, Duration::ZERO)

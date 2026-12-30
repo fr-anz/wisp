@@ -28,6 +28,7 @@ build() {
 
 check() {
     cd "wisp-$pkgver"
+    # The daemon's syn-based error audit reads the unpacked workspace sources.
     cargo test --release --locked --workspace
 }
 

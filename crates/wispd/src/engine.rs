@@ -518,7 +518,7 @@ impl Engine {
                 provider.reset_chain();
             }
             if let Provider::Disabled(reason) = &*provider {
-                bail!("{reason}");
+                bail!(*reason);
             }
             return Ok(provider.status());
         }

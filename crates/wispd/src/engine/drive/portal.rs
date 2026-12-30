@@ -33,11 +33,52 @@ const EXITED: &str = "GNOME remote desktop helper exited";
 const MAX_JSON: usize = 65_536;
 const MAX_PAYLOAD: usize = 8192 * 8192 * 4;
 
-#[derive(Clone, Debug, PartialEq)]
+// The watch channels have multiple readers. Share the original cause and
+// reattach the typed context for each caller without parsing its wording.
+#[derive(Clone, Debug)]
+pub(super) struct Failure {
+    cause: Arc<anyhow::Error>,
+    message: Option<SafeMessage>,
+}
+
+impl Failure {
+    pub(super) fn new(cause: anyhow::Error) -> Self {
+        Self {
+            cause: Arc::new(cause),
+            message: None,
+        }
+    }
+
+    fn with_message(mut self, message: SafeMessage) -> Self {
+        self.message = Some(message);
+        self
+    }
+
+    pub(super) fn error(&self) -> anyhow::Error {
+        let cause = anyhow::Error::new(self.clone());
+        match self.message {
+            Some(message) => cause.context(message),
+            None => cause,
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.cause.fmt(f)
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.source()
+    }
+}
+
 enum Phase {
     Starting,
     Ready,
-    Failed(String),
+    Failed(Failure),
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -147,7 +188,7 @@ fn save_token(path: &PathBuf, token: &str) -> Result<()> {
 struct Shared {
     phase: watch::Sender<Phase>,
     frames: watch::Sender<Slot>,
-    waiters: Mutex<HashMap<u64, oneshot::Sender<Result<(), String>>>>,
+    waiters: Mutex<HashMap<u64, oneshot::Sender<Result<()>>>>,
     child: Mutex<Child>,
     unicode_text: AtomicBool,
     released: AtomicBool,
@@ -155,22 +196,22 @@ struct Shared {
 }
 
 impl Shared {
-    fn fail(&self, reason: &str) {
+    fn fail(&self, reason: Failure) {
         ASKING.send_replace(None);
         self.phase.send_if_modified(|phase| {
             let first = !matches!(phase, Phase::Failed(_));
             if first {
-                *phase = Phase::Failed(reason.into());
+                *phase = Phase::Failed(reason.clone());
             }
             first
         });
         let reason = match &*self.phase.borrow() {
             Phase::Failed(reason) => reason.clone(),
-            _ => reason.into(),
+            _ => reason,
         };
         self.frames.send_replace(Some(Err(reason.clone())));
         for (_, waiter) in self.waiters.lock().unwrap().drain() {
-            let _ = waiter.send(Err(reason.clone()));
+            let _ = waiter.send(Err(reason.error()));
         }
     }
 
@@ -178,7 +219,7 @@ impl Shared {
         let _ = self.child.lock().unwrap().kill();
     }
 
-    fn handle(&self, message: Message, payload: Vec<u8>) -> Result<()> {
+    fn handle(&self, message: Message, payload: Vec<u8>) -> Result<(), Failure> {
         match message {
             Message::Started {
                 token,
@@ -188,7 +229,9 @@ impl Shared {
                 if let Some(path) = &self.token
                     && !token.is_empty()
                 {
-                    save_token(path, &token).context(SafeMessage::SAVE_SHARING_PERMISSION)?;
+                    save_token(path, &token).map_err(|error| {
+                        Failure::new(error).with_message(SafeMessage::SAVE_SHARING_PERMISSION)
+                    })?;
                 }
                 ASKING.send_replace(None);
                 self.unicode_text.store(unicode_text, Ordering::Release);
@@ -205,21 +248,22 @@ impl Shared {
             Message::Failed { code, detail } => {
                 let detail = detail.unwrap_or_default();
                 let reason = match code.as_str() {
-                    "timeout" => CONSENT.into(),
-                    "denied" => DENIED.into(),
+                    "timeout" => Failure::new(anyhow::anyhow!(CONSENT)),
+                    "denied" => Failure::new(anyhow::anyhow!(DENIED)),
                     "devices" => {
                         // The remembered grant lacks input, so ask again next time.
                         if let Some(path) = &self.token {
                             let _ = std::fs::remove_file(path);
                         }
-                        DEVICES.into()
+                        Failure::new(anyhow::anyhow!(DEVICES))
                     }
-                    "missing" => {
-                        format!("Desktop screen capture needs libpipewire-0.3.so.0 ({detail})")
-                    }
-                    _ => format!("GNOME remote desktop failed ({code} {detail})"),
+                    "missing" => Failure::new(anyhow::anyhow!("{detail}"))
+                        .with_message(SafeMessage::PIPEWIRE),
+                    _ => Failure::new(anyhow::anyhow!(
+                        "GNOME remote desktop failed ({code} {detail})"
+                    )),
                 };
-                self.fail(&reason);
+                self.fail(reason);
             }
             Message::Frame {
                 width,
@@ -230,7 +274,9 @@ impl Shared {
                     || !(1..=8192).contains(&height)
                     || payload.len() != (width * height * 4) as usize
                 {
-                    bail!("Invalid frame from the GNOME helper");
+                    return Err(Failure::new(anyhow::anyhow!(
+                        "Invalid frame from the GNOME helper"
+                    )));
                 }
                 let (w, h) = scaled_size(width, height);
                 self.frames.send_replace(Some(Ok(Arc::new(Frame {
@@ -255,14 +301,20 @@ impl Shared {
             }
             Message::Done { id, error } => {
                 if let Some(waiter) = self.waiters.lock().unwrap().remove(&id) {
-                    let _ = waiter.send(error.map_or(Ok(()), Err));
+                    let result = match error {
+                        Some(error) => {
+                            Err(anyhow::anyhow!("GNOME rejected desktop input ({error})"))
+                        }
+                        None => Ok(()),
+                    };
+                    let _ = waiter.send(result);
                 }
             }
             Message::Closed => {
                 if !self.released.load(Ordering::SeqCst) {
                     STOPPED.send_modify(|n| *n += 1);
                 }
-                self.fail(CLOSED);
+                self.fail(Failure::new(anyhow::anyhow!(CLOSED)));
             }
         }
         Ok(())
@@ -284,17 +336,17 @@ fn read_replies(stdout: ChildStdout, shared: &Shared) {
             Ok(Some((message, payload))) => {
                 if let Err(error) = shared.handle(message, payload) {
                     shared.kill();
-                    break error.to_string();
+                    break error;
                 }
             }
-            Ok(None) => break EXITED.into(),
+            Ok(None) => break Failure::new(anyhow::anyhow!(EXITED)),
             Err(error) => {
                 shared.kill();
-                break error.to_string();
+                break Failure::new(error);
             }
         }
     };
-    shared.fail(&reason);
+    shared.fail(reason);
 }
 
 struct Session {
@@ -407,7 +459,7 @@ impl Lease {
         let mut phase = self.0.shared.phase.subscribe();
         loop {
             match &*phase.borrow_and_update() {
-                Phase::Failed(reason) => bail!("{reason}"),
+                Phase::Failed(reason) => return Err(reason.error()),
                 Phase::Ready => return Ok(()),
                 Phase::Starting => (),
             }
@@ -428,17 +480,13 @@ impl Lease {
         let (tx, rx) = oneshot::channel();
         self.0.shared.waiters.lock().unwrap().insert(id, tx);
         if let Phase::Failed(reason) = &*self.0.shared.phase.borrow() {
-            bail!("{reason}");
+            return Err(reason.error());
         }
         self.0.send(json!({"op": "sync", "id": id}));
         match timeout(Duration::from_secs(10), rx).await {
             Err(_) => bail!("GNOME remote desktop helper stopped responding"),
             Ok(Err(_)) => bail!(EXITED),
-            Ok(Ok(Err(error))) => match &*self.0.shared.phase.borrow() {
-                Phase::Failed(reason) => bail!("{reason}"),
-                _ => bail!("GNOME rejected desktop input ({error})"),
-            },
-            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(result)) => result,
         }
     }
 }
@@ -511,6 +559,10 @@ pub(super) mod tests {
 
     /// A Python stand-in for the helper. It records every command it receives.
     pub(in super::super) fn fake(body: &str, log: &std::path::Path) -> Lease {
+        fake_with_token(body, log, None)
+    }
+
+    fn fake_with_token(body: &str, log: &std::path::Path, token: Option<PathBuf>) -> Lease {
         let script = format!(
             r#"
 import json, struct, sys, time
@@ -524,10 +576,50 @@ log = open({log:?}, "a", buffering=1)
         Lease(
             Session::spawn(
                 Command::new("/usr/bin/python3").args(["-I", "-c", &script]),
-                None,
+                token,
             )
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn setup_failures_keep_context_and_diagnostics_for_each_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        for (body, message) in [
+            (
+                r#"send({"started":{"token":"new"}})"#,
+                SafeMessage::SAVE_SHARING_PERMISSION,
+            ),
+            (
+                r#"send({"failed":{"code":"missing","detail":"libpipewire-0.3.so.0 token=planted-token"}})"#,
+                SafeMessage::PIPEWIRE,
+            ),
+        ] {
+            // The log is a regular file, so it cannot contain a token file.
+            let lease = fake_with_token(body, &log, Some(log.join("permission")));
+            let error = lease.ready().await.unwrap_err();
+            assert!(error.chain().count() >= 2);
+            if body.contains("missing") {
+                assert!(format!("{error:#}").contains("token=planted-token"));
+            }
+            let mut frames = lease.frames();
+            let frame = timeout(Duration::from_secs(2), frames.wait_for(Option::is_some))
+                .await
+                .unwrap()
+                .unwrap();
+            let Some(Err(failure)) = &*frame else {
+                panic!("expected a capture failure")
+            };
+            let frame_error = failure.error();
+            drop(frame);
+            for error in [error, lease.sync().await.unwrap_err(), frame_error] {
+                assert_eq!(
+                    crate::speech::error_reply(&error),
+                    format!("Error: {message}")
+                );
+            }
+        }
     }
 
     #[tokio::test]
