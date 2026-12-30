@@ -66,9 +66,11 @@ pub(crate) fn application(name: &str) -> Result<&'static [&'static str]> {
 fn data_dirs() -> Vec<PathBuf> {
     let home = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
-    let paths =
-        env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let paths = env::var_os("XDG_DATA_DIRS")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     let dirs: Vec<_> = home
         .into_iter()
         .chain(env::split_paths(&paths))
@@ -88,34 +90,125 @@ pub(crate) fn startup_wm_class(path: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub(crate) fn desktop_named(name: &str) -> Result<(String, String)> {
-    for dir in data_dirs() {
-        let Ok(entries) = std::fs::read_dir(dir.join("applications")) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "desktop") || !path.is_file() {
-                continue;
+// Includes JSON framing, escaping and the truncation flag, not just display text.
+const APP_LIST_BYTES: usize = 8192;
+const APP_LIST_COUNT: usize = 256;
+const APP_NAME_CHARS: usize = 64;
+
+fn direction(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+}
+
+pub(crate) fn desktop_id(id: &str) -> bool {
+    crate::provider::safe(id, 255) && !id.contains('/') && !id.chars().any(direction)
+}
+
+fn app_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && !direction(*c) && !matches!(*c, '\u{2028}' | '\u{2029}'))
+        .take(APP_NAME_CHARS)
+        .collect()
+}
+
+fn entry_text(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut text = String::with_capacity(value.len());
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('s') => text.push(' '),
+                Some('n') => text.push('\n'),
+                Some('t') => text.push('\t'),
+                Some('r') => text.push('\r'),
+                Some(c) => text.push(c),
+                None => text.push('\\'),
             }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if id.eq_ignore_ascii_case(name)
-                || std::fs::read_to_string(&path).is_ok_and(|s| {
-                    s.lines()
-                        .find_map(|l| l.strip_prefix("Name="))
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                })
-            {
-                return Ok((
-                    id.into(),
-                    path.to_str().context("Invalid desktop path")?.into(),
-                ));
-            }
+        } else {
+            text.push(c);
         }
     }
-    bail!("No installed desktop entry for {name}")
+    text
+}
+
+/// Unusual IDs are exact-only. Never interpret spaces or punctuation as arguments.
+fn resolve_app(
+    apps: Vec<App>,
+    name: &str,
+    aliases: &[&str],
+    skip: fn(&str) -> bool,
+) -> Result<(String, String)> {
+    ensure!(desktop_id(name), "Invalid desktop ID");
+    let id = name.strip_suffix(".desktop").unwrap_or(name);
+    let legacy = name.len() <= 64
+        && name.bytes().any(|c| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
+    let exact = apps.iter().find(|app| app.id == name);
+    let app = if legacy {
+        exact
+            .or_else(|| apps.iter().find(|app| app.id == id))
+            .or_else(|| {
+                aliases
+                    .iter()
+                    .find_map(|id| apps.iter().find(|app| app.id == *id))
+            })
+            .or_else(|| {
+                apps.iter().find(|app| {
+                    app.id.eq_ignore_ascii_case(id) || app.name.eq_ignore_ascii_case(id)
+                })
+            })
+    } else {
+        exact
+    }
+    .context("No installed desktop entry matches the requested app")?;
+    ensure!(
+        !skip(&app.id) && !skip(&app.name) && !skip(&app_name(&app.name)),
+        "Password manager blocked"
+    );
+    Ok((app.id.clone(), app.path.clone()))
+}
+
+pub(crate) fn desktop_launch(
+    name: &str,
+    aliases: &[&str],
+    skip: fn(&str) -> bool,
+) -> Result<(String, String)> {
+    resolve_app(menu_apps(&data_dirs()), name, aliases, skip)
+}
+
+/// A task snapshot: stateless providers need it on every request.
+pub(crate) fn installed_apps(skip: fn(&str) -> bool) -> String {
+    app_list(menu_apps(&data_dirs()), skip)
+}
+
+fn app_list(mut apps: Vec<App>, skip: fn(&str) -> bool) -> String {
+    apps.retain(|app| !skip(&app.id) && !skip(&app.name) && !skip(&app_name(&app.name)));
+    // Stable ID order makes both truncation and provider request prefixes predictable.
+    apps.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let mut list = String::from("{\"apps\":[");
+    let mut truncated = false;
+    for (count, app) in apps.into_iter().enumerate() {
+        let item = serde_json::to_string(&[app.id, app_name(&app.name)])
+            .expect("app IDs and names serialize as JSON strings");
+        if count == APP_LIST_COUNT
+            || list.len() + usize::from(count > 0) + item.len() + "],\"truncated\":false}".len()
+                > APP_LIST_BYTES
+        {
+            truncated = true;
+            break;
+        }
+        if count > 0 {
+            list.push(',');
+        }
+        list.push_str(&item);
+    }
+    list.push_str(if truncated {
+        "],\"truncated\":true}"
+    } else {
+        "],\"truncated\":false}"
+    });
+    list
 }
 
 struct App {
@@ -135,23 +228,58 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn desktop_entries(dir: &std::path::Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            desktop_entries(&path, &format!("{prefix}{name}-"), files);
+        } else if let Some(stem) = name.strip_suffix(".desktop")
+            && path.is_file()
+        {
+            files.push((format!("{prefix}{stem}"), path));
+        }
+    }
+}
+
+fn executable(program: &str, paths: &[PathBuf]) -> bool {
+    let runnable = |path: PathBuf| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let path = PathBuf::from(program);
+    if path.is_absolute() {
+        runnable(path)
+    } else {
+        !program.contains('/') && paths.iter().any(|dir| runnable(dir.join(program)))
+    }
+}
+
 /// Apps shown in menus. An entry in an earlier directory hides later ones with its ID.
 fn menu_apps(dirs: &[PathBuf]) -> Vec<App> {
+    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let paths: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    menu_apps_with(dirs, &desktop, &paths)
+}
+
+fn menu_apps_with(dirs: &[PathBuf], desktop: &str, paths: &[PathBuf]) -> Vec<App> {
     let mut seen = std::collections::HashSet::new();
     let mut apps = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir.join("applications")) else {
-            continue;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            let (Some(id), Some(file)) = (path.file_stem().and_then(|s| s.to_str()), path.to_str())
-            else {
-                continue;
-            };
-            if path.extension().is_none_or(|e| e != "desktop") || !seen.insert(id.to_owned()) {
+        let mut files = Vec::new();
+        desktop_entries(&dir.join("applications"), "", &mut files);
+        // Resolve collisions between a nested ID and a literal hyphenated filename.
+        files.sort_unstable();
+        for (id, path) in files {
+            if !seen.insert(id.clone()) || !desktop_id(&id) {
                 continue;
             }
-            let Ok(contents) = std::fs::read_to_string(&path) else {
+            let (Some(file), Ok(contents)) = (path.to_str(), std::fs::read_to_string(&path)) else {
                 continue;
             };
             let fields: std::collections::HashMap<_, _> = contents
@@ -164,22 +292,32 @@ fn menu_apps(dirs: &[PathBuf]) -> Vec<App> {
                 .map(|(key, value)| (key.trim(), value.trim()))
                 .collect();
             let field = |key| fields.get(key).copied().unwrap_or_default();
-            if field("Name").is_empty() || field("NoDisplay") == "true" || field("Hidden") == "true"
+            let on_desktop = |value: &str| {
+                value
+                    .split(';')
+                    .filter(|s| !s.is_empty())
+                    .any(|name| desktop.split(':').any(|current| name == current))
+            };
+            if field("Type") != "Application"
+                || field("Name").is_empty()
+                || field("NoDisplay") == "true"
+                || field("Hidden") == "true"
+                || (fields.contains_key("OnlyShowIn") && !on_desktop(field("OnlyShowIn")))
+                || on_desktop(field("NotShowIn"))
+                || (!field("TryExec").is_empty()
+                    && !executable(&entry_text(field("TryExec")), paths))
             {
                 continue;
             }
-            let mut title = words(id);
-            title.extend(words(field("Name")));
+            let name = entry_text(field("Name"));
+            let mut title = words(&id);
+            title.extend(words(&name));
             let mut about = words(field("GenericName"));
             about.extend(words(field("Keywords")));
             apps.push(App {
-                id: id.into(),
+                id,
                 path: file.into(),
-                name: field("Name")
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(40)
-                    .collect(),
+                name,
                 title,
                 about,
             });
@@ -215,7 +353,7 @@ fn similar(apps: Vec<App>, query: &str) -> Result<(String, String)> {
     let names: Vec<_> = ranked
         .iter()
         .take(5)
-        .map(|(_, app)| format!("{} ({})", app.name, app.id))
+        .map(|(_, app)| format!("{} ({})", app_name(&app.name), app.id))
         .collect();
     bail!(
         "No single installed app matches {query}. Similar apps, with the ID to launch in brackets: {}",
@@ -226,7 +364,7 @@ fn similar(apps: Vec<App>, query: &str) -> Result<(String, String)> {
 /// `skip` hides apps that Wisp must never open or name.
 pub(crate) fn desktop_similar(name: &str, skip: fn(&str) -> bool) -> Result<(String, String)> {
     let mut apps = menu_apps(&data_dirs());
-    apps.retain(|app| !skip(&app.id) && !skip(&app.name));
+    apps.retain(|app| !skip(&app.id) && !skip(&app.name) && !skip(&app_name(&app.name)));
     similar(apps, name)
 }
 pub(crate) fn desktop_file(ids: &[&str]) -> Result<(String, String)> {
