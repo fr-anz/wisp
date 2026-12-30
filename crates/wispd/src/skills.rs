@@ -1,5 +1,7 @@
 //! Single-writer workflow cache. Call record only after the driver verifies the
-//! whole run. Replay is a proposal and still requires the driver's live checks.
+//! whole run. Only non-activating commands are eligible: text, pointer movement,
+//! scrolling, launching and focusing. Replay still requires live checks; cached
+//! keys, clicks and drags cannot establish fresh intent or a safe destination.
 use crate::{
     fastpath::{blocked, valid_app},
     provider::safe,
@@ -18,6 +20,7 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 const LIMIT: usize = 128;
+pub(crate) const MAX_SKILL_STEPS: usize = 6;
 const ARG: &str = "{arg0}";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,65 +54,13 @@ fn clean(s: &str, limit: usize) -> bool {
         && plain(s, limit) != "[redacted]"
 }
 
-fn valid_key(key: &str) -> bool {
-    matches!(
-        key,
-        "Return"
-            | "Escape"
-            | "Tab"
-            | "Shift+Tab"
-            | "BackSpace"
-            | "Delete"
-            | "Space"
-            | "Up"
-            | "Down"
-            | "Left"
-            | "Right"
-            | "Page_Up"
-            | "Page_Down"
-            | "Home"
-            | "End"
-            | "F1"
-            | "F2"
-            | "F3"
-            | "F4"
-            | "F5"
-            | "F6"
-            | "F7"
-            | "F8"
-            | "F9"
-            | "F10"
-            | "F11"
-            | "F12"
-            | "Ctrl+a"
-            | "Ctrl+c"
-            | "Ctrl+v"
-            | "Ctrl+x"
-            | "Ctrl+z"
-            | "Ctrl+Shift+z"
-            | "Ctrl+y"
-            | "Ctrl+f"
-            | "Ctrl+l"
-            | "Ctrl+t"
-            | "Ctrl+w"
-            | "Ctrl+r"
-            | "Ctrl+n"
-            | "Ctrl+s"
-            | "Ctrl+k"
-            | "Ctrl+Tab"
-            | "Ctrl+Shift+Tab"
-            | "Alt+Left"
-            | "Alt+Right"
-    )
-}
-
 fn input(step: &str) -> Option<&str> {
     step.strip_prefix("type ")
-        .or_else(|| step.strip_prefix("submit "))
 }
 
-// Keep this grammar in sync with drive::Step. Validate again after substitution,
-// including commands read from disk.
+// Deliberately narrower than drive::Step: submit, all keys (including alternate
+// send shortcuts), clicks and drags need the model's fresh screen/intent check.
+// Validate again after substitution, including commands read from disk.
 fn valid_step(step: &str) -> bool {
     if !safe(step, 519) {
         return false;
@@ -124,13 +75,11 @@ fn valid_step(step: &str) -> bool {
     let point = |s: &str| s.parse::<u32>().is_ok_and(|n| n < 1000);
     match step.split(' ').collect::<Vec<_>>().as_slice() {
         ["wait"] => true,
-        ["move" | "click" | "double" | "right" | "middle", x, y] => point(x) && point(y),
-        ["drag", x, y, u, v] => point(x) && point(y) && point(u) && point(v),
+        ["move", x, y] => point(x) && point(y),
         ["scroll", x, y, n] => {
             point(x) && point(y) && matches!(n.parse::<i32>(), Ok(-5..=-1 | 1..=5))
         }
         ["workspace", n] => matches!(n.parse::<u8>(), Ok(1..=99)),
-        ["key", k] => valid_key(k),
         ["focus", id] => id.parse::<u64>().is_ok(),
         ["launch", app] => valid_app(app),
         _ => false,
@@ -161,26 +110,40 @@ fn template(goal: &str, steps: &[String]) -> (String, Vec<String>) {
                 None => s.clone(),
             })
             .collect();
-        return (pattern, steps);
+        return (normalize(&pattern), steps);
     }
-    (goal.into(), steps.to_vec())
+    (normalize(goal), steps.to_vec())
 }
 
 impl Skill {
     fn instantiate(&self, goal: &str) -> Option<Vec<String>> {
+        if !(1..=MAX_SKILL_STEPS).contains(&self.steps.len()) {
+            return None;
+        }
         let arg = if let Some((prefix, suffix)) = self.pattern.split_once(ARG) {
-            let end = goal.len().checked_sub(suffix.len())?;
-            if !goal.get(..prefix.len())?.eq_ignore_ascii_case(prefix)
-                || !goal.get(end..)?.eq_ignore_ascii_case(suffix)
-            {
-                return None;
+            // Match only fixed words with flexible spacing. Consume one separator
+            // at each argument boundary; every remaining argument byte is data.
+            let mut arg = goal;
+            for word in prefix.split_whitespace() {
+                arg = arg.trim_start();
+                if !arg.get(..word.len())?.eq_ignore_ascii_case(word) {
+                    return None;
+                }
+                arg = arg.get(word.len()..)?.strip_prefix(char::is_whitespace)?;
             }
-            let arg = goal.get(prefix.len()..end)?;
+            for word in suffix.split_whitespace().rev() {
+                arg = arg.trim_end();
+                let end = arg.len().checked_sub(word.len())?;
+                if !arg.get(end..)?.eq_ignore_ascii_case(word) {
+                    return None;
+                }
+                arg = arg.get(..end)?.strip_suffix(char::is_whitespace)?;
+            }
             if !clean(arg, 512) {
                 return None;
             }
             Some(arg)
-        } else if self.pattern.eq_ignore_ascii_case(goal) {
+        } else if self.pattern.eq_ignore_ascii_case(&normalize(goal)) {
             None
         } else {
             return None;
@@ -201,7 +164,6 @@ impl Skill {
     fn valid(&self) -> bool {
         let sample = self.pattern.replace(ARG, "sample");
         self.failures < 2
-            && (1..=8).contains(&self.steps.len())
             && self.app_id.as_deref().is_none_or(valid_app)
             && self.pattern != ARG
             && self.pattern.matches(ARG).count() <= 1
@@ -279,12 +241,12 @@ impl SkillCache {
     ) -> Result<Option<Uuid>> {
         if !clean(goal, 1024)
             || app_id.is_some_and(|a| !valid_app(a))
-            || !(1..=8).contains(&steps.len())
+            || !(1..=MAX_SKILL_STEPS).contains(&steps.len())
             || !steps.iter().all(|s| valid_step(s))
         {
             return Ok(None);
         }
-        let (pattern, steps) = template(&normalize(goal), steps);
+        let (pattern, steps) = template(goal, steps);
         let mut skills = self.skills.clone();
         let existing = skills
             .iter()
@@ -321,11 +283,10 @@ impl SkillCache {
         if !clean(goal, 1024) || focused_app_id.is_some_and(blocked) {
             return None;
         }
-        let goal = normalize(goal);
         self.skills
             .iter()
             .filter(|s| s.app_id.is_none() || s.app_id.as_deref() == focused_app_id)
-            .filter_map(|s| Some((s, s.instantiate(&goal)?)))
+            .filter_map(|s| Some((s, s.instantiate(goal)?)))
             .max_by_key(|(s, _)| {
                 (
                     !s.pattern.contains(ARG),
@@ -391,7 +352,7 @@ mod tests {
             .record(
                 "search youtube for cats",
                 app,
-                &steps(&["key Ctrl+k", "submit cats"]),
+                &steps(&["move 10 20", "type cats"]),
             )
             .unwrap()
             .unwrap();
@@ -399,65 +360,90 @@ mod tests {
         assert!(!raw.contains("cats"));
         let mut c = SkillCache::open(c.path).unwrap();
         assert_eq!(c.skills[0].pattern, "search youtube for {arg0}");
-        assert_eq!(c.skills[0].steps, ["key Ctrl+k", "submit {arg0}"]);
+        assert_eq!(c.skills[0].steps, ["move 10 20", "type {arg0}"]);
         let goal = "  SEARCH YouTube  for Happy Dogs  ";
         let hit = c.match_goal(goal, app).unwrap();
         assert_eq!(hit.skill_id, id);
-        assert_eq!(hit.steps, ["key Ctrl+k", "submit Happy Dogs"]);
+        assert_eq!(hit.steps, ["move 10 20", "type Happy Dogs  "]);
         assert!(!hit.summary.contains("Dogs"));
         assert!(c.match_goal(goal, None).is_none());
         assert!(c.match_goal(goal, Some("chrome")).is_none());
         assert!(c.match_goal("search youtube for", app).is_none());
         assert_eq!(
-            c.record("SEARCH youtube for Dogs", app, &steps(&["submit Dogs"]))
+            c.record("SEARCH youtube for Dogs", app, &steps(&["type Dogs"]))
                 .unwrap(),
             Some(id)
         );
         assert_eq!(c.skills.len(), 1);
         assert_eq!(
             c.match_goal(goal, app).unwrap().steps,
-            ["submit Happy Dogs"]
+            ["type Happy Dogs  "]
         );
+    }
+
+    #[test]
+    fn parameterized_argument_bytes_survive_recording_and_lookup() {
+        for (goal, original, next_goal, next) in [
+            (
+                "write a  b here",
+                "a  b",
+                "  WRITE Étoile  du\u{a0}soir here  ",
+                "Étoile  du\u{a0}soir",
+            ),
+            ("write  a  b  here", " a  b ", "write  c  d  here", " c  d "),
+            ("write a  b", "a  b", "WRITE c  d  ", "c  d  "),
+            ("a  b here", "a  b", "  c  d here", "  c  d"),
+        ] {
+            let (_dir, mut c) = cache();
+            c.record(goal, None, &[format!("type {original}")])
+                .unwrap()
+                .unwrap();
+            let c = SkillCache::open(c.path).unwrap();
+            assert_eq!(
+                c.match_goal(goal, None).unwrap().steps,
+                [format!("type {original}")]
+            );
+            assert_eq!(
+                c.match_goal(next_goal, None).unwrap().steps,
+                [format!("type {next}")]
+            );
+        }
     }
 
     #[test]
     fn typed_parameter_suffix_and_exact_precedence() {
         let (_dir, mut c) = cache();
-        c.record(
-            "write cats here",
-            None,
-            &steps(&["type cats", "submit cats"]),
-        )
-        .unwrap()
-        .unwrap();
+        c.record("write cats here", None, &steps(&["type cats", "type cats"]))
+            .unwrap()
+            .unwrap();
         let goal = "write Étoile here";
         assert_eq!(
             c.match_goal(goal, None).unwrap().steps,
-            ["type Étoile", "submit Étoile"]
+            ["type Étoile", "type Étoile"]
         );
         assert!(c.match_goal("write dog there", None).is_none());
         assert!(c.match_goal("write here", None).is_none());
-        c.record(goal, None, &steps(&["key Ctrl+s"]))
+        c.record(goal, None, &steps(&["move 10 20"]))
             .unwrap()
             .unwrap();
-        c.record(goal, Some("editor"), &steps(&["click 20 30"]))
+        c.record(goal, Some("editor"), &steps(&["move 20 30"]))
             .unwrap()
             .unwrap();
         assert_eq!(
             c.match_goal(goal, Some("editor")).unwrap().steps,
-            ["click 20 30"]
+            ["move 20 30"]
         );
-        assert_eq!(c.match_goal(goal, None).unwrap().steps, ["key Ctrl+s"]);
+        assert_eq!(c.match_goal(goal, None).unwrap().steps, ["move 10 20"]);
         assert!(c.match_goal(goal, Some("Bitwarden")).is_none());
     }
 
     #[test]
     fn ambiguous_or_partial_arguments_stay_literal() {
         for (goal, commands) in [
-            ("cats cats", vec!["submit cats"]),
+            ("cats cats", vec!["type cats"]),
             ("show cats", vec!["type cat"]),
-            ("cats", vec!["submit cats"]),
-            ("write cats then dogs", vec!["type cats", "submit dogs"]),
+            ("cats", vec!["type cats"]),
+            ("write cats then dogs", vec!["type cats", "type dogs"]),
         ] {
             let commands = steps(&commands);
             assert_eq!(template(goal, &commands), (goal.to_string(), commands));
@@ -479,7 +465,7 @@ mod tests {
             "go\nnow",
         ] {
             assert_eq!(
-                c.record(goal, None, &steps(&["key Return"])).unwrap(),
+                c.record(goal, None, &steps(&["wait"])).unwrap(),
                 None,
                 "{goal}"
             );
@@ -489,10 +475,10 @@ mod tests {
             "rejected",
             "no_effect",
             "launch org.gnome.Seahorse",
-            "submit [redacted]",
+            "type [redacted]",
             "type secret",
-            "submit x\ny",
-            "submit javascript:alert(1)",
+            "type x\ny",
+            "type javascript:alert(1)",
             "workspace 0",
             "key Ctrl+q",
             "click 1000 0",
@@ -503,18 +489,17 @@ mod tests {
             "type ",
         ] {
             assert_eq!(
-                c.record("do it", None, &steps(&["key Return", step]))
-                    .unwrap(),
+                c.record("do it", None, &steps(&["wait", step])).unwrap(),
                 None,
                 "{step}"
             );
         }
         assert!(
-            c.record("go", Some("1password"), &steps(&["key Return"]))
+            c.record("go", Some("1password"), &steps(&["wait"]))
                 .unwrap()
                 .is_none()
         );
-        for n in [0, 9] {
+        for n in [0, 7, 8, 9] {
             assert!(
                 c.record("go", None, &vec!["wait".into(); n])
                     .unwrap()
@@ -529,10 +514,8 @@ mod tests {
                 "launch firefox",
                 "focus 2",
                 "workspace 99",
-                "drag 0 0 999 1",
+                "move 0 999",
                 "scroll 1 2 -5",
-                "double 1 2",
-                "right 1 2",
                 "wait",
             ]),
         )
@@ -541,9 +524,90 @@ mod tests {
     }
 
     #[test]
+    fn rejects_commits_and_pointer_activation_before_writing() {
+        let (_dir, mut c) = cache();
+        for action in [
+            "submit hello",
+            "key Return",
+            "key Space",
+            "key Ctrl+s",
+            "key Ctrl+v",
+            "click 20 30",
+            "double 20 30",
+            "right 20 30",
+            "middle 20 30",
+            "drag 20 30 40 50",
+        ] {
+            assert!(
+                c.record(
+                    "message Alice hello",
+                    Some("firefox"),
+                    &steps(&["type hello", action]),
+                )
+                .unwrap()
+                .is_none(),
+                "{action}"
+            );
+        }
+        assert!(!c.path.exists());
+    }
+
+    #[test]
+    fn mixed_legacy_cache_keeps_only_safe_replayable_entries() {
+        let (_dir, mut c) = cache();
+        c.record("wait briefly", None, &steps(&["wait"]))
+            .unwrap()
+            .unwrap();
+        c.record("wait longer", None, &vec!["wait".into(); 6])
+            .unwrap()
+            .unwrap();
+        let mut rejected = Vec::new();
+        for (pattern, commands) in [
+            ("seven steps", vec!["wait"; 7]),
+            ("eight steps", vec!["wait"; 8]),
+            ("submit message {arg0}", vec!["submit {arg0}"]),
+            ("return message {arg0}", vec!["type {arg0}", "key Return"]),
+            ("space activation", vec!["key Space"]),
+            ("save shortcut", vec!["key Ctrl+s"]),
+            ("click activation", vec!["click 20 30"]),
+            ("double activation", vec!["double 20 30"]),
+            ("right activation", vec!["right 20 30"]),
+            ("middle activation", vec!["middle 20 30"]),
+            ("drag activation", vec!["drag 20 30 40 50"]),
+        ] {
+            let goal = pattern.replace(ARG, "hello");
+            rejected.push(goal);
+            c.skills.push(Skill {
+                id: Uuid::new_v4(),
+                pattern: pattern.into(),
+                app_id: Some("firefox".into()),
+                steps: steps(&commands),
+                hits: 0,
+                failures: 0,
+                last_used: 0,
+            });
+        }
+        // Matching must refuse unsafe/oversized entries independently of loading.
+        for goal in &rejected {
+            assert!(c.match_goal(goal, Some("firefox")).is_none(), "{goal}");
+        }
+        fs::write(&c.path, serde_json::to_vec(&c.skills).unwrap()).unwrap();
+        let c = SkillCache::open(c.path).unwrap();
+        assert_eq!(c.skills.len(), 2);
+        assert_eq!(c.match_goal("wait briefly", None).unwrap().steps, ["wait"]);
+        assert_eq!(
+            c.match_goal("wait longer", None).unwrap().steps,
+            vec!["wait"; 6]
+        );
+        for goal in &rejected {
+            assert!(c.match_goal(goal, Some("firefox")).is_none(), "{goal}");
+        }
+    }
+
+    #[test]
     fn revalidates_captures_and_disk_entries() {
         let (_dir, mut c) = cache();
-        c.record("search cats", None, &steps(&["submit cats"]))
+        c.record("search cats", None, &steps(&["type cats"]))
             .unwrap()
             .unwrap();
         for arg in [
@@ -570,10 +634,7 @@ mod tests {
     #[test]
     fn consecutive_failures_only_and_atomic_replacement() {
         let (_dir, mut c) = cache();
-        let id = c
-            .record("save", None, &steps(&["key Ctrl+s"]))
-            .unwrap()
-            .unwrap();
+        let id = c.record("save", None, &steps(&["wait"])).unwrap().unwrap();
         let old = fs::File::open(&c.path).unwrap();
         c.record_failure(id).unwrap();
         let meta = fs::metadata(&c.path).unwrap();
@@ -596,14 +657,14 @@ mod tests {
     fn write_failure_does_not_publish_in_memory() {
         let (dir, mut c) = cache();
         fs::write(dir.path().join("wisp"), "obstruction").unwrap();
-        assert!(c.record("save", None, &steps(&["key Ctrl+s"])).is_err());
+        assert!(c.record("save", None, &steps(&["wait"])).is_err());
         assert!(c.skills.is_empty());
     }
 
     #[test]
     fn evicts_least_recently_used_across_restarts() {
         let (_dir, mut c) = cache();
-        let commands = steps(&["key Return"]);
+        let commands = steps(&["wait"]);
         for i in 0..LIMIT {
             c.record(&format!("task {i}"), None, &commands)
                 .unwrap()

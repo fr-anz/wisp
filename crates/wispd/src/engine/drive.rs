@@ -563,7 +563,7 @@ impl Step {
 
     fn batch(actions: &[String]) -> Result<Vec<Self>> {
         ensure!(
-            (1..=6).contains(&actions.len()),
+            (1..=crate::skills::MAX_SKILL_STEPS).contains(&actions.len()),
             "Expected one to six actions"
         );
         actions.iter().map(|raw| Self::parse(raw)).collect()
@@ -1068,7 +1068,7 @@ impl Engine {
                 Kind::Answer | Kind::Clarify => {
                     if matches!(reply.kind, Kind::Answer)
                         && !session.had_error
-                        && (1..=8).contains(&session.executed.len())
+                        && (1..=crate::skills::MAX_SKILL_STEPS).contains(&session.executed.len())
                         && let Some(cache) = self.skills.lock().unwrap().as_mut()
                     {
                         let _ = cache.record(goal, initial_app.as_deref(), &session.executed);
@@ -1626,6 +1626,45 @@ log.write("EOF\n")
         assert!(Step::batch(&[]).is_err());
         assert_eq!(Step::batch(&vec!["wait".into(); 6]).unwrap().len(), 6);
         assert!(Step::batch(&vec!["wait".into(); 7]).is_err());
+    }
+
+    #[test]
+    fn saved_workflows_roundtrip_through_replay_parser() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands: Vec<String> = [
+            "move 10 20",
+            "wait",
+            "type a  b",
+            "scroll 10 20 -1",
+            "workspace 1",
+            "focus 7",
+            "wait",
+            "wait",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for n in 1..=8 {
+            let path = dir.path().join(format!("skills-{n}.json"));
+            let mut cache = crate::skills::SkillCache::open(path.clone()).unwrap();
+            let saved = cache
+                .record("prepare a draft", Some("editor"), &commands[..n])
+                .unwrap();
+            if n > 6 {
+                assert!(saved.is_none());
+                assert!(!path.exists());
+                continue;
+            }
+            let cache = crate::skills::SkillCache::open(path).unwrap();
+            let hit = cache.match_goal("prepare a draft", Some("editor")).unwrap();
+            assert_eq!(Some(hit.skill_id), saved);
+            assert_eq!(hit.steps, commands[..n]);
+            let parsed = Step::batch(&hit.steps).unwrap();
+            assert_eq!(parsed.len(), n);
+            if n >= 3 {
+                assert!(matches!(&parsed[2], Step::Text(text) if text == "a  b"));
+            }
+        }
     }
 
     #[test]
