@@ -10,6 +10,7 @@ use crate::{
         desktop::{self, Output, Window},
     },
     provider::{InferenceError, Input, Kind, Proposal, safe},
+    skills::SkillScope,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -677,7 +678,25 @@ async fn type_text_checked<F: Future<Output = Option<u64>>>(
     Ok(())
 }
 
+impl<'a> From<Option<&'a Window>> for SkillScope<'a> {
+    fn from(window: Option<&'a Window>) -> Self {
+        Self {
+            app_id: window.map(|w| w.app_id.as_str()),
+            window_id: window.map(|w| w.id),
+            window_title: window.map(|w| w.title.as_str()),
+        }
+    }
+}
+
 impl Engine {
+    fn replayable_skill(&self, goal: &str, scene: &Scene) -> Option<crate::skills::SkillMatch> {
+        self.skills
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .match_goal(goal, scene.focus().into())
+    }
+
     async fn dispatch_step(
         &self,
         step: &Step,
@@ -828,7 +847,8 @@ impl Engine {
         let started = Instant::now();
         let mut initial = Scene::read_with(&self.atspi).await?;
         let initial_ms = started.elapsed().as_millis();
-        let initial_app = initial.focus().map(|w| w.app_id.clone());
+        let initial_window = initial.focus().cloned();
+        let initial_scope = SkillScope::from(initial_window.as_ref());
         let check = || {
             ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
             Ok(())
@@ -938,13 +958,6 @@ impl Engine {
             }
         }
 
-        // Tier 5: Parameterized skill replay cache (verified local replay, falls back to cloud).
-        let cached_skill = self
-            .skills
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|cache| cache.match_goal(goal, initial_app.as_deref()));
         let started = Instant::now();
         self.freeze_hud_for_capture(epoch, 1).await?;
         let mut stream = Stream::start(output_flipped(&initial))?;
@@ -960,7 +973,7 @@ impl Engine {
             had_error: false,
         };
         let mut observe_ms = initial_ms + started.elapsed().as_millis();
-        if let Some(skill) = cached_skill {
+        if let Some(skill) = self.replayable_skill(goal, &session.current.scene) {
             let mut replay_timing = StepTiming {
                 observe_ms,
                 ..Default::default()
@@ -1071,7 +1084,9 @@ impl Engine {
                         && (1..=8).contains(&session.executed.len())
                         && let Some(cache) = self.skills.lock().unwrap().as_mut()
                     {
-                        let _ = cache.record(goal, initial_app.as_deref(), &session.executed);
+                        // Reset may have invalidated the turn while we waited for the cache.
+                        ensure!(*self.cancel.borrow() == epoch, "Cancelled");
+                        let _ = cache.record(goal, initial_scope, &session.executed);
                     }
                     let mut state = self.state.lock().unwrap();
                     ensure!(state.epoch == epoch, "Cancelled");
@@ -1781,6 +1796,54 @@ log.write("EOF\n")
             access: Access::default(),
             output: output(),
         }
+    }
+
+    #[tokio::test]
+    async fn saved_message_requires_fresh_intent_and_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        let mut cache = crate::skills::SkillCache::open(dir.path().join("skills.json"))?;
+        let mut scene = focused_scene();
+        scene.windows[0].app_id = "firefox".into();
+        scene.windows[0].id = 7;
+        scene.windows[0].title = "Alice".into();
+        let scope = SkillScope::from(scene.focus());
+        let goal = "message Alice hello";
+        let changed = "message Alice later but do not send";
+        cache.record(goal, scope, &["submit hello".into()])?;
+        cache.record("scroll down a little", scope, &["scroll 10 20 1".into()])?;
+        *engine.skills.lock().unwrap() = Some(cache);
+
+        assert_eq!(
+            engine.replayable_skill(goal, &scene).unwrap().steps,
+            ["submit hello"]
+        );
+        for reset in [false, true] {
+            if reset {
+                engine.handle(wisp_protocol::Command::Reset).await?;
+                assert!(engine.replayable_skill(goal, &scene).is_none());
+            }
+            assert!(engine.replayable_skill(changed, &scene).is_none());
+            assert!(
+                engine
+                    .replayable_skill("message Alice hold off on hello", &scene)
+                    .is_none()
+            );
+            scene.windows[0].id = 8;
+            assert!(engine.replayable_skill(goal, &scene).is_none());
+            scene.windows[0].id = 7;
+            scene.windows[0].title = "Bob".into();
+            assert!(engine.replayable_skill(goal, &scene).is_none());
+            scene.windows[0].title = "Alice".into();
+            assert_eq!(
+                engine
+                    .replayable_skill("scroll down a little", &scene)
+                    .unwrap()
+                    .steps,
+                ["scroll 10 20 1"]
+            );
+        }
+        Ok(())
     }
 
     #[test]

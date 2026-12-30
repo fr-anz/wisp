@@ -259,6 +259,14 @@ impl Engine {
         }
         std::future::pending::<()>().await;
     }
+    fn reset_session(&self, state: &mut State) {
+        self.invalidate(state);
+        state.memory.clear();
+        if let Some(cache) = self.skills.lock().unwrap().as_mut() {
+            cache.reset_session();
+        }
+    }
+
     fn invalidate(&self, state: &mut State) {
         state.current = None;
         state.talk = None;
@@ -457,8 +465,7 @@ impl Engine {
         if matches!(command, ReloadProvider) {
             {
                 let mut state = self.state.lock().unwrap();
-                self.invalidate(&mut state);
-                state.memory.clear();
+                self.reset_session(&mut state);
             }
             let mut provider = self.provider.lock().await;
             let next = Provider::load(&self.path.with_file_name("provider.toml"));
@@ -497,8 +504,7 @@ impl Engine {
         if matches!(command, Logout) {
             {
                 let mut state = self.state.lock().unwrap();
-                self.invalidate(&mut state);
-                state.memory.clear();
+                self.reset_session(&mut state);
             }
             return self.provider.lock().await.logout().await;
         }
@@ -522,8 +528,7 @@ impl Engine {
             match command {
                 LiveToken => return Ok(state.live_token.to_string()),
                 Reset => {
-                    self.invalidate(&mut state);
-                    state.memory.clear();
+                    self.reset_session(&mut state);
                     if let Ok(mut provider) = self.provider.try_lock() {
                         provider.reset_chain();
                     }
