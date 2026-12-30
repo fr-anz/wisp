@@ -98,7 +98,9 @@ fn launch_entry(app: &str) -> Result<(String, String)> {
         ],
         _ => linux::application(id).unwrap_or(std::slice::from_ref(&id)),
     };
-    let entry = linux::desktop_file(ids).or_else(|_| linux::desktop_named(id))?;
+    let entry = linux::desktop_file(&[id])
+        .or_else(|_| linux::desktop_file(ids))
+        .or_else(|_| linux::desktop_named(id))?;
     ensure!(!blocked(&entry.0), "Password manager blocked");
     Ok(entry)
 }
@@ -169,8 +171,8 @@ impl Step {
                 | "End" | "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9"
                 | "F10" | "F11" | "F12" | "Ctrl+a" | "Ctrl+c" | "Ctrl+v" | "Ctrl+x"
                 | "Ctrl+z" | "Ctrl+Shift+z" | "Ctrl+y" | "Ctrl+f" | "Ctrl+l" | "Ctrl+t"
-                | "Ctrl+w" | "Ctrl+r" | "Ctrl+n" | "Ctrl+s" | "Ctrl+k" | "Ctrl+Tab"
-                | "Ctrl+Shift+Tab" | "Alt+Left" | "Alt+Right"),
+                | "Ctrl+w" | "Ctrl+r" | "Ctrl+Shift+t" | "Ctrl+n" | "Ctrl+s" | "Ctrl+k"
+                | "Ctrl+Tab" | "Ctrl+Shift+Tab" | "Alt+Left" | "Alt+Right"),
             ] => Self::Key(key.to_string()),
             ["focus", id] => Self::Focus(id.parse()?),
             ["workspace", n] => {
@@ -854,7 +856,7 @@ impl Engine {
         let indicator = Controlling(&self.control);
         check()?;
 
-        // Tier 5: 0-LLM deterministic local fast-path router + fuzzy AT-SPI clicker.
+        // Tier 5: 0-LLM deterministic local fast-path router + exact AT-SPI clicker.
         let win_info: Vec<fastpath::WindowInfo> = initial
             .windows
             .iter()
@@ -876,7 +878,11 @@ impl Engine {
                 center: c.center,
             })
             .collect();
-        if let Some(plan) = fastpath::resolve(goal, &win_info, &ctrl_info) {
+        let desktop_id = |app: &str| {
+            let id = app.strip_suffix(".desktop").unwrap_or(app);
+            linux::desktop_file(&[id]).is_ok()
+        };
+        if let Some(plan) = fastpath::resolve(goal, &win_info, &ctrl_info, &desktop_id) {
             let mut pointer = None;
             let mut keyboard = None;
             let mut executed = 0usize;
@@ -917,7 +923,8 @@ impl Engine {
                 )
                 .await?;
             }
-            if ok && executed > 0 {
+            // An empty local plan means the requested app already has focus.
+            if ok {
                 let mut state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
                 state.current.get_or_insert_with(|| super::Turn {
@@ -1423,6 +1430,82 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn local_command_plans_validate_and_record_only_intended_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("org.gnome.Calculator.desktop");
+        std::fs::write(
+            &entry,
+            "[Desktop Entry]\nType=Application\nName=Calculator\nExec=gnome-calculator\n",
+        )
+        .unwrap();
+        let installed = |id: &str| {
+            id.strip_suffix(".desktop").unwrap_or(id) == "org.gnome.Calculator" && entry.is_file()
+        };
+        for (goal, app, expected_steps, expected_keys) in [
+            ("find quarterly report", "kitty", None, &[][..]),
+            ("open firefox", "org.mozilla.Firefox", Some(vec![]), &[][..]),
+            (
+                "open firefox and search for cats",
+                "org.mozilla.Firefox",
+                Some(vec![
+                    Step::Key("Ctrl+l".into()),
+                    Step::Submit("cats".into()),
+                ]),
+                &["<Ctrl+l>", "cats", "<Return>"][..],
+            ),
+            (
+                "open org.gnome.Calculator",
+                "org.mozilla.Firefox",
+                Some(vec![Step::Launch("org.gnome.Calculator".into())]),
+                &[][..],
+            ),
+            (
+                "reopen tab",
+                "org.mozilla.Firefox",
+                Some(vec![Step::Key("Ctrl+Shift+t".into())]),
+                &["<Ctrl+Shift+t>"][..],
+            ),
+        ] {
+            let mut scene = focused_scene();
+            scene.windows[0].id = 7;
+            scene.windows[0].app_id = app.into();
+            let windows = [fastpath::WindowInfo {
+                id: 7,
+                app_id: app.into(),
+                is_focused: true,
+                ..Default::default()
+            }];
+            let steps = fastpath::resolve(goal, &windows, &[], &installed).map(|plan| {
+                plan.actions
+                    .iter()
+                    .map(|action| Step::parse(&action.to_command()).unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let mut sink = RecordedKeys::default();
+            if let Some(steps) = &steps {
+                for step in steps {
+                    scene.validate(step).unwrap();
+                    if let Step::Key(key) = step {
+                        sink.send(InputPart::Key(key)).await.unwrap();
+                    } else if let Step::Submit(text) = step {
+                        type_text_checked(
+                            text,
+                            true,
+                            scene.id(),
+                            || std::future::ready(scene.id()),
+                            &mut sink,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+            assert_eq!(steps, expected_steps, "{goal}");
+            assert_eq!(sink.0, expected_keys, "{goal}");
+        }
+    }
+
+    #[tokio::test]
     async fn focus_is_verified_before_each_unicode_segment_and_return() {
         let all = ["abcdefg中", "ij", "<Return>"];
         for (submit, stable_checks, count, success) in [
@@ -1841,6 +1924,7 @@ log.write("EOF\n")
             "launch org.example_Test-1.desktop",
             "key Ctrl+v",
             "key Ctrl+Shift+Tab",
+            "key Ctrl+Shift+t",
             "key F12",
             "key Space",
             "key Alt+Left",

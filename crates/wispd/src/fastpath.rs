@@ -160,7 +160,8 @@ fn shortcut(s: &str) -> Option<&'static str> {
     Some(match s {
         "new tab" => "Ctrl+t",
         "close tab" => "Ctrl+w",
-        "reopen tab" | "reload" | "refresh" => "Ctrl+r",
+        "reopen tab" => "Ctrl+Shift+t",
+        "reload" | "refresh" => "Ctrl+r",
         "go back" => "Alt+Left",
         "go forward" => "Alt+Right",
         "copy" => "Ctrl+c",
@@ -179,77 +180,50 @@ fn shortcut(s: &str) -> Option<&'static str> {
     })
 }
 
-fn tokens(s: &str) -> Vec<&str> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect()
+fn label_chars(s: &str) -> impl Iterator<Item = char> + Clone {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
 }
 
 fn click_target(target: &str, controls: &[ControlInfo]) -> Option<[u32; 2]> {
-    let target = target.trim().to_lowercase();
-    let words = tokens(&target);
-    if words.is_empty() {
-        return None;
-    }
-    let needle = words.concat();
-    let mut best = None;
-    let mut highest = 0;
+    let target = label_chars(target);
+    target.clone().next()?;
+    let mut found = None;
     for control in controls {
         let Some([x @ 0..=999, y @ 0..=999]) = control.center else {
             continue;
         };
-        let name = control.name.trim().to_lowercase();
-        let parts = tokens(&name);
-        // A negation or opposite action must never win on token overlap.
-        if name != target
-            && parts.iter().any(|part| {
-                matches!(*part, "not" | "don" | "never" | "cancel" | "without")
-                    && !words.contains(part)
-            })
-        {
+        let name = label_chars(&control.name);
+        if name.clone().next().is_none() {
             continue;
         }
-        let score = if name == target {
-            4
-        } else if !name.is_empty()
-            && target
-                .strip_prefix(&name)
-                .and_then(|suffix| suffix.strip_prefix(' '))
-                .is_some_and(|role| {
-                    control.role.eq_ignore_ascii_case(role)
-                        || (role == "button" && control.role.eq_ignore_ascii_case("push button"))
-                })
+        // Only case and whitespace may differ; the role is the only allowed suffix.
+        if name.clone().eq(target.clone())
+            || name
+                .clone()
+                .chain(label_chars(&control.role))
+                .eq(target.clone())
+            || (control.role.eq_ignore_ascii_case("push button")
+                && name.chain("button".chars()).eq(target.clone()))
         {
-            3
-        } else if needle.chars().count() < 3 || parts.len() > words.len() + 2 {
-            continue;
-        } else if parts.starts_with(&words) {
-            3
-        } else if words.iter().all(|w| parts.contains(w)) {
-            2
-        } else {
-            let joined = parts.concat();
-            // Only tolerate small differences such as spaces in "SignIn".
-            if needle.chars().count() < 5
-                || !joined.starts_with(&needle)
-                || joined.chars().count() > needle.chars().count() + 2
-            {
-                continue;
+            if found.is_some() {
+                return None;
             }
-            1
-        };
-        if score > highest {
-            highest = score;
-            best = Some([x, y]);
-        } else if score == highest {
-            best = None;
+            found = Some([x, y]);
         }
     }
-    best
+    found
 }
 
 /// Windows must belong to the current workspace. Never queue input behind a launch.
-pub fn resolve(goal: &str, windows: &[WindowInfo], controls: &[ControlInfo]) -> Option<FastPlan> {
+/// `desktop_id` checks exact installed IDs, not app aliases or display names.
+pub fn resolve(
+    goal: &str,
+    windows: &[WindowInfo],
+    controls: &[ControlInfo],
+    desktop_id: &impl Fn(&str) -> bool,
+) -> Option<FastPlan> {
     use FastAction::*;
     if !safe(goal, 1024) || blocked(goal) {
         return None;
@@ -282,6 +256,9 @@ pub fn resolve(goal: &str, windows: &[WindowInfo], controls: &[ControlInfo]) -> 
         }
     }
     if let Some(k) = shortcut(&lower) {
+        if lower == "reopen tab" && !browser(&focused?.app_id) {
+            return None;
+        }
         return plan(vec![key(k)], &lower);
     }
     match lower.as_str() {
@@ -312,7 +289,7 @@ pub fn resolve(goal: &str, windows: &[WindowInfo], controls: &[ControlInfo]) -> 
         );
     }
     if let Some(q) = after("find ") {
-        if !safe(q, 512) {
+        if !browser(&focused?.app_id) || !safe(q, 512) {
             return None;
         }
         return plan(vec![key("Ctrl+f"), Submit(q.into())], "Find in page");
@@ -351,15 +328,16 @@ pub fn resolve(goal: &str, windows: &[WindowInfo], controls: &[ControlInfo]) -> 
         {
             return None;
         }
-        let mut navigation = resolve(rest, windows, controls)?;
+        let navigation = resolve(rest, windows, controls, desktop_id)?;
         if navigation.actions.first() != Some(&key("Ctrl+l")) {
             return None;
         }
-        navigation.actions.insert(0, Focus(w.id));
         return Some(navigation);
     }
+    let desktop_app = after("open ").filter(|app| valid_app(app) && desktop_id(app));
     if let Some(raw) = after("go to ").or_else(|| after("open "))
         && (lower.starts_with("go to ") || raw.contains(['.', ':', '/']))
+        && desktop_app.is_none()
     {
         if !browser(&focused?.app_id) {
             return None;
@@ -372,28 +350,36 @@ pub fn resolve(goal: &str, windows: &[WindowInfo], controls: &[ControlInfo]) -> 
     let app = ["open ", "launch ", "switch to ", "focus "]
         .into_iter()
         .find_map(after)?;
-    let app = match app.to_ascii_lowercase().as_str() {
-        "zen browser" => "zen".to_owned(),
-        "file manager" => "files".to_owned(),
-        "google chrome" => "chrome".to_owned(),
-        other => other.to_owned(),
+    let app = if let Some(id) = desktop_app {
+        id.strip_suffix(".desktop").unwrap_or(id).to_owned()
+    } else {
+        match app.to_ascii_lowercase().as_str() {
+            "zen browser" => "zen".to_owned(),
+            "file manager" => "files".to_owned(),
+            "google chrome" => "chrome".to_owned(),
+            other => other.to_owned(),
+        }
     };
     if !valid_app(&app) {
         return None;
     }
     let mut matches = windows.iter().filter(|w| matches_app(&w.app_id, &app));
-    let action = if let Some(w) = focused
+    let actions = if let Some(w) = focused
         .filter(|w| matches_app(&w.app_id, &app))
         .or_else(|| matches.next())
     {
         if blocked(&w.app_id) || blocked(&w.title) || (!w.is_focused && matches.next().is_some()) {
             return None;
         }
-        Focus(w.id)
+        if w.is_focused {
+            vec![]
+        } else {
+            vec![Focus(w.id)]
+        }
     } else {
-        Launch(app.clone())
+        vec![Launch(app.clone())]
     };
-    plan(vec![action], &format!("Open {app}"))
+    plan(actions, &format!("Open {app}"))
 }
 
 #[cfg(test)]
@@ -409,7 +395,8 @@ mod tests {
         }
     }
     fn commands(goal: &str, windows: &[WindowInfo], controls: &[ControlInfo]) -> Vec<String> {
-        let plan = resolve(goal, windows, controls).unwrap_or_else(|| panic!("unresolved {goal}"));
+        let plan = resolve(goal, windows, controls, &|_| false)
+            .unwrap_or_else(|| panic!("unresolved {goal}"));
         assert!(!plan.summary.is_empty());
         plan.actions.iter().map(FastAction::to_command).collect()
     }
@@ -434,7 +421,8 @@ mod tests {
             resolve(
                 "focus zen",
                 &[window("zen", false), window("zen-browser", false)],
-                &[]
+                &[],
+                &|_| false
             )
             .is_none()
         );
@@ -456,9 +444,9 @@ mod tests {
             "LastPass",
         ] {
             let windows = [window(app, true)];
-            assert!(resolve(&format!("launch {app}"), &[], &[]).is_none());
-            assert!(resolve(&format!("focus {app}"), &windows, &[]).is_none());
-            assert!(resolve("paste", &windows, &[]).is_none());
+            assert!(resolve(&format!("launch {app}"), &[], &[], &|_| false).is_none());
+            assert!(resolve(&format!("focus {app}"), &windows, &[], &|_| false).is_none());
+            assert!(resolve("paste", &windows, &[], &|_| false).is_none());
         }
         for goal in [
             "",
@@ -471,7 +459,7 @@ mod tests {
             "launch foo\n",
             "something else",
         ] {
-            assert!(resolve(goal, &[], &[]).is_none(), "{goal}");
+            assert!(resolve(goal, &[], &[], &|_| false).is_none(), "{goal}");
         }
     }
 
@@ -484,7 +472,6 @@ mod tests {
             ("workspace 99", "workspace 99"),
             ("new tab", "key Ctrl+t"),
             ("close tab", "key Ctrl+w"),
-            ("reopen tab", "key Ctrl+r"),
             ("refresh", "key Ctrl+r"),
             ("reload", "key Ctrl+r"),
             ("go back", "key Alt+Left"),
@@ -506,9 +493,84 @@ mod tests {
         ] {
             assert_eq!(commands(goal, &[], &[]), [expected]);
         }
+    }
+
+    #[test]
+    fn find_and_reopen_require_a_focused_browser() {
+        for app in [
+            "org.mozilla.Firefox",
+            "app.zen_browser.zen",
+            "google-chrome-stable",
+            "org.chromium.Chromium",
+        ] {
+            let windows = [window(app, true)];
+            assert_eq!(
+                commands("find Café", &windows, &[]),
+                ["key Ctrl+f", "submit Café"]
+            );
+            assert_eq!(commands("reopen tab", &windows, &[]), ["key Ctrl+Shift+t"]);
+        }
+        for windows in [
+            vec![],
+            vec![window("kitty", true)],
+            vec![window("Code", true)],
+            vec![window("firefox", false)],
+            vec![window("firefox", false), window("kitty", true)],
+        ] {
+            for goal in ["find quarterly report", "reopen tab"] {
+                assert!(resolve(goal, &windows, &[], &|_| false).is_none(), "{goal}");
+            }
+        }
+    }
+
+    #[test]
+    fn already_focused_apps_are_satisfied() {
+        let windows = [window("org.mozilla.Firefox", true)];
+        assert!(commands("open firefox", &windows, &[]).is_empty());
         assert_eq!(
-            commands("find Café", &[], &[]),
-            ["key Ctrl+f", "submit Café"]
+            commands("open firefox and search for cats", &windows, &[]),
+            ["key Ctrl+l", "submit cats"]
+        );
+    }
+
+    #[test]
+    fn installed_desktop_ids_take_precedence_over_implicit_urls() {
+        let windows = [window("firefox", true)];
+        let installed =
+            |id: &str| id.strip_suffix(".desktop").unwrap_or(id) == "org.gnome.Calculator";
+        for goal in [
+            "open org.gnome.Calculator",
+            "open org.gnome.Calculator.desktop",
+        ] {
+            let plan = resolve(goal, &windows, &[], &installed).unwrap();
+            assert_eq!(
+                plan.actions,
+                [FastAction::Launch("org.gnome.Calculator".into())]
+            );
+        }
+        for (goal, url) in [
+            ("go to org.gnome.Calculator", "https://org.gnome.Calculator"),
+            (
+                "open https://org.gnome.Calculator",
+                "https://org.gnome.Calculator",
+            ),
+            (
+                "open http://org.gnome.Calculator",
+                "http://org.gnome.Calculator",
+            ),
+        ] {
+            let plan = resolve(goal, &windows, &[], &installed).unwrap();
+            assert_eq!(
+                plan.actions,
+                [
+                    FastAction::Key("Ctrl+l".into()),
+                    FastAction::Submit(url.into())
+                ]
+            );
+        }
+        assert_eq!(
+            commands("open org.gnome.Calculator", &windows, &[]),
+            ["key Ctrl+l", "submit https://org.gnome.Calculator"]
         );
     }
 
@@ -523,14 +585,14 @@ mod tests {
             commands("type Hello and Press Enter", &windows, &[]),
             ["submit Hello"]
         );
-        assert!(resolve("type Hello", &[window("editor", false)], &[]).is_none());
+        assert!(resolve("type Hello", &[window("editor", false)], &[], &|_| false).is_none());
         for goal in [
             "type a\nb",
             "type x\u{202e}",
             "type and press enter",
             &format!("type {}", "a".repeat(513)),
         ] {
-            assert!(resolve(goal, &windows, &[]).is_none());
+            assert!(resolve(goal, &windows, &[], &|_| false).is_none());
         }
     }
 
@@ -548,19 +610,20 @@ mod tests {
             ("search kittens", "submit kittens"),
         ] {
             assert_eq!(commands(goal, &windows, &[]), ["key Ctrl+l", expected]);
-            assert!(resolve(goal, &[window("editor", true)], &[]).is_none());
+            assert!(resolve(goal, &[window("editor", true)], &[], &|_| false).is_none());
         }
         let goal = "open firefox and go to youtube.com";
         assert_eq!(
             commands(goal, &windows, &[]),
-            ["focus 42", "key Ctrl+l", "submit https://youtube.com"]
+            ["key Ctrl+l", "submit https://youtube.com"]
         );
-        assert!(resolve(goal, &[], &[]).is_none());
+        assert!(resolve(goal, &[], &[], &|_| false).is_none());
         assert!(
             resolve(
                 goal,
                 &[window("firefox", false), window("chrome", true)],
-                &[]
+                &[],
+                &|_| false
             )
             .is_none()
         );
@@ -576,7 +639,7 @@ mod tests {
             "open firefox and go to workspace 3",
             "search javascript:alert(1)",
         ] {
-            assert!(resolve(goal, &windows, &[]).is_none(), "{goal}");
+            assert!(resolve(goal, &windows, &[], &|_| false).is_none(), "{goal}");
         }
     }
 
@@ -589,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn click_verbs_and_ranking() {
+    fn click_verbs_and_exact_names() {
         let button = ControlInfo {
             role: "push button".into(),
             ..control("Save", 53)
@@ -615,14 +678,8 @@ mod tests {
                 [format!("{cmd} 500 300")]
             );
         }
-        assert_eq!(
-            commands("click settings", &[], &controls[..2]),
-            ["click 20 300"]
-        );
-        assert_eq!(
-            commands("click settings", &[], &controls[..1]),
-            ["click 10 300"]
-        );
+        assert!(resolve("click settings", &[], &controls[..2], &|_| false).is_none());
+        assert!(resolve("click settings", &[], &controls[..1], &|_| false).is_none());
         assert_eq!(
             commands("click sign in", &[], &[control("SignIn", 25)]),
             ["click 25 300"]
@@ -630,9 +687,39 @@ mod tests {
     }
 
     #[test]
+    fn click_rejects_added_scope_timing_and_actions() {
+        for (goal, name) in [
+            ("click delete", "Delete all"),
+            ("click save", "Save and close"),
+            ("click send", "Send later"),
+            ("click send", "Do not send"),
+            ("click sign in", "SignIns"),
+            ("click sign in", "Sign-in"),
+        ] {
+            let button = ControlInfo {
+                role: "push button".into(),
+                ..control(name, 42)
+            };
+            assert!(
+                resolve(goal, &[], &[button], &|_| false).is_none(),
+                "{name}"
+            );
+        }
+        let button = ControlInfo {
+            role: "push button".into(),
+            ..control("Delete", 42)
+        };
+        assert_eq!(
+            commands("click Delete button", &[], &[button]),
+            ["click 42 300"]
+        );
+    }
+
+    #[test]
     fn click_rejects_ambiguity_and_weak_matches() {
         for controls in [
             vec![control("Save", 1), control("SAVE", 2)],
+            vec![control("Save", 1), control("S a v e", 2)],
             vec![control("Save as", 1), control("Save all", 2)],
             vec![control("AutoSave", 3)],
             vec![control("Don't Save", 4)],
@@ -642,9 +729,9 @@ mod tests {
                 ..control("Save", 2)
             }],
         ] {
-            assert!(resolve("click save", &[], &controls).is_none());
+            assert!(resolve("click save", &[], &controls, &|_| false).is_none());
         }
-        assert!(resolve("tap install", &[], &[control("Uninstall", 2)]).is_none());
-        assert!(resolve("click a", &[], &[control("Add", 2)]).is_none());
+        assert!(resolve("tap install", &[], &[control("Uninstall", 2)], &|_| false).is_none());
+        assert!(resolve("click a", &[], &[control("Add", 2)], &|_| false).is_none());
     }
 }
