@@ -1,4 +1,4 @@
-//! Single-output capture and input: wlr protocols on Niri, the portal on GNOME.
+//! Single-output capture and input: direct wlr protocols or a portal lease.
 //! A watch slot overwrites queued frames even during inference.
 use super::portal::Lease;
 use crate::linux::desktop::Desktop;
@@ -102,6 +102,20 @@ pub struct Frame {
     pub rgb: Vec<u8>,
     pub started: Instant,
 }
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: each exclusive reference points to a live, aligned byte.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.rgb);
+    }
+}
+
 impl Frame {
     fn annotated_rgb(&self, last_point: Option<[u32; 2]>) -> Vec<u8> {
         let mut rgb = self.rgb.clone();
@@ -259,7 +273,9 @@ impl Drop for Stream {
 }
 impl Stream {
     pub fn start(flip_y: bool) -> Result<Self> {
-        if Desktop::current() == Desktop::Gnome {
+        let desktop = Desktop::current();
+        ensure!(desktop.supports_automation(), Desktop::UNSUPPORTED);
+        if desktop.uses_portal() {
             let lease = Lease::acquire()?;
             return Ok(Self {
                 frames: lease.frames(),
@@ -279,6 +295,7 @@ impl Stream {
             source: Source::Wlr(socket),
         })
     }
+    #[cfg(test)]
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.frames.borrow().as_ref()?.as_ref().ok().cloned()
     }
@@ -476,6 +493,17 @@ delegate_noop!(State: ignore KeyboardManager);
 delegate_noop!(State: ignore VirtualKeyboard);
 
 pub struct Keyboard(Typist);
+
+pub(super) enum PreparedKeys {
+    Portal(serde_json::Value),
+    Wlr {
+        file: File,
+        len: u32,
+        keys: Vec<u32>,
+        mask: u32,
+    },
+}
+
 enum Typist {
     Wlr {
         device: VirtualKeyboard,
@@ -485,17 +513,18 @@ enum Typist {
 }
 
 impl Keyboard {
-    /// GNOME types through keysyms, and mutter silently drops any keysym missing
-    /// from the active keymap. Refuse such text before typing any of it.
+    /// Scene validation must not open a portal session to probe capabilities.
     pub fn check_text(text: &str) -> Result<()> {
-        if Desktop::current() == Desktop::Gnome {
+        if Desktop::current().uses_portal() && !Lease::current_supports_unicode_text() {
             ascii_keysyms(text)?;
         }
         Ok(())
     }
 
     pub fn open() -> Result<Self> {
-        if Desktop::current() == Desktop::Gnome {
+        let desktop = Desktop::current();
+        ensure!(desktop.supports_automation(), Desktop::UNSUPPORTED);
+        if desktop.uses_portal() {
             return Ok(Self(Typist::Portal(Lease::acquire()?)));
         }
         let conn = Connection::connect_to_env()?;
@@ -511,64 +540,76 @@ impl Keyboard {
         Ok(Self(Typist::Wlr { device, conn }))
     }
 
-    pub fn type_text(&self, text: &str) -> Result<()> {
+    /// The session may have changed since scene validation. Check the entire
+    /// input against this keyboard before splitting it at focus boundaries.
+    pub(super) async fn preflight_text(&self, text: &str) -> Result<()> {
+        if let Typist::Portal(lease) = &self.0 {
+            lease.ready().await?;
+            if !lease.supports_unicode_text() {
+                ascii_keysyms(text)?;
+            }
+        }
+        ensure!(
+            !text.chars().any(char::is_control),
+            "Control character in text"
+        );
+        Ok(())
+    }
+
+    pub(super) fn text(&self, text: &str) -> Result<PreparedKeys> {
         ensure!(
             !text.chars().any(char::is_control),
             "Control character in text"
         );
         if let Typist::Portal(lease) = &self.0 {
-            lease.send(serde_json::json!({"op": "text", "keys": ascii_keysyms(text)?}));
-            return Ok(());
+            return Ok(PreparedKeys::Portal(if lease.supports_unicode_text() {
+                serde_json::json!({"op": "text_utf8", "text": text})
+            } else {
+                serde_json::json!({"op": "text", "keys": ascii_keysyms(text)?})
+            }));
         }
-        let mut chars = text.chars().peekable();
-        while chars.peek().is_some() {
-            // XKB codes 9..=255 correspond to evdev keys 1..=247.
-            let mut symbols = Vec::new();
-            let mut keys = Vec::new();
-            let mut codes = std::collections::HashMap::new();
-            while let Some(&ch) = chars.peek() {
-                if codes.len() == 247 && !codes.contains_key(&ch) {
-                    break;
-                }
-                let code = codes.entry(ch).or_insert_with(|| {
-                    symbols.push(format!("U{:04X}", ch as u32));
-                    symbols.len() as u32
-                });
-                keys.push(*code);
-                chars.next();
-            }
-            self.send(&symbols, &keys, 0)?;
-        }
-        Ok(())
+        Self::wlr_text(text)
     }
 
-    pub fn key_combo(&self, combo: &str) -> Result<()> {
+    fn wlr_text(text: &str) -> Result<PreparedKeys> {
+        // The caller splits input at focus checks. XKB codes 9..=255 are usable.
+        let symbols: Vec<_> = text
+            .chars()
+            .map(|ch| format!("U{:04X}", ch as u32))
+            .collect();
+        ensure!(symbols.len() <= 247, "Too many keys");
+        Self::keymap(&symbols, (1..=symbols.len() as u32).collect(), 0)
+    }
+
+    pub(super) fn combo(&self, combo: &str) -> Result<PreparedKeys> {
         let (symbol, mask) = combo_symbol(combo)?;
-        if let Typist::Portal(lease) = &self.0 {
+        if matches!(self.0, Typist::Portal(_)) {
             let mut keys: Vec<u32> = [(1, 0xffe1), (4, 0xffe3), (8, 0xffe9), (64, 0xffeb)]
                 .into_iter()
                 .filter(|(bit, _)| mask & bit != 0)
                 .map(|(_, keysym)| keysym)
                 .collect();
             keys.push(keysym(symbol)?);
-            lease.send(serde_json::json!({"op": "keys", "keys": keys}));
-            return Ok(());
+            return Ok(PreparedKeys::Portal(
+                serde_json::json!({"op": "keys", "keys": keys}),
+            ));
         }
-        self.send(&[symbol.to_owned()], &[1], mask)
+        Self::keymap(&[symbol.to_owned()], vec![1], mask)
     }
 
     /// Resolves once every queued key has reached the compositor.
     pub async fn finish(&self) -> Result<()> {
         match &self.0 {
-            Typist::Wlr { .. } => Ok(()),
+            Typist::Wlr { conn, .. } => {
+                let conn = conn.clone();
+                tokio::task::spawn_blocking(move || conn.roundtrip()).await??;
+                Ok(())
+            }
             Typist::Portal(lease) => lease.sync().await,
         }
     }
 
-    fn send(&self, symbols: &[String], keys: &[u32], mask: u32) -> Result<()> {
-        let Typist::Wlr { device, conn } = &self.0 else {
-            bail!("Not a Wayland virtual keyboard");
-        };
+    fn keymap(symbols: &[String], keys: Vec<u32>, mask: u32) -> Result<PreparedKeys> {
         let mut map = String::from("xkb_keymap { xkb_keycodes \"wisp\" { minimum=8; maximum=255;");
         for i in 0..symbols.len() {
             map.push_str(&format!("<K{i}>={};", i + 9));
@@ -585,7 +626,32 @@ impl Keyboard {
         map.push_str("}; };\0");
         let file = File::from(memfd_create("wisp-keymap", MemfdFlags::CLOEXEC)?);
         file.write_all_at(map.as_bytes(), 0)?;
-        device.keymap(1, file.as_fd(), map.len() as u32);
+        Ok(PreparedKeys::Wlr {
+            file,
+            len: map.len() as u32,
+            keys,
+            mask,
+        })
+    }
+
+    pub(super) fn send(&self, prepared: &PreparedKeys) -> Result<()> {
+        let (device, conn, file, len, keys, mask) = match (&self.0, prepared) {
+            (Typist::Portal(lease), PreparedKeys::Portal(message)) => {
+                lease.send(message.clone());
+                return Ok(());
+            }
+            (
+                Typist::Wlr { device, conn },
+                PreparedKeys::Wlr {
+                    file,
+                    len,
+                    keys,
+                    mask,
+                },
+            ) => (device, conn, file, *len, keys, *mask),
+            _ => bail!("Keyboard backend changed"),
+        };
+        device.keymap(1, file.as_fd(), len);
         device.modifiers(mask, 0, 0, 0);
         for &code in keys {
             let time = Mouse::time();
@@ -593,8 +659,7 @@ impl Keyboard {
             device.key(time, code, 0);
         }
         device.modifiers(0, 0, 0, 0);
-        conn.roundtrip()
-            .context("Virtual keyboard dispatch failed")?;
+        conn.flush().context("Virtual keyboard dispatch failed")?;
         Ok(())
     }
 }
@@ -605,7 +670,7 @@ fn ascii_keysyms(text: &str) -> Result<Vec<u32>> {
         .map(|c| match c {
             ' '..='~' => Ok(c as u32),
             _ => bail!(
-                "GNOME can only type plain ASCII. Retype the text using ASCII characters only."
+                "This portal session can only type plain ASCII. Retype the text using ASCII characters only."
             ),
         })
         .collect()
@@ -671,7 +736,9 @@ enum Pointing {
 }
 impl Mouse {
     pub fn open() -> Result<Self> {
-        if Desktop::current() == Desktop::Gnome {
+        let desktop = Desktop::current();
+        ensure!(desktop.supports_automation(), Desktop::UNSUPPORTED);
+        if desktop.uses_portal() {
             return Ok(Self(Pointing::Portal(Lease::acquire()?)));
         }
         let conn = Connection::connect_to_env()?;
@@ -761,6 +828,13 @@ impl Mouse {
 }
 
 #[cfg(test)]
+impl Keyboard {
+    pub(super) fn portal(lease: Lease) -> Self {
+        Self(Typist::Portal(lease))
+    }
+}
+
+#[cfg(test)]
 impl Mouse {
     pub(super) fn portal(lease: Lease) -> Self {
         Self(Pointing::Portal(lease))
@@ -785,13 +859,18 @@ for line in sys.stdin:
 "#,
             &log,
         );
-        let keyboard = Keyboard(Typist::Portal(lease));
-        for text in ["héllo", "naïve", "日本", "tab\there"] {
-            assert!(keyboard.type_text(text).is_err(), "{text}");
+        lease.ready().await.unwrap();
+        assert!(!lease.supports_unicode_text());
+        let keyboard = Keyboard::portal(lease);
+        for text in ["abcdefghé", "naïve", "日本", "tab\there"] {
+            assert!(keyboard.preflight_text(text).await.is_err(), "{text}");
+            assert!(keyboard.text(text).is_err(), "{text}");
         }
-        keyboard.type_text("Hi ~").unwrap();
-        keyboard.key_combo("Shift+Tab").unwrap();
-        keyboard.key_combo("Ctrl+F5").unwrap();
+        keyboard.send(&keyboard.text("Hi ~").unwrap()).unwrap();
+        keyboard
+            .send(&keyboard.combo("Shift+Tab").unwrap())
+            .unwrap();
+        keyboard.send(&keyboard.combo("Ctrl+F5").unwrap()).unwrap();
         keyboard.finish().await.unwrap();
         let sent: Vec<serde_json::Value> = std::fs::read_to_string(&log)
             .unwrap()
@@ -807,6 +886,79 @@ for line in sys.stdin:
                 serde_json::json!({"op": "sync", "id": 0}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn unicode_portal_sends_utf8_without_key_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let lease = super::super::portal::tests::fake(
+            r#"
+for line in sys.stdin:
+    op = json.loads(line)
+    if op["op"] == "start": send({"started": {"token": "", "input": "eis", "unicode_text": True}})
+    elif op["op"] == "sync": send({"done": {"id": op["id"]}})
+    else: log.write(line)
+"#,
+            &log,
+        );
+        let keyboard = Keyboard::portal(lease.clone());
+        let text = "héllo 日本";
+        keyboard.preflight_text(text).await.unwrap();
+        assert!(lease.supports_unicode_text());
+        assert!(keyboard.text("a\nb").is_err());
+        keyboard.send(&keyboard.text(text).unwrap()).unwrap();
+        keyboard.finish().await.unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(log).unwrap()).unwrap();
+        assert_eq!(sent, serde_json::json!({"op":"text_utf8","text":text}));
+    }
+
+    #[test]
+    fn virtual_keyboard_maps_unicode_and_shortcuts_to_xkb_codes() {
+        fn inspect(prepared: PreparedKeys, expected_keys: &[u32], expected_mask: u32) -> String {
+            let PreparedKeys::Wlr {
+                file,
+                len,
+                keys,
+                mask,
+            } = prepared
+            else {
+                panic!("expected XKB keymap")
+            };
+            assert_eq!(keys, expected_keys);
+            assert_eq!(mask, expected_mask);
+            assert_eq!(file.metadata().unwrap().len(), u64::from(len));
+            let mut bytes = vec![0; len as usize];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            assert_eq!(bytes.pop(), Some(0));
+            String::from_utf8(bytes).unwrap()
+        }
+        let map = inspect(Keyboard::wlr_text("é日🦀").unwrap(), &[1, 2, 3], 0);
+        assert!(map.contains("<K0>=9;<K1>=10;<K2>=11;"));
+        for (i, symbol) in ["U00E9", "U65E5", "U1F980"].iter().enumerate() {
+            assert!(map.contains(&format!("key <K{i}> {{ [ {symbol} ] }};")));
+        }
+        assert!(Keyboard::wlr_text(&"a".repeat(248)).is_err());
+        let (symbol, mask) = combo_symbol("Ctrl+Shift+z").unwrap();
+        let map = inspect(
+            Keyboard::keymap(&[symbol.into()], vec![1], mask).unwrap(),
+            &[1],
+            5,
+        );
+        assert!(map.contains("key <K0> { [ z ] };"));
+    }
+
+    #[test]
+    fn frame_wipes_every_byte_before_deallocation() {
+        let mut bytes: Vec<_> = (0..=255).collect();
+        zeroize_bytes(&mut bytes);
+        assert_eq!(bytes, [0; 256]);
+        drop(Frame {
+            size: (1, 1),
+            rgb: vec![255; 3],
+            started: Instant::now(),
+        });
     }
 
     #[test]

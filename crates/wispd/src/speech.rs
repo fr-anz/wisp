@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::oneshot,
     task::JoinHandle,
@@ -55,10 +55,8 @@ impl Output {
             "playing or cooling down"
         } else if self.failed.load(Ordering::Relaxed) {
             "playback failed. Check the output device"
-        } else if !crate::linux::tool("pw-play") {
-            "pw-play missing"
         } else {
-            "pw-play installed"
+            crate::linux::audio_status().1
         };
         format!("Spoken replies: {:?} · {state}", self.mode)
     }
@@ -235,47 +233,56 @@ async fn synthesize(text: &str) -> Result<()> {
         .unwrap()
         .write_all(text.as_bytes())
         .await?;
-    let audio: Stdio = synth.stdout.take().unwrap().try_into()?;
-    let mut player = Command::new("pw-play")
-        .arg("-")
-        .stdin(audio)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    ensure!(
-        player.wait().await?.success() && synth.wait().await?.success(),
-        "Playback failed"
-    );
-    Ok(())
+    let wav = read_wav(synth.stdout.take().unwrap()).await?;
+    ensure!(synth.wait().await?.success(), "Synthesis failed");
+    wisp_audio::play_wav(&wav).await
+}
+
+const MAX_WAV: usize = 16 * 1024 * 1024;
+
+async fn read_wav(output: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+    let mut wav = Vec::new();
+    output
+        .take(MAX_WAV as u64 + 1)
+        .read_to_end(&mut wav)
+        .await?;
+    ensure!(wav.len() <= MAX_WAV, "Synthesized audio too large");
+    // eSpeak cannot seek on stdout and writes placeholder chunk sizes.
+    // Only finalize its canonical streaming PCM header. The audio crate
+    // validates the complete WAV before opening a device.
+    if wav.len() >= 44
+        && &wav[..4] == b"RIFF"
+        && &wav[8..16] == b"WAVEfmt "
+        && &wav[36..40] == b"data"
+        && wav[4..8] == 0x7ffff024u32.to_le_bytes()
+        && wav[40..44] == 0x7ffff000u32.to_le_bytes()
+    {
+        let len = wav.len() as u32;
+        wav[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+        wav[40..44].copy_from_slice(&(len - 44).to_le_bytes());
+    }
+    Ok(wav)
 }
 
 async fn play_pcm(data: &[u8]) -> Result<()> {
-    let mut child = Command::new("pw-play")
-        .args([
-            "--raw",
-            "--format",
-            "s16",
-            "--channels",
-            "1",
-            "--rate",
-            "24000",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    child.stdin.take().unwrap().write_all(data).await?;
-    ensure!(child.wait().await?.success(), "Playback failed");
-    Ok(())
+    wisp_audio::play_pcm_s16le(24_000, data).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use SpeechMode::*;
+
+    #[tokio::test]
+    async fn bounded_synthesis_finalizes_streaming_wav() {
+        assert!(read_wav(tokio::io::repeat(0)).await.is_err());
+        let header = b"RIFF\x24\xf0\xff\x7fWAVEfmt \x10\0\0\0\x01\0\x01\0\x22\x56\0\0\x44\xac\0\0\x02\0\x10\0data\0\xf0\xff\x7f";
+        let wav = read_wav(&header[..]).await.unwrap();
+        assert_eq!(wav[4..8], 36u32.to_le_bytes());
+        assert_eq!(wav[40..44], 0u32.to_le_bytes());
+        assert_eq!(read_wav(&wav[..]).await.unwrap(), wav);
+        wisp_audio::play_wav(&wav).await.unwrap();
+    }
     #[test]
     fn concise_plain_replies() {
         assert_eq!(plain("Hi\nthere\u{202e}!", 20), "Hi there!");

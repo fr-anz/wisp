@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Wisp Contributors"
+            }
+        ],
+        "Description": "Window inventory, focus, and workspace bridge for Wisp on KDE Plasma 6",
+        "EnabledByDefault": false,
+        "Id": "dev.wisp.kwin",
+        "License": "MIT",
+        "Name": "Wisp KWin Bridge",
+        "Version": "1.0.0"
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

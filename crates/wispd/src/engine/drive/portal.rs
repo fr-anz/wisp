@@ -1,5 +1,5 @@
 //! GNOME capture and input through one xdg-desktop-portal RemoteDesktop session,
-//! run by an isolated Python helper. The session lives only while a Stream,
+//! run by an isolated native worker. The session lives only while a Stream,
 //! Mouse or Keyboard holds a lease, so GNOME's sharing indicator stays truthful.
 //! Nothing here blocks: input is queued for the helper, and every wait is async,
 //! so Stop never waits on the portal or a stalled helper.
@@ -30,7 +30,7 @@ const DENIED: &str = "Screen sharing was declined in GNOME's \"Remote Desktop\" 
 const CLOSED: &str = "Screen sharing was stopped from GNOME's top bar.";
 const EXITED: &str = "GNOME remote desktop helper exited";
 const MAX_JSON: usize = 65_536;
-const MAX_PAYLOAD: usize = 80_000_000;
+const MAX_PAYLOAD: usize = 8192 * 8192 * 4;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
@@ -44,6 +44,10 @@ enum Phase {
 enum Message {
     Started {
         token: String,
+        #[serde(default)]
+        input: Option<String>,
+        #[serde(default)]
+        unicode_text: bool,
     },
     Failed {
         code: String,
@@ -118,7 +122,11 @@ fn token_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(state.join("wisp/gnome-portal-token"))
+    Some(
+        state
+            .join("wisp")
+            .join(wisp_capture::portal_dbus::token_filename("gnome")),
+    )
 }
 
 fn save_token(path: &PathBuf, token: &str) -> Result<()> {
@@ -140,6 +148,7 @@ struct Shared {
     frames: watch::Sender<Slot>,
     waiters: Mutex<HashMap<u64, oneshot::Sender<Result<(), String>>>>,
     child: Mutex<Child>,
+    unicode_text: AtomicBool,
     released: AtomicBool,
     token: Option<PathBuf>,
 }
@@ -170,16 +179,24 @@ impl Shared {
 
     fn handle(&self, message: Message, payload: Vec<u8>) -> Result<()> {
         match message {
-            Message::Started { token } => {
+            Message::Started {
+                token,
+                unicode_text,
+                ..
+            } => {
                 if let Some(path) = &self.token
                     && !token.is_empty()
                 {
                     save_token(path, &token).context("Cannot save the GNOME restore token")?;
                 }
                 ASKING.send_replace(None);
+                self.unicode_text.store(unicode_text, Ordering::Release);
                 self.phase.send_replace(Phase::Ready);
             }
             Message::Asking(again) => {
+                if again && let Some(path) = &self.token {
+                    let _ = std::fs::remove_file(path);
+                }
                 ASKING.send_replace(Some(again));
                 // Wake `ready`, which gives each dialog its own time limit.
                 self.phase.send_modify(|_| ());
@@ -196,9 +213,9 @@ impl Shared {
                         }
                         DEVICES.into()
                     }
-                    "missing" => format!(
-                        "GNOME desktop control needs PyGObject and GStreamer with its PipeWire plugin ({detail})"
-                    ),
+                    "missing" => {
+                        format!("Desktop screen capture needs libpipewire-0.3.so.0 ({detail})")
+                    }
                     _ => format!("GNOME remote desktop failed ({code} {detail})"),
                 };
                 self.fail(&reason);
@@ -286,9 +303,8 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(script: &str, token: Option<PathBuf>) -> Result<Arc<Self>> {
-        let mut child = Command::new("/usr/bin/python3")
-            .args(["-I", "-c", script])
+    fn spawn(command: &mut Command, token: Option<PathBuf>) -> Result<Arc<Self>> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -304,6 +320,7 @@ impl Session {
             frames: watch::channel(None).0,
             waiters: Mutex::default(),
             child: Mutex::new(child),
+            unicode_text: AtomicBool::new(false),
             released: AtomicBool::new(false),
             token,
         });
@@ -361,9 +378,23 @@ impl Lease {
         {
             return Ok(Self(session));
         }
-        let session = Session::spawn(include_str!("portal.py"), token_path())?;
+        let session = Session::spawn(
+            Command::new(std::env::current_exe()?).arg("--internal-capture-worker"),
+            token_path(),
+        )?;
         *current = Arc::downgrade(&session);
         Ok(Self(session))
+    }
+
+    /// Probe an existing session without starting a consent dialog.
+    pub(super) fn current_supports_unicode_text() -> bool {
+        let session = CURRENT.lock().unwrap().upgrade();
+        session.is_some_and(|session| Self(session).supports_unicode_text())
+    }
+
+    pub fn supports_unicode_text(&self) -> bool {
+        matches!(*self.0.shared.phase.borrow(), Phase::Ready)
+            && self.0.shared.unicode_text.load(Ordering::Acquire)
     }
 
     pub fn frames(&self) -> watch::Receiver<Slot> {
@@ -489,7 +520,13 @@ log = open({log:?}, "a", buffering=1)
 {body}
 "#
         );
-        Lease(Session::spawn(&script, None).unwrap())
+        Lease(
+            Session::spawn(
+                Command::new("/usr/bin/python3").args(["-I", "-c", &script]),
+                None,
+            )
+            .unwrap(),
+        )
     }
 
     #[tokio::test]

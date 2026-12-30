@@ -1,8 +1,14 @@
 # Desktop control and voice
 
-Use matching builds of the CLI and daemon on one unrotated Niri output. Configure a [multimodal provider](providers.md), install GIO and wtype, and bind `wisp stop` to a shortcut. Run `qs -p ui/overlay.qml` for a floating cursor with a clickable Stop button.
+Use one unrotated Niri output. Run `wisp` or `wisp app` to open settings and start the daemon and HUD. For command-line use, start the daemon with `wisp daemon`. Configure a [multimodal provider](providers.md), install GIO, and bind `wisp stop` to a shortcut. Run `wisp hud` separately for a floating mascot with a clickable **Stop** button.
 
-**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The helper does not request field values or document text.
+The HUD uses `wlr-layer-shell` on Niri, KDE Plasma, Sway and Hyprland. HUD support alone does not enable desktop control. On [GNOME](gnome.md), the Shell extension places the overlay.
+
+Before comparing screenshots, the daemon sends `Freeze(epoch, seq)` to the active HUD and waits for a matching `Frozen(epoch, seq)` so mascot animation cannot skew the comparison.
+
+On Niri, Wisp uses pure-Rust Wayland clients for the virtual keyboard (`zwp_virtual_keyboard_v1`, with full Unicode support through XKB) and pointer (`zwlr_virtual_pointer_v1`). On [GNOME](gnome.md), Wisp sends input through the RemoteDesktop portal using EIS, with `Notify*` as a fallback in a new session.
+
+**Goals start capture and execute immediately.** Wisp can send messages, submit forms and delete items without asking. Close private content and disable notifications first. Each model request includes the full output, goal, recent session memory, current task history, window and app IDs, focus and available accessibility context. The screenshot can include titles, field values and the overlay. AT-SPI reports control roles, focus, labels and estimated centers when available. Editable fields, entries, combo boxes and spin buttons use generic role names. The worker does not request field values or document text.
 
 ```sh
 wisp open firefox
@@ -15,7 +21,9 @@ wisp reset
 
 ## Voice and memory
 
-After [local audio setup](m4.md), press your talk shortcut once and speak. Silence ends recording automatically. Press again during recording to submit early or during execution to interrupt and redirect. For push-to-talk, tap `wisp ptt` once to record and again to submit, or bind `wisp listen` and `wisp release` separately. Live waits for feedback and listens again. Say “stop” during capture or press Ctrl-C to exit live.
+After [local audio setup](m4.md), press your talk shortcut once and speak. Silence ends recording automatically. Press again during recording to submit early or during execution to interrupt and redirect. For push-to-talk, tap `wisp ptt` once to record and again to submit, or bind `wisp listen` and `wisp release` separately. Local Live waits for feedback and listens again. Say “stop” while listening to exit local Live. Use `wisp stop` or Ctrl-C in either Live mode.
+
+With Parakeet selected, Wisp streams microphone PCM to a separate Rust worker for local speech detection and transcription. It writes no temporary WAV files and unloads the models when idle. Duplex Live bypasses the worker and streams audio and desktop images to the configured endpoint.
 
 The daemon keeps up to eight recent turns in memory, including short goals, summaries, status and action counts. Reset cancels work and clears memory. Logout and daemon exit also clear it.
 
@@ -25,6 +33,6 @@ Wisp observes the desktop, requests one step, validates the proposal, executes i
 
 The loop allows 25 proposals, four unsuccessful attempts and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
 
-Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. Install python-gobject and at-spi2-core for this inspection. If the AT-SPI helper fails, Wisp stops desktop control. Run `wisp doctor` to check PyGObject and access to the accessibility bus. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
+Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. The built-in pure-Rust AT-SPI worker uses the desktop accessibility bus (`at-spi2-core`). Run `wisp doctor` to check bus access. If the worker cannot complete the check, Wisp stops desktop control. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
 
 Use `wisp watch-control --json` for activity events, `wisp watch-control` for on/off state and `wisp watch-mic` for microphone activity.

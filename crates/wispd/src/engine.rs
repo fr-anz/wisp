@@ -11,12 +11,18 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
-use wisp_protocol::{Command, ControlState, SpeechMode, SttBackend};
+use wisp_protocol::{
+    BUILD_ID, Command, ControlState, DaemonMode, MicrophoneStatus, ProviderKind, ProviderStatus,
+    SpeechMode, SpeechStatus, StatusSnapshot, SttBackend, VERSION,
+};
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -82,7 +88,19 @@ pub struct Engine {
     cancel: watch::Sender<u64>,
     microphones: watch::Sender<usize>,
     control: watch::Sender<ControlState>,
+    hud_frozen: watch::Sender<(u64, u64)>,
+    hud_watchers: AtomicUsize,
     busy: tokio::sync::Mutex<()>,
+}
+
+const HUD_FREEZE_TIMEOUT: Duration = Duration::from_millis(80);
+
+struct HudWatcher<'a>(&'a AtomicUsize);
+
+impl Drop for HudWatcher<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The last cancellation check and process spawn share the stop lock.
@@ -195,6 +213,8 @@ impl Engine {
             cancel: watch::channel(0).0,
             microphones: watch::channel(0).0,
             control: watch::channel(ControlState::idle(0)).0,
+            hud_frozen: watch::channel((0, 0)).0,
+            hud_watchers: AtomicUsize::new(0),
             busy: tokio::sync::Mutex::new(()),
         })
     }
@@ -250,6 +270,38 @@ impl Engine {
         state.epoch += 1;
         self.cancel.send_replace(state.epoch);
     }
+    pub(super) async fn freeze_hud_for_capture(&self, epoch: u64, step: u32) -> Result<()> {
+        let mut cancel = self.cancel.subscribe();
+        let mut request = None;
+        {
+            let state = self.state.lock().unwrap();
+            ensure!(state.epoch == epoch, "Cancelled");
+            self.control.send_modify(|s| {
+                s.seq += 1;
+                // The control sequence stays monotonic across idle resets.
+                s.freeze_epoch = s.seq;
+                s.phase = "observing".into();
+                s.step = step;
+                s.action.clear();
+                s.points.clear();
+                // Snapshot before waking long polls, which drop their guards on reply.
+                if self.hud_watchers.load(Ordering::Relaxed) != 0 {
+                    request = Some((s.freeze_epoch, s.seq));
+                }
+            });
+        }
+        let Some((freeze_epoch, seq)) = request else {
+            return Ok(());
+        };
+        let mut frozen = self.hud_frozen.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => bail!("Cancelled"),
+            _ = tokio::time::timeout(HUD_FREEZE_TIMEOUT,
+                frozen.wait_for(|&(e, s)| e >= freeze_epoch && s >= seq)) => Ok(()),
+        }
+    }
+
     pub async fn handle(&self, command: Command) -> Result<String> {
         self.handle_delayed(command, 0).await
     }
@@ -259,7 +311,17 @@ impl Engine {
             delay_secs == 0 || (delay_secs <= 5 && matches!(command, Drive { .. })),
             "Invalid command delay"
         );
+        if let HudFrozen { epoch, seq } = command {
+            self.hud_frozen.send_modify(|cur| {
+                if (epoch, seq) > *cur {
+                    *cur = (epoch, seq);
+                }
+            });
+            return Ok("ok".into());
+        }
         if let WatchControlJson { after_seq } = command {
+            self.hud_watchers.fetch_add(1, Ordering::Relaxed);
+            let _watcher = HudWatcher(&self.hud_watchers);
             let mut rx = self.control.subscribe();
             let _ = tokio::time::timeout(
                 Duration::from_secs(8),
@@ -286,8 +348,7 @@ impl Engine {
             .await;
             return Ok(if *mic.borrow() > 0 { "on" } else { "off" }.into());
         }
-        let mut stt_status = String::new();
-        if matches!(command, Stt { .. } | Status) {
+        if matches!(command, Stt { .. } | Status | StatusJson) {
             let preference = {
                 let mut state = self.state.lock().unwrap();
                 if let Stt { backend: Some(stt) } = command {
@@ -300,10 +361,70 @@ impl Engine {
                 }
                 state.settings.stt
             };
-            stt_status = self.stt.status(preference).await;
             if matches!(command, Stt { .. }) {
-                return Ok(stt_status);
+                return Ok(self.stt.status(preference).await);
             }
+            let stt = self.stt.status_snapshot(preference).await;
+            let capabilities = crate::linux::capability_map();
+            let provider = self.provider.try_lock().map_or_else(
+                |_| ProviderStatus {
+                    kind: ProviderKind::Busy,
+                    label: "Provider busy".into(),
+                    endpoint: None,
+                    model: None,
+                    effort: "default".into(),
+                    signed_in: false,
+                    plan_use_disabled: false,
+                    busy: true,
+                    summary: "Provider busy".into(),
+                },
+                |provider| provider.status_snapshot(),
+            );
+            let (mode, microphone, speech) = {
+                let state = self.state.lock().unwrap();
+                let mode = if state.talk.is_some() {
+                    DaemonMode::Listening
+                } else if let Some(recording) = &state.recording {
+                    if recording.finished() {
+                        DaemonMode::CaptureFailed
+                    } else {
+                        DaemonMode::Listening
+                    }
+                } else if self.busy.try_lock().is_err() {
+                    DaemonMode::Busy
+                } else {
+                    DaemonMode::Idle
+                };
+                let microphone = MicrophoneStatus {
+                    current: self.audio_source(&state).unwrap_or("default").into(),
+                    env_override: self.source_override.is_some(),
+                };
+                let speech = SpeechStatus {
+                    mode: state.settings.speech,
+                    summary: state.speech.status(),
+                };
+                (mode, microphone, speech)
+            };
+            if matches!(command, StatusJson) {
+                return Ok(serde_json::to_string(&StatusSnapshot {
+                    version: VERSION,
+                    build_id: BUILD_ID.into(),
+                    mode,
+                    provider,
+                    stt,
+                    microphone,
+                    speech,
+                    capabilities,
+                })?);
+            }
+            return Ok(format!(
+                "Wisp {mode}\n{}\n{}\nMicrophone: {}\n{}\n{}",
+                provider.summary,
+                stt.summary,
+                microphone.current,
+                speech.summary,
+                capabilities.summary
+            ));
         }
         if let AudioSource { source } = command {
             let mut message = {
@@ -326,8 +447,8 @@ impl Engine {
             };
             if source.is_none() {
                 message.push_str("\nAvailable microphones:\n");
-                match crate::linux::query("pactl", &["list", "sources", "short"]).await {
-                    Ok(output) => message.push_str(&voice::source_list(&output)),
+                match wisp_audio::list_sources().await {
+                    Ok(sources) => message.push_str(&wisp_audio::format_source_list(&sources)),
                     Err(e) => message.push_str(&format!("Unavailable ({e})")),
                 }
             }
@@ -424,10 +545,6 @@ impl Engine {
                     return Ok("Stopped. Already dispatched actions cannot be undone.".into());
                 }
                 Speech { mode } => {
-                    ensure!(
-                        mode == SpeechMode::Off || crate::linux::tool("pw-play"),
-                        "Install pw-play for local speech"
-                    );
                     let settings = Settings {
                         speech: mode,
                         ..state.settings.clone()
@@ -435,31 +552,6 @@ impl Engine {
                     Self::save(&self.path, &settings)?;
                     state.settings = settings;
                     return Ok(state.speech.configure(mode));
-                }
-                Status => {
-                    let mode = if state.talk.is_some() {
-                        "listening"
-                    } else if let Some(recording) = &state.recording {
-                        if recording.finished() {
-                            "capture failed · release for details"
-                        } else {
-                            "listening"
-                        }
-                    } else if self.busy.try_lock().is_err() {
-                        "busy"
-                    } else {
-                        "idle"
-                    };
-                    return Ok(format!(
-                        "Wisp {mode}\n{}\n{}\nMicrophone: {}\n{}\n{}",
-                        self.provider
-                            .try_lock()
-                            .map_or_else(|_| "Provider busy".into(), |a| a.status()),
-                        stt_status,
-                        self.audio_source(&state).unwrap_or("default"),
-                        state.speech.status(),
-                        crate::linux::capabilities()
-                    ));
                 }
                 _ => (),
             }
@@ -599,20 +691,29 @@ impl Engine {
             while self.state.lock().unwrap().speech.busy() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let mut recording = {
-                let mut state = self.state.lock().unwrap();
+            let source = {
+                let state = self.state.lock().unwrap();
                 ensure!(state.epoch == epoch, "Cancelled");
                 ensure!(
                     state.recording.as_ref().is_none_or(Recording::finished),
                     "Release or stop first"
                 );
+                self.audio_source(&state).map(str::to_owned)
+            };
+            let stream = voice::open_microphone(source).await?;
+            let mut recording = {
+                let mut state = self.state.lock().unwrap();
+                ensure!(state.epoch == epoch, "Cancelled");
                 let control = self.control.clone();
                 let mut seq = self.control.borrow().seq + 1;
-                let initial = seq;
+                self.control.send_replace(ControlState {
+                    phase: "listening".into(),
+                    ..ControlState::idle(seq)
+                });
                 let mut recording = Recording::start(
                     recognizer,
                     self.microphones.clone(),
-                    self.audio_source(&state),
+                    stream,
                     automatic,
                     move |level| {
                         control.send_if_modified(|s| {
@@ -629,11 +730,7 @@ impl Engine {
                             true
                         });
                     },
-                )?;
-                self.control.send_replace(ControlState {
-                    phase: "listening".into(),
-                    ..ControlState::idle(initial)
-                });
+                );
                 if !automatic {
                     state.recording = Some(recording);
                     return Ok("Listening locally for up to 30 seconds. Use ptt or release to submit, stop to discard.".into());
@@ -762,3 +859,213 @@ impl Engine {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hud_tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::time::Instant;
+
+    fn setup() -> Result<(tempfile::TempDir, Engine)> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        engine.control.send_modify(|s| {
+            s.active = true;
+            s.phase = "acting".into();
+            s.seq = 3;
+        });
+        Ok((dir, engine))
+    }
+
+    // Poll in a fixed order without scheduler sleeps or a live socket.
+    fn watch(engine: &Engine) -> impl Future<Output = Result<String>> + '_ {
+        let mut poll = Box::pin(engine.handle(Command::WatchControlJson {
+            after_seq: Some(engine.control.borrow().seq),
+        }));
+        assert!(poll.as_mut().now_or_never().is_none());
+        assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 1);
+        poll
+    }
+
+    #[tokio::test]
+    async fn headless_freeze_never_yields_after_disconnect() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        drop(watch(&engine));
+        assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 0);
+        let start = Instant::now();
+        engine
+            .freeze_hud_for_capture(0, 1)
+            .now_or_never()
+            .unwrap()?;
+        assert!(start.elapsed() < Duration::from_millis(10));
+        let first = engine.control.borrow().clone();
+        assert_eq!(first.seq, 4);
+        assert!(first.freeze_epoch > 0);
+        engine
+            .control
+            .send_replace(ControlState::idle(first.seq + 1));
+        engine
+            .freeze_hud_for_capture(0, 2)
+            .now_or_never()
+            .unwrap()?;
+        assert!(engine.control.borrow().freeze_epoch > first.freeze_epoch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn freeze_waits_for_both_coordinates_while_busy() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let _busy = engine.busy.lock().await;
+        let _provider = engine.provider.lock().await;
+        let watcher = watch(&engine);
+        let mut freeze = std::pin::pin!(engine.freeze_hud_for_capture(0, 2));
+        assert!(freeze.as_mut().now_or_never().is_none());
+        let state: ControlState = serde_json::from_str(&watcher.now_or_never().unwrap()?)?;
+        assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 0);
+        assert_eq!((state.phase.as_str(), state.step), ("observing", 2));
+        let (epoch, seq) = (state.freeze_epoch, state.seq);
+        for (epoch, seq) in [(epoch - 1, seq), (epoch, seq - 1)] {
+            engine.handle(Command::HudFrozen { epoch, seq }).await?;
+            assert!(freeze.as_mut().now_or_never().is_none());
+        }
+        let start = Instant::now();
+        assert_eq!(
+            engine
+                .handle(Command::HudFrozen { epoch, seq })
+                .now_or_never()
+                .unwrap()?,
+            "ok"
+        );
+        freeze.now_or_never().unwrap()?;
+        assert!(start.elapsed() < Duration::from_millis(20));
+        engine
+            .handle(Command::HudFrozen { epoch: 0, seq: 0 })
+            .await?;
+        assert_eq!(*engine.hud_frozen.borrow(), (epoch, seq));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_stalled_hud() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let _watcher = watch(&engine);
+        let mut freeze = std::pin::pin!(engine.freeze_hud_for_capture(0, 1));
+        assert!(freeze.as_mut().now_or_never().is_none());
+        let start = Instant::now();
+        engine.handle(Command::Stop).await?;
+        assert_eq!(
+            freeze.now_or_never().unwrap().unwrap_err().to_string(),
+            "Cancelled"
+        );
+        assert!(start.elapsed() < Duration::from_millis(25));
+        assert!(engine.freeze_hud_for_capture(0, 2).await.is_err());
+        assert_eq!(engine.control.borrow().freeze_epoch, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_hud_times_out_without_stop() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let _watcher = watch(&engine);
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), engine.freeze_hud_for_capture(0, 1)).await??;
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detached_effort_commits_after_serve_returns() -> Result<()> {
+        use wisp_protocol::{Request, RequestOwnership, write};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let server = std::sync::Arc::new(crate::Server {
+            engine: Engine::new(path.clone())?,
+            session: Uuid::new_v4(),
+        });
+        let guard = server.engine.provider.lock().await;
+        let (mut client, peer) = tokio::net::UnixStream::pair()?;
+        let req = Request::with_ownership(
+            Command::Effort {
+                effort: Some("high".into()),
+            },
+            0,
+            RequestOwnership::Detached,
+        );
+        write(&mut client, &req).await?;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), crate::serve(peer, server.clone())).await??;
+        assert!(!path.exists());
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(server.engine.provider.lock().await.effort(), Some("high"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn typed_and_text_status_share_probes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(dir.path().join("config.toml"))?;
+        let status: StatusSnapshot =
+            serde_json::from_str(&engine.handle(Command::StatusJson).await?)?;
+        assert_eq!(status.version, VERSION);
+        assert_eq!(status.build_id, BUILD_ID);
+        assert_eq!(status.mode, DaemonMode::Idle);
+        assert_eq!(status.provider.kind, ProviderKind::ChatGpt);
+        assert!(!status.provider.signed_in);
+        assert_eq!(status.stt.preference, SttBackend::Auto);
+        assert_eq!(
+            status.microphone.current,
+            engine.source_override.as_deref().unwrap_or("default")
+        );
+        assert_eq!(
+            status.microphone.env_override,
+            engine.source_override.is_some()
+        );
+        assert_eq!(status.speech.mode, SpeechMode::default());
+        assert_eq!(
+            status.capabilities.desktop,
+            crate::linux::desktop::Desktop::current().name()
+        );
+        assert!(matches!(
+            status.capabilities.desktop.as_str(),
+            "niri" | "gnome" | "kde" | "hyprland" | "sway" | "unknown"
+        ));
+        assert!(
+            status
+                .capabilities
+                .items
+                .iter()
+                .any(|item| item.name == "capture")
+        );
+        assert_eq!(
+            engine.handle(Command::Status).await?,
+            format!(
+                "Wisp idle\n{}\n{}\nMicrophone: {}\n{}\n{}",
+                status.provider.summary,
+                status.stt.summary,
+                status.microphone.current,
+                status.speech.summary,
+                status.capabilities.summary
+            )
+        );
+        let _busy = engine.busy.lock().await;
+        let _provider = engine.provider.lock().await;
+        let status: StatusSnapshot =
+            serde_json::from_str(&engine.handle(Command::StatusJson).await?)?;
+        assert_eq!(status.mode, DaemonMode::Busy);
+        assert_eq!(status.provider.kind, ProviderKind::Busy);
+        assert!(status.provider.busy);
+        assert_eq!(status.provider.summary, "Provider busy");
+        Ok(())
+    }
+}

@@ -256,34 +256,36 @@ pub fn uninstall() -> Result<String> {
     Ok(report.join("\n"))
 }
 
-/// One line each for the extension and toolkit accessibility.
-pub fn doctor() -> [String; 2] {
-    let extension = match run(
-        "gdbus",
-        &[
-            "call",
-            "--session",
-            "--timeout",
-            "2",
-            "--dest",
-            "org.gnome.Shell",
-            "--object-path",
-            "/dev/wisp/Shell",
-            "--method",
-            "dev.wisp.Shell.Snapshot",
-        ],
-    ) {
-        Ok(_) => "GNOME Shell extension: answering".into(),
-        Err(error) => format!(
-            "GNOME Shell extension: not answering ({error}). Run wisp gnome install, then log out and back in."
+fn shell_lines(probe: Result<wispd::GnomeShellProbe>) -> [String; 2] {
+    let (extension, pinning) = match probe {
+        Ok(probe) => {
+            let status = match probe.hud_pinning.ok().or(probe.snapshot_pinning) {
+                Some(true) => "supported",
+                Some(false) => "unavailable (Mutter 48 lacks public window type changes)",
+                None => {
+                    "unknown (legacy extension). Run wisp gnome install, then log out and back in."
+                }
+            };
+            ("GNOME Shell extension: answering".into(), status)
+        }
+        Err(error) => (
+            format!(
+                "GNOME Shell extension: not answering ({error}). Run wisp gnome install, then log out and back in."
+            ),
+            "unknown (extension unavailable)",
         ),
     };
+    [extension, format!("GNOME HUD pinning: {pinning}")]
+}
+
+pub async fn doctor() -> [String; 3] {
+    let [extension, hud] = shell_lines(wispd::probe_gnome_shell().await);
     let accessibility = match get(INTERFACE, "toolkit-accessibility") {
         Ok(value) if value == "true" => "Toolkit accessibility: on".into(),
         Ok(_) => "Toolkit accessibility: off. Browsers hide password fields from Wisp's safety check. Run wisp gnome install.".into(),
         Err(error) => format!("Toolkit accessibility: unknown ({error})"),
     };
-    [extension, accessibility]
+    [extension, hud, accessibility]
 }
 
 #[cfg(test)]
@@ -292,6 +294,40 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn shell_diagnostics_distinguish_hud_support_and_legacy_extensions() {
+        for (snapshot, hud, expected) in [
+            (Some(true), Ok(true), "supported"),
+            (Some(false), Ok(false), "Mutter 48"),
+            (
+                Some(false),
+                Err(anyhow::anyhow!("unknown method")),
+                "Mutter 48",
+            ),
+            (None, Ok(true), "supported"),
+            (
+                None,
+                Err(anyhow::anyhow!("unknown method")),
+                "legacy extension",
+            ),
+        ] {
+            let [extension, pinning] = shell_lines(Ok(wispd::GnomeShellProbe {
+                snapshot_pinning: snapshot,
+                hud_pinning: hud,
+            }));
+            assert_eq!(extension, "GNOME Shell extension: answering");
+            assert!(pinning.contains(expected), "{pinning}");
+        }
+    }
+
+    #[test]
+    fn shell_diagnostics_require_a_working_snapshot() {
+        let [extension, hud] = shell_lines(Err(anyhow::anyhow!("no session bus")));
+        assert!(extension.contains("not answering"));
+        assert!(extension.contains("wisp gnome install"));
+        assert!(hud.contains("extension unavailable"));
     }
 
     #[test]

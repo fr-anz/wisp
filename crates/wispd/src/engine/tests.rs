@@ -157,6 +157,14 @@ async fn microphone_preference_and_override() {
         "Microphone: clear_voice_laptop"
     );
     assert!(e.handle(set("bad name")).await.is_err());
+    assert!(e.handle(set("12")).await.is_err());
+    let status = e
+        .handle(Speech {
+            mode: SpeechMode::Always,
+        })
+        .await
+        .unwrap();
+    assert!(status.contains("native audio"));
     e.handle(Speech {
         mode: SpeechMode::Off,
     })
@@ -213,22 +221,20 @@ async fn stt_persists_across_restarts() {
     }
 }
 
-// Scope fake PipeWire and Whisper executables to a child test process so other
-// tests never inherit a modified PATH or touch an actual microphone.
+// Isolate the Whisper fixture and model overrides from other tests.
 #[tokio::test]
 async fn ptt_toggle_release_and_discard() {
     use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("WISP_TEST_PTT_CHILD").is_none() {
         let fixture = tempfile::tempdir().unwrap();
         let dir = fixture.path();
-        for (name, script) in [
-            ("pw-record", "printf '%02560d' 1; exec /usr/bin/sleep 10"),
-            ("whisper-cli", "/usr/bin/cat >/dev/null; echo 'Never mind.'"),
-        ] {
-            let file = dir.join(name);
-            fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let file = dir.join("whisper-cli");
+        fs::write(
+            &file,
+            "#!/bin/sh\n/usr/bin/cat >/dev/null; echo 'Never mind.'\n",
+        )
+        .unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "engine::tests::ptt_toggle_release_and_discard"])
             .env("WISP_TEST_PTT_CHILD", "1")
@@ -446,4 +452,120 @@ async fn compatible_catalog_and_offline_fallback() {
     );
     server.await.unwrap();
     assert_eq!(e.handle(Model { slug: None }).await.unwrap(), "* selected");
+}
+
+impl Engine {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.try_lock().is_err()
+    }
+
+    pub(crate) fn assert_idle(&self, seq: u64) {
+        assert!(!self.is_busy());
+        assert_eq!(
+            serde_json::to_value(&*self.control.borrow()).unwrap(),
+            serde_json::to_value(ControlState::idle(seq)).unwrap()
+        );
+    }
+}
+
+fn delayed_drive(engine: &Engine) -> impl Future<Output = Result<String>> + '_ {
+    engine.handle_delayed(
+        Drive {
+            goal: "open files".into(),
+        },
+        5,
+    )
+}
+
+#[tokio::test]
+async fn dropping_delayed_drive_releases_busy_and_clears_control() {
+    let (_dir, engine) = setup();
+    {
+        let mut drive = std::pin::pin!(delayed_drive(&engine));
+        tokio::select! {
+            biased;
+            result = &mut drive => panic!("drive completed before delay: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(engine.is_busy());
+        assert!(!engine.control.borrow().active);
+    }
+    engine.assert_idle(1);
+}
+
+#[tokio::test]
+async fn stop_cancels_delayed_drive_and_resets_active_control() -> Result<()> {
+    let (_dir, engine) = setup();
+    let mut drive = std::pin::pin!(delayed_drive(&engine));
+    tokio::select! {
+        biased;
+        result = &mut drive => panic!("drive completed before delay: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(engine.is_busy());
+    engine.control.send_replace(ControlState {
+        active: true,
+        phase: "acting".into(),
+        ..ControlState::idle(7)
+    });
+    let budget = Duration::from_millis(25);
+    let start = std::time::Instant::now();
+    tokio::time::timeout(budget, engine.handle(Stop)).await??;
+    assert!(start.elapsed() < budget);
+    assert_eq!(engine.state.lock().unwrap().epoch, 1);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(200), drive)
+            .await?
+            .unwrap_err()
+            .to_string(),
+        "Cancelled"
+    );
+    engine.assert_idle(8);
+    Ok(())
+}
+
+#[test]
+fn memory_redacts_goals_and_summaries_without_losing_ordinary_replies() {
+    let (_dir, engine) = setup();
+    let mut state = engine.state.lock().unwrap();
+    let reply = "Opened the disk-usage report.";
+    for secret in [
+        "Bearer example",
+        "sk-example",
+        "password=example",
+        "api_key=example",
+        "token=example",
+        "123456",
+        "OTP 123 456",
+        "Verification code 123-456",
+    ] {
+        assert_eq!(plain(secret, 120), "[redacted]");
+        state.current = Some(turn(secret));
+        state.remember("done", reply);
+        let saved = state.memory.last().unwrap();
+        assert_eq!(saved.goal, "[redacted]");
+        assert!(saved.summary.is_empty());
+
+        state.current = Some(turn("open files"));
+        state.remember("done", secret);
+        assert_eq!(state.memory.last().unwrap().summary, "[redacted]");
+    }
+    state.current = Some(turn("open files"));
+    state.remember("done", reply);
+    let saved = state.memory.last().unwrap();
+    assert_eq!(saved.goal, "open files");
+    assert_eq!(saved.summary, reply);
+}
+
+#[test]
+fn hud_freezes_pose_for_screen_comparisons() {
+    let state = include_str!("../../../ui/src/hud_state.rs");
+    assert!(state.contains("self.freeze_requested.is_some()"));
+    assert!(state.contains("still: self.still()"));
+    let avatar = include_str!("../../../ui/src/avatar.rs");
+    assert!(avatar.contains("if motion.still"));
+    assert!(avatar.contains("if self.still"));
+    assert!(avatar.contains(r#"include_str!("wisp.wgsl")"#));
+    let shader = include_str!("../../../ui/src/wisp.wgsl");
+    assert!(shader.contains("@fragment fn fs_main"));
 }

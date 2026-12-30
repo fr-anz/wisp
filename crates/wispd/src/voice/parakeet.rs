@@ -1,11 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -15,15 +14,39 @@ use tokio::{
 };
 use wisp_protocol::parakeet as pk;
 
-const IMPORT_RETRY: Duration = Duration::from_secs(30);
-type FileIdentity = (u64, u64, i64, i64);
+#[path = "stt_worker.rs"]
+mod worker;
+
+impl super::Stt {
+    pub(crate) fn run_worker(dir: &Path, ort_lib: &Path) -> Result<()> {
+        worker::run_worker(dir, ort_lib)
+    }
+}
+
+type FileIdentity = (u64, u64, i64, i64, u64);
+
+fn identity(m: &std::fs::Metadata) -> FileIdentity {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
+}
 
 fn file_identity(path: &Path) -> Result<FileIdentity> {
     let m = path
         .metadata()
         .with_context(|| format!("Missing {}", path.display()))?;
     ensure!(m.is_file(), "Expected file {}", path.display());
-    Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    Ok(identity(&m))
+}
+
+fn model_ids(dir: &Path) -> Result<Vec<FileIdentity>> {
+    let mut ids = Vec::new();
+    for (name, _, _) in pk::FILES {
+        ids.push(file_identity(&dir.join(name))?);
+    }
+    let silero = dir.join(pk::SILERO.0);
+    if silero.try_exists()? {
+        ids.push(file_identity(&silero)?);
+    }
+    Ok(ids)
 }
 
 #[derive(Default)]
@@ -32,81 +55,78 @@ pub(super) struct Cache(Mutex<CacheState>);
 #[derive(Default)]
 struct CacheState {
     verified_models: Vec<FileIdentity>,
-    python: Option<(FileIdentity, ImportState)>,
-}
-
-enum ImportState {
-    Ready(Arc<Runtime>),
-    Failed(Instant),
+    runtime: Option<(FileIdentity, Arc<Runtime>)>,
 }
 
 pub(crate) struct Runtime {
     dir: PathBuf,
-    python: PathBuf,
-    worker: Mutex<Option<ParakeetWorker>>,
+    ort_lib: PathBuf,
+    worker: Arc<Mutex<Option<ParakeetWorker>>>,
+    idle: Duration,
+    #[cfg(test)]
+    launcher: Option<&'static str>,
 }
 
 impl Cache {
     pub async fn get(&self) -> Result<Arc<Runtime>> {
-        self.get_with(pk::directory()?, pk::python()?, pk::verify, Instant::now)
-            .await
+        self.get_with(
+            pk::directory()?,
+            pk::ort_library()?,
+            pk::verify,
+            pk::verify_ort,
+        )
+        .await
     }
 
     async fn get_with(
         &self,
         dir: PathBuf,
-        python: PathBuf,
-        verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
-        now: impl Fn() -> Instant,
+        ort_lib: PathBuf,
+        verify: fn(&Path) -> Result<()>,
+        verify_ort: fn(&Path) -> Result<()>,
     ) -> Result<Arc<Runtime>> {
         let mut cached = self.0.lock().await;
-        let mut models = Vec::new();
-        for (name, _, _) in pk::FILES {
-            models.push(file_identity(&dir.join(name))?);
-        }
-        let silero = dir.join(pk::SILERO.0);
-        if silero.try_exists()? {
-            models.push(file_identity(&silero)?);
-        }
-        let interpreter = file_identity(&python)?;
+        let models = model_ids(&dir)?;
+        let parent = ort_lib.parent().context("Missing runtime directory")?;
+        pk::verify_ort_dir(parent)?;
+        ensure!(
+            !ort_lib.symlink_metadata()?.is_symlink(),
+            "Expected regular ONNX Runtime library"
+        );
+        let library = file_identity(&ort_lib)?;
         if cached.verified_models != models {
+            cached.runtime = None;
             let path = dir.clone();
             tokio::task::spawn_blocking(move || verify(&path)).await??;
+            ensure!(
+                models == model_ids(&dir)?,
+                "Models changed during verification"
+            );
             cached.verified_models = models;
-            cached.python = None;
         }
-        if let Some((identity, state)) = &cached.python
-            && *identity == interpreter
+        if let Some((id, runtime)) = &cached.runtime
+            && *id == library
+            && runtime.dir == dir
+            && runtime.ort_lib == ort_lib
         {
-            match state {
-                ImportState::Ready(runtime) => return Ok(runtime.clone()),
-                // Installing packages can leave the interpreter unchanged.
-                ImportState::Failed(at) if now().duration_since(*at) < IMPORT_RETRY => {
-                    bail!("Cannot import onnx_asr and onnxruntime");
-                }
-                ImportState::Failed(_) => {}
-            }
+            return Ok(runtime.clone());
         }
-        let status = timeout(
-            Duration::from_secs(5),
-            Command::new(&python)
-                .args(["-c", pk::IMPORTS])
-                .kill_on_drop(true)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        )
-        .await??;
-        if !status.success() {
-            cached.python = Some((interpreter, ImportState::Failed(now())));
-            bail!("Cannot import onnx_asr and onnxruntime");
-        }
+        cached.runtime = None;
+        let path = ort_lib.clone();
+        tokio::task::spawn_blocking(move || verify_ort(&path)).await??;
+        ensure!(
+            library == file_identity(&ort_lib)?,
+            "Runtime changed during verification"
+        );
         let runtime = Arc::new(Runtime {
             dir,
-            python,
-            worker: Mutex::default(),
+            ort_lib,
+            worker: Arc::default(),
+            idle: Duration::from_secs(worker::setting("WISP_STT_IDLE_SECS", 300)),
+            #[cfg(test)]
+            launcher: None,
         });
-        cached.python = Some((interpreter, ImportState::Ready(runtime.clone())));
+        cached.runtime = Some((library, runtime.clone()));
         Ok(runtime)
     }
 }
@@ -114,7 +134,17 @@ impl Cache {
 struct ParakeetWorker {
     child: Child,
     output: BufReader<ChildStdout>,
+    reaper: Option<tokio::task::AbortHandle>,
 }
+
+impl Drop for ParakeetWorker {
+    fn drop(&mut self) {
+        if let Some(task) = self.reaper.take() {
+            task.abort();
+        }
+    }
+}
+
 impl ParakeetWorker {
     async fn read(&mut self) -> Result<serde_json::Value> {
         let mut line = Vec::new();
@@ -128,19 +158,20 @@ impl ParakeetWorker {
         );
         Ok(serde_json::from_slice(&line)?)
     }
-    async fn start(python: &Path, dir: &Path, script: &str) -> Result<Self> {
-        let mut child = Command::new(python)
-            .arg("-c")
-            .arg(script)
-            .arg(dir)
-            .env("HF_HUB_OFFLINE", "1")
+
+    async fn start(mut command: Command) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .context("Cannot start Parakeet worker")?;
         let output = BufReader::new(child.stdout.take().unwrap());
-        let mut worker = Self { child, output };
+        let mut worker = Self {
+            child,
+            output,
+            reaper: None,
+        };
         ensure!(
             worker.read().await?["ready"] == true,
             "Parakeet worker failed to load"
@@ -148,60 +179,80 @@ impl ParakeetWorker {
         Ok(worker)
     }
 
-    async fn request(&mut self, request: &[u8]) -> Result<serde_json::Value> {
-        self.child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(request)
+    async fn request(&mut self, samples: &[u8]) -> Result<serde_json::Value> {
+        let input = self.child.stdin.as_mut().unwrap();
+        input
+            .write_all(&(samples.len() as u32).to_le_bytes())
             .await?;
+        input.write_all(samples).await?;
         self.read().await
     }
 }
 
 impl Runtime {
-    async fn start_worker(&self, script: &str) -> Result<ParakeetWorker> {
-        timeout(
-            Duration::from_secs(30),
-            ParakeetWorker::start(&self.python, &self.dir, script),
-        )
-        .await
-        .context("Parakeet load timed out")?
+    async fn start_worker(&self) -> Result<ParakeetWorker> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("--internal-stt-worker")
+            .arg(&self.dir)
+            .arg(&self.ort_lib);
+        #[cfg(test)]
+        if let Some(script) = self.launcher {
+            command = Command::new("sh");
+            command.args(["-c", script]);
+        }
+        timeout(Duration::from_secs(30), ParakeetWorker::start(command))
+            .await
+            .context("Parakeet load timed out")?
+    }
+
+    // Reset the timer only while holding the slot. A previous timer may
+    // already be queued on the mutex, so check its identity before eviction.
+    fn park(&self, mut worker: ParakeetWorker) -> ParakeetWorker {
+        if let Some(task) = worker.reaper.take() {
+            task.abort();
+        }
+        let idle = self.idle;
+        if !idle.is_zero() {
+            let slot = Arc::downgrade(&self.worker);
+            worker.reaper = Some(
+                tokio::spawn(async move {
+                    tokio::time::sleep(idle).await;
+                    if let Some(slot) = slot.upgrade() {
+                        let mut guard = slot.lock().await;
+                        if guard
+                            .as_ref()
+                            .and_then(|w| w.reaper.as_ref())
+                            .is_some_and(|task| task.id() == tokio::task::id())
+                        {
+                            guard.take();
+                        }
+                    }
+                })
+                .abort_handle(),
+            );
+        }
+        worker
     }
 
     pub async fn warm(&self) -> Result<()> {
-        self.warm_with(include_str!("../parakeet.py")).await
-    }
-
-    async fn warm_with(&self, script: &str) -> Result<()> {
         let mut slot = self.worker.lock().await;
-        if let Some(worker) = slot.as_mut()
+        let worker = if let Some(mut worker) = slot.take()
             && worker.child.try_wait()?.is_none()
         {
-            return Ok(());
-        }
-        *slot = Some(self.start_worker(script).await?);
+            worker
+        } else {
+            self.start_worker().await?
+        };
+        *slot = Some(self.park(worker));
         Ok(())
     }
 
     pub async fn transcribe(&self, samples: &[u8]) -> Result<String> {
-        self.recognize(samples, include_str!("../parakeet.py"))
-            .await
-    }
-
-    async fn recognize(&self, samples: &[u8], script: &str) -> Result<String> {
-        let mut builder = tempfile::Builder::new();
-        builder.suffix(".wav");
-        let mut file = builder
-            .tempfile_in("/dev/shm")
-            .or_else(|_| builder.tempfile())?;
-        file.write_all(&super::wav_header(samples.len() as u32))?;
-        file.write_all(samples)?;
-        let mut request = serde_json::to_vec(&serde_json::json!({"wav":file.path()}))?;
-        request.push(b'\n');
+        worker::validate_length(samples.len())?;
         let mut slot = self.worker.lock().await;
-        // Taking ownership makes cancellation and timeout drop the child, so
-        // a delayed response can never be read as the next command.
+        // Cancellation drops the in-flight child so a delayed response can
+        // never be read as the next command.
         let mut existing = slot.take();
         let reply = loop {
             let reused = existing.is_some();
@@ -212,17 +263,17 @@ impl Runtime {
                     }
                     worker
                 }
-                None => self.start_worker(script).await?,
+                None => self.start_worker().await?,
             };
-            match timeout(Duration::from_secs(15), worker.request(&request))
+            match timeout(Duration::from_secs(15), worker.request(samples))
                 .await
                 .context("Parakeet transcription timed out")?
             {
                 Ok(reply) => {
-                    *slot = Some(worker);
+                    *slot = Some(self.park(worker));
                     break reply;
                 }
-                Err(_) if reused => continue, // exited after try_wait
+                Err(_) if reused => continue,
                 Err(error) => return Err(error),
             }
         };
@@ -243,169 +294,85 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[tokio::test]
-    async fn failed_import_retries_without_rehashing_verified_models() {
-        use std::{fs, os::unix::fs::PermissionsExt};
-
-        let tmp = tempfile::tempdir().unwrap();
+    async fn failed_verify_retries_without_rehashing_verified_models() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         for (name, _, _) in pk::FILES {
-            fs::write(dir.join(name), b"abc").unwrap();
+            fs::write(dir.join(name), b"abc")?;
         }
-        let python = dir.join("python");
-        fs::write(
-            &python,
-            r#"#!/bin/sh
-echo probe >> "$0.probes"
-test -f "$0.repaired"
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
-        let verify = |path: &Path| {
+        let library = dir.join("lib.so");
+        fs::write(&library, b"bad")?;
+        let verify = |dir: &Path| {
             for (name, _, _) in pk::FILES {
-                pk::verify_file(
-                    &path.join(name),
-                    3,
-                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-                )?;
+                ensure!(fs::read(dir.join(name))? == b"abc", "model mismatch");
             }
-            writeln!(
-                fs::File::options()
-                    .append(true)
-                    .create(true)
-                    .open(path.join("verified"))?,
-                "verified"
-            )?;
+            if dir.join(pk::SILERO.0).exists() {
+                bail!("vad mismatch");
+            }
+            fs::File::create_new(dir.join("hashed"))?;
             Ok(())
         };
         let cache = Cache::default();
-        let check = |at| cache.get_with(dir.into(), python.clone(), verify, move || at);
-        let start = Instant::now();
-        for seconds in [0, 5, 10, 30] {
-            let err = check(start + Duration::from_secs(seconds))
-                .await
-                .err()
-                .unwrap();
-            assert_eq!(err.to_string(), "Cannot import onnx_asr and onnxruntime");
+        let check = || {
+            cache.get_with(dir.into(), library.clone(), verify, |path| {
+                ensure!(fs::read(path)? == b"abc", "runtime mismatch");
+                Ok(())
+            })
+        };
+        for _ in 0..2 {
+            assert_eq!(check().await.err().unwrap().to_string(), "runtime mismatch");
         }
-        assert_eq!(
-            fs::read_to_string(dir.join("python.probes")).unwrap(),
-            "probe\nprobe\n"
-        );
+        fs::write(&library, b"abc")?;
+        let runtime = check().await?;
+        assert!(Arc::ptr_eq(&runtime, &check().await?));
+        fs::write(dir.join("replacement"), b"bad")?;
+        fs::rename(dir.join("replacement"), &library)?;
+        assert_eq!(check().await.err().unwrap().to_string(), "runtime mismatch");
+        fs::write(dir.join(pk::SILERO.0), b"bad")?;
+        assert_eq!(check().await.err().unwrap().to_string(), "vad mismatch");
+        fs::write(dir.join(pk::FILES[0].0), b"broken")?;
+        assert_eq!(check().await.err().unwrap().to_string(), "model mismatch");
+        Ok(())
+    }
 
-        fs::write(dir.join("python.repaired"), []).unwrap();
-        let runtime = check(start + 2 * IMPORT_RETRY).await.unwrap();
-        assert!(Arc::ptr_eq(
-            &runtime,
-            &check(start + 3 * IMPORT_RETRY).await.unwrap()
-        ));
-        assert_eq!(
-            fs::read_to_string(dir.join("verified")).unwrap(),
-            "verified\n"
-        );
-
-        fs::write(dir.join(pk::FILES[0].0), b"bad").unwrap();
-        assert!(check(start + 4 * IMPORT_RETRY).await.is_err());
+    fn fixture(idle: Duration) -> Runtime {
+        Runtime {
+            dir: PathBuf::new(),
+            ort_lib: PathBuf::new(),
+            idle,
+            worker: Arc::default(),
+            launcher: Some(
+                r#"
+echo '{"ready":true}'
+for turn in 1 2 3 4; do
+    set -- $(od -An -tu1 -N8)
+    [ "$*" = "4 0 0 0 1 2 3 4" ] || exit 1
+    case $turn in
+        2) echo '{"ok":false,"error":"fixture error"}' ;;
+        4) exit 1 ;;
+        *) echo '{"ok":true,"text":"[music] turn '$turn'!"}' ;;
+    esac
+done
+"#,
+            ),
+        }
     }
 
     #[tokio::test]
-    async fn silero_segments_and_silence() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join(pk::SILERO.0), []).unwrap();
-        let runtime = Runtime {
-            python: "python3".into(),
-            dir: tmp.path().into(),
-            worker: Mutex::default(),
-        };
-        let script = concat!(
-            r#"
-import sys, types
-class Model:
-    words = [' open ', '', 'tabs']
-    def with_vad(self, vad, **kw):
-        assert vad == 'silero' and kw == dict(threshold=.55, min_speech_duration_ms=250, min_silence_duration_ms=300)
-        return self
-    def recognize(self, wav):
-        words, self.words = self.words, []
-        return (types.SimpleNamespace(text=w) for w in words)
-sys.modules['onnx_asr'] = types.SimpleNamespace(load_model=lambda *a, **kw: Model(), load_vad=lambda name, **kw: name)
-sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNamespace)
-"#,
-            include_str!("../parakeet.py")
-        );
-        assert_eq!(
-            runtime.recognize(&[0; 640], script).await.unwrap(),
-            "open tabs"
-        );
-        assert_eq!(
-            runtime
-                .recognize(&[0; 640], script)
-                .await
-                .unwrap_err()
-                .to_string(),
-            "No speech detected"
-        );
-    }
-
-    #[tokio::test]
-    async fn warm_worker_reuse_error_and_exit() {
-        let tmp = tempfile::tempdir().unwrap();
-        let runtime = Runtime {
-            python: "python3".into(),
-            dir: tmp.path().into(),
-            worker: Mutex::default(),
-        };
-        // Exercise the embedded worker with fake imports, including its
-        // session configuration and JSON error handling.
-        let script = concat!(
-            r#"
-import sys, wave, types
-from pathlib import Path
-class Model:
-    turn = 0
-    def recognize(self, wav):
-        self.turn += 1
-        p = Path(wav)
-        assert p.stat().st_mode & 0o777 == 0o600
-        with wave.open(wav) as f:
-            assert f.getframerate() == 16000 and f.getnframes() == 320
-        (Path(sys.argv[1]) / 'last').write_text(wav)
-        if self.turn == 2:
-            raise ValueError('fixture error')
-        if self.turn == 4:
-            sys.exit()
-        return f'[music] turn {self.turn}!'
-def load_model(name, path, *, quantization, providers, sess_options):
-    assert name == 'nemo-conformer-tdt' and path == sys.argv[1]
-    assert quantization == 'int8' and providers == ['CPUExecutionProvider']
-    assert (sess_options.intra_op_num_threads, sess_options.inter_op_num_threads) == (4, 1)
-    return Model()
-sys.modules['onnx_asr'] = types.SimpleNamespace(load_model=load_model)
-sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNamespace)
-"#,
-            include_str!("../parakeet.py")
-        );
-        runtime.warm_with(script).await.unwrap();
-        let pid = runtime
-            .worker
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .child
-            .id()
-            .unwrap();
-        runtime.warm().await.unwrap();
-        let call = || runtime.recognize(&[0; super::super::FRAME], script);
-        assert_eq!(call().await.unwrap(), "turn 1");
+    async fn warm_worker_reuse_error_and_exit() -> Result<()> {
+        let runtime = fixture(Duration::ZERO);
+        runtime.warm().await?;
+        let pid = runtime.worker.lock().await.as_ref().unwrap().child.id();
+        runtime.warm().await?;
+        let call = || runtime.transcribe(&[1, 2, 3, 4]);
+        assert_eq!(call().await?, "turn 1");
         assert_eq!(
             runtime.worker.lock().await.as_ref().unwrap().child.id(),
-            Some(pid)
+            pid
         );
-        let wav = std::fs::read_to_string(tmp.path().join("last")).unwrap();
-        assert!(!Path::new(&wav).exists());
         assert!(
             call()
                 .await
@@ -413,7 +380,36 @@ sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNa
                 .to_string()
                 .contains("fixture error")
         );
-        assert_eq!(call().await.unwrap(), "turn 3");
-        assert_eq!(call().await.unwrap(), "turn 1");
+        assert_eq!(call().await?, "turn 3");
+        assert_eq!(call().await?, "turn 1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_unload_reaps_worker() -> Result<()> {
+        let runtime = fixture(Duration::from_millis(10));
+        runtime.warm().await?;
+        timeout(Duration::from_secs(2), async {
+            while runtime.worker.lock().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(runtime.transcribe(&[1, 2, 3, 4]).await?, "turn 1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_discards_worker() -> Result<()> {
+        let mut runtime = fixture(Duration::ZERO);
+        runtime.launcher = Some(r#"echo '{"ready":true}'; read -r line"#);
+        runtime.warm().await?;
+        assert!(
+            timeout(Duration::from_millis(20), runtime.transcribe(&[1, 2]))
+                .await
+                .is_err()
+        );
+        assert!(runtime.worker.lock().await.is_none());
+        Ok(())
     }
 }

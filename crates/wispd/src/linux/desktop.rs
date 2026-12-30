@@ -1,6 +1,6 @@
 //! The one place that picks the desktop backend. Callers read a typed snapshot
 //! and focus windows or workspaces without knowing which compositor runs.
-use super::{gnome, niri};
+use super::{gnome, hyprland, kde, niri, sway};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,27 +10,86 @@ use std::{env, ffi::OsStr};
 pub enum Desktop {
     Niri,
     Gnome,
+    Kde,
+    Hyprland,
+    Sway,
+    Unknown,
 }
 
 impl Desktop {
     pub fn current() -> Self {
         Self::choose(
             env::var_os("NIRI_SOCKET").as_deref(),
+            env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref(),
+            env::var_os("SWAYSOCK").as_deref(),
             env::var_os("XDG_CURRENT_DESKTOP").as_deref(),
         )
     }
 
-    /// Niri keeps priority, so a GNOME variable leaking into a Niri session
-    /// changes nothing. Anything else keeps today's Niri errors.
-    fn choose(niri_socket: Option<&OsStr>, current_desktop: Option<&OsStr>) -> Self {
-        let gnome = current_desktop
-            .and_then(OsStr::to_str)
-            .is_some_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("gnome")));
-        if niri_socket.is_none_or(OsStr::is_empty) && gnome {
+    fn choose(
+        niri: Option<&OsStr>,
+        hyprland: Option<&OsStr>,
+        sway: Option<&OsStr>,
+        desktop: Option<&OsStr>,
+    ) -> Self {
+        for (value, backend) in [
+            (niri, Self::Niri),
+            (hyprland, Self::Hyprland),
+            (sway, Self::Sway),
+        ] {
+            if value.is_some_and(|s| !s.is_empty()) {
+                return backend;
+            }
+        }
+        let tokens = desktop.and_then(OsStr::to_str).unwrap_or_default();
+        let has = |name| tokens.split(':').any(|s| s.eq_ignore_ascii_case(name));
+        if has("kde") || has("plasma") {
+            Self::Kde
+        } else if has("gnome") {
             Self::Gnome
         } else {
-            Self::Niri
+            Self::Unknown
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Niri => "niri",
+            Self::Gnome => "gnome",
+            Self::Kde => "kde",
+            Self::Hyprland => "hyprland",
+            Self::Sway => "sway",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn uses_portal(self) -> bool {
+        matches!(self, Self::Gnome | Self::Kde)
+    }
+    pub fn uses_wlr_protocols(self) -> bool {
+        matches!(self, Self::Niri | Self::Hyprland | Self::Sway)
+    }
+    pub fn supports_automation(self) -> bool {
+        self != Self::Unknown
+    }
+
+    pub const UNSUPPORTED: &str = "Unsupported Wayland compositor. Desktop automation is disabled (fail-closed); voice, settings, and diagnostics remain available.";
+}
+
+pub(super) const TRANSFORMS: [&str; 8] = [
+    "Normal",
+    "90",
+    "180",
+    "270",
+    "Flipped",
+    "Flipped90",
+    "Flipped180",
+    "Flipped270",
+];
+
+impl Output {
+    pub(super) fn layout(&self, [x, y]: [i32; 2], size: [u32; 2]) -> Value {
+        json!({"tile_pos_in_workspace_view":[i64::from(x)-i64::from(self.x), i64::from(y)-i64::from(self.y)], "window_offset_in_tile":[0,0], "window_size":size})
     }
 }
 
@@ -98,6 +157,10 @@ pub async fn snapshot() -> Result<Snapshot> {
     match Desktop::current() {
         Desktop::Niri => niri::snapshot().await,
         Desktop::Gnome => gnome::snapshot().await,
+        Desktop::Kde => kde::snapshot().await,
+        Desktop::Hyprland => hyprland::snapshot().await,
+        Desktop::Sway => sway::snapshot().await,
+        Desktop::Unknown => anyhow::bail!(Desktop::UNSUPPORTED),
     }
 }
 
@@ -110,6 +173,10 @@ pub async fn focus_window(id: u64) -> Result<()> {
     match Desktop::current() {
         Desktop::Niri => niri::focus_window(id).await,
         Desktop::Gnome => gnome::focus_window(id).await,
+        Desktop::Kde => kde::focus_window(id).await,
+        Desktop::Hyprland => hyprland::focus_window(id).await,
+        Desktop::Sway => sway::focus_window(id).await,
+        Desktop::Unknown => anyhow::bail!(Desktop::UNSUPPORTED),
     }
 }
 
@@ -117,13 +184,18 @@ pub async fn focus_workspace(index: u8) -> Result<()> {
     match Desktop::current() {
         Desktop::Niri => niri::focus_workspace(index).await,
         Desktop::Gnome => gnome::focus_workspace(index).await,
+        Desktop::Kde => kde::focus_workspace(index).await,
+        Desktop::Hyprland => hyprland::focus_workspace(index).await,
+        Desktop::Sway => sway::focus_workspace(index).await,
+        Desktop::Unknown => anyhow::bail!(Desktop::UNSUPPORTED),
     }
 }
 
 pub async fn focus_id() -> Option<u64> {
     match Desktop::current() {
         Desktop::Niri => niri::focus_id().await,
-        Desktop::Gnome => gnome::snapshot()
+        Desktop::Unknown => None,
+        Desktop::Gnome | Desktop::Kde | Desktop::Hyprland | Desktop::Sway => snapshot()
             .await
             .ok()?
             .windows
@@ -138,17 +210,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn niri_socket_wins_and_gnome_needs_its_desktop_name() {
-        let pick = |socket: Option<&str>, desktop: Option<&str>| {
-            Desktop::choose(socket.map(OsStr::new), desktop.map(OsStr::new))
-        };
-        assert_eq!(pick(Some("/run/niri.sock"), Some("GNOME")), Desktop::Niri);
-        assert_eq!(pick(None, Some("GNOME")), Desktop::Gnome);
-        assert_eq!(pick(Some(""), Some("ubuntu:GNOME")), Desktop::Gnome);
-        assert_eq!(pick(None, Some("gnome-classic:gnome")), Desktop::Gnome);
-        assert_eq!(pick(None, Some("KDE")), Desktop::Niri);
-        assert_eq!(pick(None, Some("GNOMEish")), Desktop::Niri);
-        assert_eq!(pick(None, None), Desktop::Niri);
+    fn detection_and_capability_priority() {
+        let set = Some(OsStr::new("socket"));
+        let empty = Some(OsStr::new(""));
+        let mixed = Some(OsStr::new("ubuntu:GNOME:kDe"));
+        for (desktop, expected, name, portal, wlr) in [
+            (
+                Desktop::choose(set, set, set, mixed),
+                Desktop::Niri,
+                "niri",
+                false,
+                true,
+            ),
+            (
+                Desktop::choose(empty, set, set, mixed),
+                Desktop::Hyprland,
+                "hyprland",
+                false,
+                true,
+            ),
+            (
+                Desktop::choose(None, empty, set, mixed),
+                Desktop::Sway,
+                "sway",
+                false,
+                true,
+            ),
+            (
+                Desktop::choose(None, None, empty, mixed),
+                Desktop::Kde,
+                "kde",
+                true,
+                false,
+            ),
+            (
+                Desktop::choose(None, None, None, Some(OsStr::new("Plasma"))),
+                Desktop::Kde,
+                "kde",
+                true,
+                false,
+            ),
+            (
+                Desktop::choose(None, None, None, Some(OsStr::new("ubuntu:gNoMe"))),
+                Desktop::Gnome,
+                "gnome",
+                true,
+                false,
+            ),
+            (
+                Desktop::choose(None, None, None, Some(OsStr::new("GNOMEish:KDEish"))),
+                Desktop::Unknown,
+                "unknown",
+                false,
+                false,
+            ),
+            (
+                Desktop::choose(None, None, None, None),
+                Desktop::Unknown,
+                "unknown",
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(desktop, expected);
+            assert_eq!(desktop.name(), name);
+            assert_eq!(desktop.uses_portal(), portal);
+            assert_eq!(desktop.uses_wlr_protocols(), wlr);
+            assert_eq!(desktop.supports_automation(), portal || wlr);
+        }
     }
 
     #[test]

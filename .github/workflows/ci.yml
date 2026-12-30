@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -22,6 +23,14 @@ jobs:
     outputs:
       use_daytona: ${{ steps.detect.outputs.use_daytona }}
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Test CI scripts
+        run: python3 -m unittest discover -s scripts -v
+
+      - name: Audit locked licenses and notices
+        run: python3 scripts/check-licenses.py
+
       - name: Detect Daytona credentials
         id: detect
         env:
@@ -45,9 +54,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Test Daytona CI runner script
-        run: python3 -m unittest discover -s scripts -v
-
       - name: Install Daytona SDK
         run: python3 -m pip install --upgrade pip "daytona[v0-sdk]"
 
@@ -68,15 +74,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install GTK 4 and Libadwaita 1.6+ dev packages
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            libgtk-4-dev \
-            libadwaita-1-dev \
-            pkg-config
-          rm -rf /var/lib/apt/lists/*
-          rustup component add rustfmt clippy
+      - name: Install Rust components
+        run: rustup component add rustfmt clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@v4
@@ -98,6 +97,53 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --workspace
+
+      - name: Verify wisp ELF linkage gate
+        run: |
+          cargo build --locked -p wisp
+          ./scripts/check-elf.sh target/debug/wisp
+
+      - name: Run headless HUD and settings smoke tests
+        run: |
+          ./target/debug/wisp --smoke-test
+          ./target/debug/wisp hud --software --smoke-test
+
+  multi-distro:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'debian:trixie', 'fedora:41', 'archlinux:latest']
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Install build tools
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git curl ca-certificates python3
+          elif command -v dnf >/dev/null; then
+            dnf install -y gcc-c++ make git curl-minimal ca-certificates binutils tar gzip python3
+          else
+            pacman -Syu --noconfirm --needed base-devel git curl ca-certificates python
+          fi
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and verify release linkage
+        shell: bash
+        run: |
+          if [[ '${{ matrix.image }}' == ubuntu:22.04 ]]; then
+            ./scripts/build-release-tarball.sh --enforce-glibc-2.35
+            ./packaging/debian/build-deb.sh
+          else
+            cargo build --release --locked -p wisp
+            ./scripts/check-elf.sh target/release/wisp
+          fi
+      - name: Smoke test settings and software HUD
+        run: |
+          ./target/release/wisp --smoke-test
+          ./target/release/wisp hud --software --smoke-test
 
   # Single stable status check for branch protection regardless of backend.
   ci:

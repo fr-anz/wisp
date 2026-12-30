@@ -1,4 +1,4 @@
-//! One isolated Python interpreter per worker, with one outstanding request.
+//! One isolated AT-SPI subprocess per worker, with one outstanding request.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{process::Stdio, time::Duration};
@@ -8,15 +8,51 @@ use tokio::{
     time::timeout,
 };
 
+#[derive(Debug, PartialEq)]
+pub enum AtspiOutcome {
+    Safe(Value),
+    Sensitive,
+    Incomplete(String),
+    Unavailable(String),
+}
+
+#[path = "atspi_worker.rs"]
+mod worker;
+pub use worker::run_worker;
+
+fn safe_payload(value: &Value) -> bool {
+    value.get("error").is_none()
+        && value.get("sensitive").is_none()
+        && value["accessible"].is_boolean()
+        && value["editable"].is_boolean()
+        && value["controls"].is_array()
+}
+
+impl AtspiOutcome {
+    pub fn classify(value: Value) -> Self {
+        let reason = || value["reason"].as_str().unwrap_or_default().to_owned();
+        if value["sensitive"] == true || value["status"] == "sensitive" {
+            return Self::Sensitive;
+        }
+        match value.get("status") {
+            Some(s) if s == "incomplete" => Self::Incomplete(reason()),
+            Some(s) if s == "unavailable" => Self::Unavailable(reason()),
+            status if status.is_none_or(|s| s == "safe") && safe_payload(&value) => {
+                Self::Safe(value)
+            }
+            _ => Self::Unavailable("Invalid AT-SPI observation".into()),
+        }
+    }
+}
+
 struct Session {
     child: Child,
     replies: Lines<BufReader<ChildStdout>>,
 }
 
 impl Session {
-    fn start(script: &str) -> Result<Self> {
-        let mut child = Command::new("/usr/bin/python3")
-            .args(["-I", "-c", script, "--loop"])
+    fn start(mut command: Command) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -30,14 +66,16 @@ impl Session {
 
 pub struct AtspiWorker {
     session: Option<Session>,
-    script: &'static str,
+    #[cfg(test)]
+    script: Option<&'static str>,
 }
 
 impl AtspiWorker {
     pub fn new() -> Self {
         Self {
             session: None,
-            script: include_str!("../engine/drive/context.py"),
+            #[cfg(test)]
+            script: None,
         }
     }
 
@@ -45,11 +83,22 @@ impl AtspiWorker {
     pub fn with_script(script: &'static str) -> Self {
         Self {
             session: None,
-            script,
+            script: Some(script),
         }
     }
 
-    /// A sensitive response must block desktop control, just like one-shot exit 10.
+    fn start(&self) -> Result<Session> {
+        #[cfg(test)]
+        if let Some(script) = self.script {
+            let mut command = Command::new("/usr/bin/python3");
+            command.args(["-I", "-c", script, "--loop"]);
+            return Session::start(command);
+        }
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("--internal-atspi-worker");
+        Session::start(command)
+    }
+
     pub async fn query(&mut self, scene: &Value) -> Result<Value> {
         timeout(Duration::from_millis(1500), self.exchange(scene))
             .await
@@ -64,10 +113,10 @@ impl AtspiWorker {
                 if s.child.try_wait()?.is_none() {
                     s
                 } else {
-                    Session::start(self.script)?
+                    self.start()?
                 }
             }
-            _ => Session::start(self.script)?,
+            _ => self.start()?,
         };
         let mut line = serde_json::to_vec(scene)?;
         line.push(b'\n');
@@ -85,7 +134,13 @@ impl AtspiWorker {
             .context("AT-SPI worker exited")?;
         let reply: Value = serde_json::from_str(&reply)?;
         ensure!(
-            reply.is_object() && reply.get("error").is_none(),
+            reply.get("error").is_none()
+                && match reply["status"].as_str() {
+                    Some("safe") => safe_payload(&reply),
+                    Some("sensitive") => reply["sensitive"] == true,
+                    Some("incomplete" | "unavailable") => reply["reason"].is_string(),
+                    _ => false,
+                },
             "Invalid AT-SPI observation"
         );
         self.session = Some(session);
@@ -99,95 +154,51 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn password_field_stops_one_shot_but_loop_can_continue() {
-        // Run the real helper with a minimal fake accessibility tree, without
-        // requiring PyGObject or a desktop session on the test machine.
-        let script = concat!(
+    async fn invalid_replies_force_a_clean_session() {
+        let mut worker = AtspiWorker::with_script(
             r#"
-import sys, types
-gi = types.ModuleType("gi")
-gi.require_version = lambda *_: None
-sys.modules["gi"] = gi
-class Roles:
-    def __getattr__(self, name): return name
-class Node(list):
-    def __bool__(self): return True
-    def clear_cache(self): pass
-    def get_process_id(self): return 1
-    def get_role(self): return "FRAME" if len(self) else "PASSWORD_TEXT"
-    def get_name(self): return "test"
-    def get_state_set(self): return self
-    def contains(self, state): return state == "SHOWING"
-    def get_child_count(self): return len(self)
-class Atspi:
-    Role = StateType = Roles()
-    def set_timeout(*args): pass
-    def get_desktop(index): return Node([Node([Node([Node()])])])
-sys.modules["gi.repository"] = types.SimpleNamespace(
-    Atspi=Atspi, GLib=types.SimpleNamespace(Error=RuntimeError))
+import json, sys
+for n, line in enumerate(sys.stdin):
+    reply = json.loads(line)
+    print(json.dumps({"status":"safe","accessible":False,"editable":False,"controls":[],"n":n} if reply == "probe" else reply), flush=True)
 "#,
-            include_str!("../engine/drive/context.py")
         );
-        assert!(
-            Command::new("/usr/bin/python3")
-                .args(["-I", "-c", script, "--doctor"])
-                .stdin(Stdio::null())
-                .status()
-                .await
-                .unwrap()
-                .success()
-        );
-        let scene = json!({"output":{}, "windows":[{"pid":1,"title":"test","is_focused":true}]});
-        let mut child = Command::new("/usr/bin/python3")
-            .args(["-I", "-c", script])
-            .stdin(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(scene.to_string().as_bytes())
-            .await
-            .unwrap();
-        assert_eq!(child.wait().await.unwrap().code(), Some(10));
-
-        let mut worker = AtspiWorker {
-            session: None,
-            script,
-        };
-        assert_eq!(
-            worker.query(&scene).await.unwrap(),
-            json!({"sensitive":true})
-        );
-        assert_eq!(
-            worker
-                .query(&json!({"output":{}, "windows":[]}))
-                .await
-                .unwrap(),
-            json!({"accessible":false, "editable":false, "controls":[]})
-        );
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!({"error":"private label"}),
+            json!({"status":"unknown"}),
+            json!({"status":null}),
+            json!({"status":"safe"}),
+            json!({"status":"safe","sensitive":true,"accessible":false,"editable":false,"controls":[]}),
+            json!({"status":"sensitive","sensitive":false}),
+        ] {
+            let error = worker.query(&invalid).await.unwrap_err();
+            assert_eq!(error.to_string(), "Invalid AT-SPI observation");
+            assert_eq!(worker.query(&json!("probe")).await.unwrap()["n"], 0);
+        }
     }
 
     #[tokio::test]
     async fn persistent_worker_recovers_after_crash_and_timeout() {
-        let mut worker = AtspiWorker::new();
-        worker.script = r#"
+        let mut worker = AtspiWorker::with_script(
+            r#"
 import sys, json, time
 assert sys.argv[1:] == ["--loop"]
 for n, line in enumerate(sys.stdin):
     op = json.loads(line)
     if op == "crash": sys.exit(1)
+    if op == "malformed": print("{", flush=True); continue
     if op == "hang": time.sleep(30)
-    print(json.dumps({"sensitive":True} if op == "password" else {"n":n}), flush=True)
-"#;
+    print(json.dumps({"status":"sensitive","sensitive":True} if op == "password" else {"status":"safe","accessible":False,"editable":False,"controls":[],"n":n}), flush=True)
+"#,
+        );
         assert_eq!(
             worker.query(&json!("password")).await.unwrap()["sensitive"],
             true
         );
         assert_eq!(worker.query(&json!(null)).await.unwrap()["n"], 1);
-        for op in ["crash", "hang"] {
+        for op in ["crash", "malformed", "hang"] {
             assert!(worker.query(&json!(op)).await.is_err());
             assert_eq!(worker.query(&json!(null)).await.unwrap()["n"], 0);
         }

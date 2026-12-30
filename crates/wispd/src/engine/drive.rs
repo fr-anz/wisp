@@ -6,7 +6,7 @@ use crate::{
     fastpath,
     linux::{
         self,
-        atspi::AtspiWorker,
+        atspi::{AtspiOutcome, AtspiWorker},
         desktop::{self, Output, Window},
     },
     provider::{InferenceError, Input, Kind, Proposal, safe},
@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
-    io::AsyncWriteExt,
     process::Command,
     sync::Mutex as AsyncMutex,
     time::{Instant, sleep, timeout, timeout_at},
@@ -40,22 +39,6 @@ impl Button {
             Self::Middle => 0x112,
         }
     }
-}
-fn key_args(key: &str) -> Vec<String> {
-    let mut parts = key.split('+').collect::<Vec<_>>();
-    let key = parts.pop().unwrap();
-    let mut args = Vec::new();
-    for m in &parts {
-        args.extend(["-M".into(), m.to_lowercase()]);
-    }
-    args.extend([
-        "-k".into(),
-        if key == "Space" { "space" } else { key }.into(),
-    ]);
-    for m in parts.iter().rev() {
-        args.extend(["-m".into(), m.to_lowercase()]);
-    }
-    args
 }
 fn blocked(app: &str) -> bool {
     matches!(
@@ -258,12 +241,15 @@ impl Access {
     const FAILED: &'static str =
         "AT-SPI password-field check failed. Run wisp doctor before retrying desktop control.";
 
+    const INCOMPLETE: &'static str = "AT-SPI password-field check incomplete";
+
     fn from_value(value: Value) -> Result<Self> {
-        ensure!(
-            value.get("sensitive").and_then(Value::as_bool) != Some(true),
-            "Close sensitive fields before desktop control"
-        );
-        ensure!(value.get("sensitive").is_none(), Self::FAILED);
+        let value = match AtspiOutcome::classify(value) {
+            AtspiOutcome::Safe(value) => value,
+            AtspiOutcome::Sensitive => bail!("Close sensitive fields before desktop control"),
+            AtspiOutcome::Incomplete(_) => bail!(Self::INCOMPLETE),
+            AtspiOutcome::Unavailable(_) => bail!(Self::FAILED),
+        };
         // Serde errors can quote untrusted accessibility labels in the IPC reply.
         let mut access: Self =
             serde_json::from_value(value).map_err(|_| anyhow::anyhow!(Self::FAILED))?;
@@ -344,6 +330,7 @@ impl Controlling<'_> {
                 return false;
             }
             s.seq += 1;
+            s.freeze_epoch = 0;
             s.phase = phase.into();
             s.step = step;
             s.action = action.map(Step::label).unwrap_or_default();
@@ -475,6 +462,13 @@ pub(super) async fn read_scene_for_live(atspi: &AsyncMutex<AtspiWorker>) -> Resu
     Scene::read_with(atspi).await
 }
 
+pub(super) async fn capture_for_live(
+    stream: &mut Stream,
+    atspi: &AsyncMutex<AtspiWorker>,
+) -> Result<Arc<Frame>> {
+    Ok(Observation::read(stream, atspi).await?.frame)
+}
+
 pub(super) fn output_flipped(scene: &Scene) -> bool {
     scene.output.transform == "Flipped180"
 }
@@ -503,10 +497,23 @@ struct Observation {
 }
 impl Observation {
     async fn read(stream: &mut Stream, atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
-        Self::capture(stream, Scene::read_with(atspi).await?).await
+        Self::capture(stream, Scene::read_with(atspi).await?, atspi).await
     }
-    async fn capture(stream: &mut Stream, scene: Scene) -> Result<Self> {
-        let frame = stream.fresh().await?;
+    async fn capture(
+        stream: &mut Stream,
+        scene: Scene,
+        atspi: &AsyncMutex<AtspiWorker>,
+    ) -> Result<Self> {
+        Self::capture_checked(stream, scene, || Scene::read_with(atspi)).await
+    }
+    async fn capture_checked<F: Future<Output = Result<Scene>>>(
+        stream: &mut impl FrameSource,
+        before: Scene,
+        check: impl FnOnce() -> F,
+    ) -> Result<Self> {
+        let frame = stream.next_frame().await?;
+        let scene = check().await?;
+        ensure!(before.same_target(&scene), "Desktop changed during capture");
         ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
         Ok(Self { scene, frame })
     }
@@ -618,11 +625,64 @@ impl Drop for Held<'_> {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InputPart<'a> {
+    Text(&'a str),
+    Key(&'a str),
+}
+
+trait KeySink {
+    async fn send(&mut self, part: InputPart<'_>) -> Result<()>;
+}
+
+struct DesktopKeys<'a> {
+    keyboard: &'a Keyboard,
+    state: &'a std::sync::Mutex<super::State>,
+    epoch: u64,
+}
+
+impl KeySink for DesktopKeys<'_> {
+    async fn send(&mut self, part: InputPart<'_>) -> Result<()> {
+        let permit = Permit {
+            state: self.state,
+            epoch: self.epoch,
+        };
+        let keys = match part {
+            InputPart::Text(text) => self.keyboard.text(text)?,
+            InputPart::Key(key) => self.keyboard.combo(key)?,
+        };
+        permit.dispatch(|| self.keyboard.send(&keys))?;
+        self.keyboard.finish().await
+    }
+}
+
+async fn type_text_checked<F: Future<Output = Option<u64>>>(
+    mut text: &str,
+    submit: bool,
+    expected: Option<u64>,
+    mut focus: impl FnMut() -> F,
+    sink: &mut impl KeySink,
+) -> Result<()> {
+    while !text.is_empty() || submit {
+        if let Some(id) = expected {
+            ensure!(focus().await == Some(id), "Focus changed during text entry");
+        }
+        if text.is_empty() {
+            return sink.send(InputPart::Key("Return")).await;
+        }
+        let end = text.char_indices().nth(8).map_or(text.len(), |(i, _)| i);
+        sink.send(InputPart::Text(&text[..end])).await?;
+        text = &text[end..];
+    }
+    Ok(())
+}
+
 impl Engine {
     async fn dispatch_step(
         &self,
         step: &Step,
         epoch: u64,
+        expected_focus: Option<u64>,
         launch: Option<&str>,
         pointer: &mut Option<Mouse>,
         keyboard: &mut Option<Keyboard>,
@@ -642,65 +702,35 @@ impl Engine {
                 desktop::focus_window(*id).await?;
             }
             Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
-                let native_ok = permit().dispatch(|| {
-                    if keyboard.is_none() {
-                        *keyboard = Keyboard::open().ok();
+                // A flush or acknowledgement failure can mean partial delivery.
+                // Never retry, and only cache the keyboard after the entire step succeeds.
+                let kb = match keyboard.take() {
+                    Some(kb) => kb,
+                    None => tokio::task::spawn_blocking(Keyboard::open)
+                        .await?
+                        .map_err(|err| anyhow::anyhow!("Virtual keyboard unavailable: {err}"))?,
+                };
+                let mut sink = DesktopKeys {
+                    keyboard: &kb,
+                    state: &self.state,
+                    epoch,
+                };
+                match step {
+                    Step::Key(key) => sink.send(InputPart::Key(key)).await?,
+                    Step::Text(text) | Step::Submit(text) => {
+                        kb.preflight_text(text).await?;
+                        type_text_checked(
+                            text,
+                            matches!(step, Step::Submit(_)),
+                            expected_focus,
+                            desktop::focus_id,
+                            &mut sink,
+                        )
+                        .await?;
                     }
-                    let Some(kb) = keyboard.as_ref() else {
-                        return Ok(false);
-                    };
-                    let res = match step {
-                        Step::Text(text) => kb.type_text(text),
-                        Step::Submit(text) => {
-                            kb.type_text(text).and_then(|()| kb.key_combo("Return"))
-                        }
-                        Step::Key(key) => kb.key_combo(key),
-                        _ => unreachable!(),
-                    };
-                    if res.is_err() {
-                        *keyboard = None;
-                        return Ok(false);
-                    }
-                    Ok(true)
-                })?;
-                if let Some(kb) = keyboard.as_ref().filter(|_| native_ok) {
-                    kb.finish().await?;
-                } else {
-                    let mut cmd = match step {
-                        Step::Text(_) | Step::Submit(_) => {
-                            let mut cmd = Command::new("wtype");
-                            cmd.arg("-").stdin(Stdio::piped());
-                            if matches!(step, Step::Submit(_)) {
-                                cmd.args(["-k", "Return"]);
-                            }
-                            cmd
-                        }
-                        Step::Key(key) => {
-                            let mut cmd = Command::new("wtype");
-                            cmd.args(key_args(key));
-                            cmd
-                        }
-                        _ => unreachable!(),
-                    };
-                    cmd.kill_on_drop(true)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    let mut child = permit().dispatch(|| Ok(cmd.spawn()?))?;
-                    if let Step::Text(text) | Step::Submit(text) = step {
-                        child
-                            .stdin
-                            .take()
-                            .unwrap()
-                            .write_all(text.as_bytes())
-                            .await?;
-                    }
-                    ensure!(
-                        timeout(Duration::from_secs(4), child.wait())
-                            .await??
-                            .success(),
-                        "Desktop input failed"
-                    );
+                    _ => unreachable!(),
                 }
+                *keyboard = Some(kb);
             }
             Step::Launch(_) => {
                 let mut cmd = Command::new("gio");
@@ -719,17 +749,15 @@ impl Engine {
             _ => {
                 let mut mouse = match pointer.take() {
                     Some(mouse) => mouse,
-                    None => Mouse::open()?,
+                    None => tokio::task::spawn_blocking(Mouse::open).await??,
                 };
                 let [x, y] = step.points()[0];
                 // Only retry positioning. Replaying a click or scroll could duplicate input.
-                permit().dispatch(|| {
-                    if mouse.motion(x, y).is_err() {
-                        mouse = Mouse::open()?;
-                        mouse.motion(x, y)?;
-                    }
-                    Ok(())
-                })?;
+                // Keep transport errors inside the outer cancellation result.
+                if permit().dispatch(|| Ok(mouse.motion(x, y)))?.is_err() {
+                    mouse = tokio::task::spawn_blocking(Mouse::open).await??;
+                    permit().dispatch(|| mouse.motion(x, y))?;
+                }
                 match *step {
                     Step::Scroll(_, _, n) => permit().dispatch(|| mouse.scroll(n))?,
                     Step::Move(..) => (),
@@ -786,6 +814,7 @@ impl Engine {
         self.dispatch_step(
             &step,
             epoch,
+            scene.id(),
             launch.as_ref().map(|(_, path)| path.as_str()),
             pointer,
             keyboard,
@@ -881,6 +910,7 @@ impl Engine {
                 self.dispatch_step(
                     &step,
                     epoch,
+                    initial.id(),
                     launch.as_ref().map(|(_, path)| path.as_str()),
                     &mut pointer,
                     &mut keyboard,
@@ -916,8 +946,9 @@ impl Engine {
             .as_ref()
             .and_then(|cache| cache.match_goal(goal, initial_app.as_deref()));
         let started = Instant::now();
+        self.freeze_hud_for_capture(epoch, 1).await?;
         let mut stream = Stream::start(output_flipped(&initial))?;
-        let current = Observation::capture(&mut stream, initial).await?;
+        let current = Observation::capture(&mut stream, initial, &self.atspi).await?;
         let mut session = DriveSession {
             stream,
             current,
@@ -1096,7 +1127,8 @@ impl Engine {
                     "rejected",
                     &error.to_string(),
                 )?;
-                indicator.update("observing", progress.actions as u32 + 1, None);
+                self.freeze_hud_for_capture(epoch, progress.actions as u32 + 1)
+                    .await?;
                 let start = Instant::now();
                 *current = Observation::read(stream, &self.atspi).await?;
                 timing.observe_ms += start.elapsed().as_millis();
@@ -1125,7 +1157,7 @@ impl Engine {
                 Err(error) => {
                     *had_error = true;
                     progress.record(raw, "rejected", &error.to_string())?;
-                    indicator.update("observing", number, None);
+                    self.freeze_hud_for_capture(epoch, number).await?;
                     let start = Instant::now();
                     *current = Observation::read(stream, &self.atspi).await?;
                     timing.observe_ms += start.elapsed().as_millis();
@@ -1147,6 +1179,7 @@ impl Engine {
             self.dispatch_step(
                 &step,
                 epoch,
+                target,
                 launch.as_ref().map(|(_, path)| path.as_str()),
                 pointer,
                 keyboard,
@@ -1169,7 +1202,7 @@ impl Engine {
                 progress.record(raw, "changed", "Batched step executed")?;
                 continue;
             }
-            indicator.update("observing", number, None);
+            self.freeze_hud_for_capture(epoch, number).await?;
             let observing = Instant::now();
             let expected = launch.map(LaunchTarget::from_entry);
             let verified = |focus: Option<&Window>| match &step {
@@ -1207,13 +1240,19 @@ impl Engine {
                 (Observation::read(stream, &self.atspi).await?, false)
             } else {
                 match current.wait_for_visual_settle(stream, &step).await? {
-                    Some((frame, pixels)) => (
-                        Observation {
-                            scene: Scene::read_with(&self.atspi).await?,
-                            frame,
-                        },
-                        pixels,
-                    ),
+                    Some((frame, pixels)) => {
+                        let scene = Scene::read_with(&self.atspi).await?;
+                        if current.scene.same_target(&scene) {
+                            (Observation { scene, frame }, pixels)
+                        } else {
+                            // Actions can legitimately change focus or workspace. Discard
+                            // transitional pixels and capture the new target from scratch.
+                            drop(frame);
+                            let next = Observation::capture(stream, scene, &self.atspi).await?;
+                            let pixels = current.reacted(&next.frame, &step);
+                            (next, pixels)
+                        }
+                    }
                     // A slow capture may miss the polling window. Never reuse a stale frame.
                     None => {
                         let next = Observation::read(stream, &self.atspi).await?;
@@ -1261,6 +1300,204 @@ impl Engine {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stop_invalidates_dispatch_while_keyboard_finish_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        let lease = portal::tests::fake(
+            "sys.stdin.readline()\nsend({'started': {'token': ''}})\nsys.stdin.read()",
+            &dir.path().join("log"),
+        );
+        lease.ready().await.unwrap();
+        let mut keyboard = Some(Keyboard::portal(lease));
+        let mut pointer = None;
+        let step = Step::Key("Return".into());
+        let pending = engine.dispatch_step(&step, 0, Some(8), None, &mut pointer, &mut keyboard);
+        tokio::pin!(pending);
+        // With an open, ready keyboard the first suspension is the missing sync reply.
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("input finished early: {result:?}"),
+            () = std::future::ready(()) => (),
+        }
+        assert!(engine.state.try_lock().is_ok());
+        let start = Instant::now();
+        engine.handle(wisp_protocol::Command::Stop).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(25));
+        let stale = Permit {
+            state: &engine.state,
+            epoch: 0,
+        };
+        assert!(
+            stale
+                .dispatch::<()>(|| panic!("stale input dispatched"))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ascii_portal_rejects_late_unicode_before_the_first_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        let log = dir.path().join("input");
+        let lease = portal::tests::fake(
+            r#"
+for line in sys.stdin:
+    op = json.loads(line)
+    if op["op"] == "start": send({"started": {"token": "", "input": "eis", "unicode_text": False}})
+    elif op["op"] == "sync": send({"done": {"id": op["id"]}})
+    else: log.write(line)
+"#,
+            &log,
+        );
+        let mut keyboard = Some(Keyboard::portal(lease.clone()));
+        let step = Step::Submit("abcdefgh日本".into());
+        let err = engine
+            .dispatch_step(&step, 0, None, None, &mut None, &mut keyboard)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ASCII"));
+        assert!(keyboard.is_none());
+        lease.sync().await.unwrap();
+        assert!(std::fs::read(&log).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_native_input_is_never_replayed_or_submitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("config.toml")).unwrap();
+        for (step, failed_sync, expected) in [
+            (
+                Step::Submit("abcdefghijklmnopextra".into()),
+                1,
+                vec![
+                    json!({"op":"text_utf8","text":"abcdefgh"}),
+                    json!({"op":"text_utf8","text":"ijklmnop"}),
+                ],
+            ),
+            (
+                Step::Key("Ctrl+a".into()),
+                0,
+                vec![json!({"op":"keys","keys":[0xffe3,97]})],
+            ),
+        ] {
+            let log = dir.path().join(format!("input-{failed_sync}"));
+            let lease = portal::tests::fake(
+                &r#"
+for line in sys.stdin:
+    op = json.loads(line)
+    if op["op"] == "start": send({"started": {"token": "", "unicode_text": True}})
+    elif op["op"] == "sync":
+        send({"done": {"id": op["id"], "error": "partial delivery" if op["id"] == FAILED_SYNC else None}})
+    else: log.write(line)
+"#.replace("FAILED_SYNC", &failed_sync.to_string()),
+                &log,
+            );
+            let mut keyboard = Some(Keyboard::portal(lease.clone()));
+            let err = engine
+                .dispatch_step(&step, 0, None, None, &mut None, &mut keyboard)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("partial delivery"));
+            assert!(keyboard.is_none());
+            // Drain the command queue before checking for any replay or Return.
+            lease.sync().await.unwrap();
+            let sent: Vec<Value> = log_lines(&log)
+                .iter()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(sent, expected);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordedKeys(Vec<String>);
+    impl KeySink for RecordedKeys {
+        async fn send(&mut self, part: InputPart<'_>) -> Result<()> {
+            self.0.push(match part {
+                InputPart::Text(text) => text.to_owned(),
+                InputPart::Key(key) => format!("<{key}>"),
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn focus_is_verified_before_each_unicode_segment_and_return() {
+        let all = ["abcdefg中", "ij", "<Return>"];
+        for (submit, stable_checks, count, success) in [
+            (true, 3, 3, true),
+            (false, 2, 2, true),
+            (true, 0, 0, false),
+            (true, 1, 1, false),
+            (false, 1, 1, false),
+            (true, 2, 2, false),
+        ] {
+            let mut sink = RecordedKeys::default();
+            let mut checks = 0;
+            let result = type_text_checked(
+                "abcdefg中ij",
+                submit,
+                Some(8),
+                || {
+                    checks += 1;
+                    std::future::ready(Some(if checks <= stable_checks { 8 } else { 9 }))
+                },
+                &mut sink,
+            )
+            .await;
+            assert_eq!(sink.0, all[..count]);
+            assert_eq!(checks, stable_checks + usize::from(!success));
+            if success {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Focus changed during text entry"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn post_capture_privacy_failure_discards_pixels() {
+        for failure in [
+            "password manager",
+            "sensitive",
+            "incomplete",
+            "unavailable",
+            "workspace",
+            "focus",
+            "output",
+        ] {
+            let frame = Arc::new(Frame {
+                size: (1, 1),
+                rgb: vec![123; 3],
+                started: std::time::Instant::now(),
+            });
+            let weak = Arc::downgrade(&frame);
+            let mut stream = vec![frame].into_iter();
+            let result = Observation::capture_checked(&mut stream, focused_scene(), || async {
+                assert!(weak.upgrade().is_some());
+                let mut after = focused_scene();
+                match failure {
+                    "workspace" => after.workspace += 1,
+                    "focus" => after.windows[0].is_focused = false,
+                    "output" => after.output.transform = "Flipped180".into(),
+                    "password manager" => {
+                        after.windows[0].app_id = "Bitwarden".into();
+                        after.windows = Scene::guard(after.windows)?;
+                    }
+                    status => after.access = Access::from_value(json!({"status":status}))?,
+                }
+                Ok(after)
+            })
+            .await;
+            assert!(result.is_err(), "{failure}");
+            assert!(weak.upgrade().is_none(), "{failure}");
+        }
+    }
+
     /// Runs a drag the way `handle_delayed` does and stops it after `after`.
     /// Returns how long Stop took to end the task.
     async fn stop_during_drag(engine: &Engine, mouse: Mouse, after: Duration) -> Duration {
@@ -1270,7 +1507,7 @@ mod tests {
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => (),
-                _ = engine.dispatch_step(&Step::Drag(1, 2, 900, 900), 0, None, &mut pointer, &mut keyboard) => {
+                _ = engine.dispatch_step(&Step::Drag(1, 2, 900, 900), 0, None, None, &mut pointer, &mut keyboard) => {
                     panic!("drag finished before Stop")
                 }
             }
@@ -1641,6 +1878,33 @@ log.write("EOF\n")
 
     #[test]
     fn password_check_requires_a_complete_observation() {
+        for (status, expected) in [
+            (json!("incomplete"), Access::INCOMPLETE),
+            (json!("unavailable"), Access::FAILED),
+            (
+                json!("sensitive"),
+                "Close sensitive fields before desktop control",
+            ),
+            (json!("unknown"), Access::FAILED),
+            (Value::Null, Access::FAILED),
+        ] {
+            let value = json!({"status":status, "reason":"private label", "accessible":true, "editable":false, "controls":[]});
+            let error = Access::from_value(value).err().unwrap();
+            assert_eq!(format!("{error:#}"), expected);
+        }
+        for bad in [
+            json!({"sensitive":false}),
+            json!({"error":"private label"}),
+            json!({"sensitive":true}),
+        ] {
+            let mut value =
+                json!({"status":"safe","accessible":true,"editable":false,"controls":[]});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(Access::from_value(value).is_err());
+        }
         assert!(Access::from_value(json!({"sensitive":true})).is_err());
         assert!(Access::from_value(json!({})).is_err());
         let malformed = json!({"accessible":false,"editable":"private label","controls":[]});
@@ -1652,14 +1916,8 @@ log.write("EOF\n")
     }
 
     #[test]
-    fn password_managers_and_key_args() {
+    fn password_managers_are_blocked() {
         assert!(blocked("ORG.keepassXC.KeepassXC") && blocked("Bitwarden") && !blocked("Discord"));
-        assert_eq!(
-            key_args("Ctrl+Shift+z"),
-            [
-                "-M", "ctrl", "-M", "shift", "-k", "z", "-m", "shift", "-m", "ctrl"
-            ]
-        );
     }
     #[test]
     fn pixel_thresholds() {
@@ -1677,6 +1935,7 @@ log.write("EOF\n")
     fn live_control_redacts_text_and_resets_on_drop() {
         let (sender, receiver) = tokio::sync::watch::channel(ControlState {
             active: true,
+            freeze_epoch: 3,
             ..ControlState::idle(3)
         });
         {
@@ -1684,6 +1943,7 @@ log.write("EOF\n")
             guard.update("acting", 1, Some(&Step::Text("private".into())));
             assert_eq!(receiver.borrow().action, "Type");
             assert_eq!(receiver.borrow().seq, 4);
+            assert_eq!(receiver.borrow().freeze_epoch, 0);
             guard.update("acting", 2, Some(&Step::Drag(1, 2, 3, 4)));
             assert_eq!(receiver.borrow().points, [[1, 2], [3, 4]]);
         }

@@ -1,9 +1,49 @@
 use crate::chatgpt::Account;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use secret_service::{EncryptionType, SecretService};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
+
+pub(crate) async fn lookup_key(attribute: &str, value: &str) -> Result<String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let service = SecretService::connect(EncryptionType::Dh)
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot access Secret Service"))?;
+        let matches = service
+            .search_items(HashMap::from([("application", "wisp"), (attribute, value)]))
+            .await
+            .map_err(|_| anyhow::anyhow!("Secret Service search failed"))?;
+        let item = if let Some(item) = matches.unlocked.first() {
+            item
+        } else {
+            let item = matches
+                .locked
+                .first()
+                .context("Missing key in Secret Service")?;
+            item.unlock()
+                .await
+                .map_err(|_| anyhow::anyhow!("Cannot unlock key"))?;
+            item
+        };
+        let bytes = item
+            .get_secret()
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot read key"))?;
+        decode_key(&bytes)
+    })
+    .await
+    .context("Secret Service timed out")?
+}
+
+fn decode_key(bytes: &[u8]) -> Result<String> {
+    let key = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("Invalid key encoding"))?
+        .trim();
+    ensure!(!key.is_empty(), "Empty key in Secret Service");
+    Ok(key.to_owned())
+}
 
 pub fn safe(s: &str, max: usize) -> bool {
     !s.trim().is_empty()
@@ -230,30 +270,7 @@ impl Compatible {
         if self.config.keyring {
             let key = self
                 .key
-                .get_or_try_init(|| async {
-                    let out = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        tokio::process::Command::new("secret-tool")
-                            .args([
-                                "lookup",
-                                "application",
-                                "wisp",
-                                "endpoint",
-                                self.url.as_str(),
-                            ])
-                            .kill_on_drop(true)
-                            .output(),
-                    )
-                    .await
-                    .context("Secret Service timed out")?
-                    .context("Cannot access Secret Service")?;
-                    let key = std::str::from_utf8(&out.stdout)?.trim();
-                    ensure!(
-                        out.status.success() && !key.is_empty(),
-                        "Missing key for configured endpoint"
-                    );
-                    Ok::<_, anyhow::Error>(key.to_owned())
-                })
+                .get_or_try_init(|| lookup_key("endpoint", self.url.as_str()))
                 .await?;
             req = req.bearer_auth(key);
         }
@@ -419,6 +436,38 @@ impl Provider {
         }
         status
     }
+    pub fn status_snapshot(&self) -> wisp_protocol::ProviderStatus {
+        use wisp_protocol::{ProviderKind, ProviderStatus};
+        let summary = self.status();
+        let (kind, label, endpoint, model) = match self {
+            Self::ChatGpt(account) => (
+                ProviderKind::ChatGpt,
+                "ChatGPT",
+                None,
+                account.preferred.clone(),
+            ),
+            Self::Compatible(c) => (
+                ProviderKind::ChatCompletions,
+                "Chat Completions",
+                Some(c.url.to_string()),
+                Some(c.config.model.clone()),
+            ),
+            Self::Disabled(_) => (ProviderKind::Disabled, "Disabled", None, None),
+        };
+        // Account keeps session credentials private and exposes consent via status().
+        let signed_in = kind == ProviderKind::ChatGpt && summary.starts_with("ChatGPT signed in ·");
+        ProviderStatus {
+            kind,
+            label: label.into(),
+            endpoint,
+            model,
+            effort: self.effort().unwrap_or("default").into(),
+            signed_in,
+            plan_use_disabled: signed_in && summary.contains("· plan use disabled ·"),
+            busy: false,
+            summary,
+        }
+    }
     pub async fn vision_model(&mut self) -> Result<String> {
         if let Self::Compatible(c) = self {
             ensure!(
@@ -515,6 +564,15 @@ pub(crate) async fn retry_delay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyring_keys_are_trimmed_and_invalid_values_are_redacted() {
+        assert_eq!(decode_key(b"  token\n").unwrap(), "token");
+        assert!(decode_key(b" \t\n").is_err());
+        let error = decode_key(b"private-token\xff").unwrap_err();
+        assert_eq!(format!("{error:?}"), "Invalid key encoding");
+    }
+
     #[test]
     fn only_display_replies_normalize_line_breaks() -> Result<()> {
         for kind in ["answer", "clarify"] {
@@ -604,6 +662,28 @@ mod tests {
             max_tokens: None,
         }
     }
+    #[test]
+    fn typed_provider_configuration() -> Result<()> {
+        use wisp_protocol::ProviderKind;
+        let endpoint = "http://127.0.0.1:8080/v1/chat/completions";
+        let mut config = config(endpoint);
+        config.reasoning_effort = Some("low".into());
+        let provider = Provider::Compatible(Compatible::new(config)?);
+        let status = provider.status_snapshot();
+        assert_eq!(status.kind, ProviderKind::ChatCompletions);
+        assert_eq!(status.label, "Chat Completions");
+        assert_eq!(status.model.as_deref(), Some("fixture"));
+        assert_eq!(status.endpoint.as_deref(), Some(endpoint));
+        assert_eq!(status.effort, "low");
+        assert_eq!(status.summary, provider.status());
+        assert!(!status.busy && !status.signed_in && !status.plan_use_disabled);
+        let disabled = Provider::Disabled("invalid configuration".into()).status_snapshot();
+        assert_eq!(disabled.kind, ProviderKind::Disabled);
+        assert_eq!(disabled.summary, "invalid configuration");
+        assert!(disabled.endpoint.is_none() && disabled.model.is_none());
+        Ok(())
+    }
+
     // Each status represents one expected request. Zero drops the connection.
     async fn scripted_inference(statuses: &[u16]) -> Result<Proposal> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};

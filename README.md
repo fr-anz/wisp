@@ -6,28 +6,38 @@
   </picture>
 </h1>
 
-**A voice-and-vision desktop agent for Linux on Wayland, built for Niri, with GNOME support.**
+**A voice-and-vision desktop agent for Linux on Wayland, with support for Niri, GNOME, KDE Plasma 6, Hyprland and Sway.**
 
 Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ownership.” Wisp sees your desktop, launches apps, switches workspaces, clicks, drags and types. Spoken and typed goals use the same controls, with no mode flags or approval popups.
 
-The [Quickshell HUD](ui/overlay.qml) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while `wispd` runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**.
+Wisp ships as a **single pure-Rust executable**. It provides settings (`wisp` or `wisp app`), the background daemon (`wisp daemon`), the mascot HUD (`wisp hud`), voice and desktop commands, and isolated worker processes. It runs without GTK, Qt or Python.
+
+The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**.
 
 > [!WARNING]
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
 >
-> Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. If the AT-SPI helper fails, Wisp stops desktop control. Run `wisp doctor` to check PyGObject and access to the accessibility bus. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
+> Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. If the AT-SPI worker fails, Wisp stops desktop control. Run `wisp doctor` to check access to the accessibility bus. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
+
+## Desktop integration
+
+Wisp uses native IPC on Niri, Hyprland and Sway, a Shell extension on GNOME and a KWin script on KDE Plasma 6. Unknown compositors fail closed for desktop control. Run `wisp doctor` before your first goal. Live hardware and compositor validation is still in progress.
+
+For a portable installation, put the extracted `wisp` executable in a permanent directory on your PATH, such as `~/.local/bin`. Run `wisp install --user` from your desktop session to install the launcher, icons, systemd user unit and matching compositor bridge. These files reference the executable at its current location. Enable the extension or script in your desktop settings where applicable. Run `wisp uninstall --user` to remove unchanged integration files.
 
 ## Quick start
 
-**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GTK 4.14+, Libadwaita 1.6+, GIO, GNU coreutils and `wtype`. Add Quickshell for the HUD, plus `python-gobject` and `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
+**On GNOME, follow the [GNOME guide](docs/gnome.md) instead.** On Niri, use **one unrotated output**. Install Rust with Cargo, GIO and GNU coreutils. Add `at-spi2-core` for accessibility checks. From the checkout, run these commands in your Niri session.
 
 ```sh
 cargo build --locked --workspace
 export PATH="$PWD/target/debug:$PATH"
-wispd &
-qs -p ui/overlay.qml &
+wisp daemon &
+wisp hud &
 wisp doctor
 ```
+
+In a VM, use `wisp hud --software` to force transparent software rendering. Wisp automatically falls back from `wgpu 30` (WGSL) to `tiny-skia` (Wayland `wl_shm`) when transparent Vulkan rendering is unavailable. With software rendering, the mascot rests while idle instead of repeating its idle gesture.
 
 ### Bind Stop and voice shortcuts
 
@@ -41,14 +51,14 @@ Mod+Shift+Space repeat=false { spawn "wisp" "talk"; }
 
 ### Open the desktop app
 
-Launch **Wisp** from the desktop launcher after installation, or run `wisp app` from the checkout. Opening it starts the daemon and the mascot if they aren’t running. Closing it also closes the mascot, once any current task ends. The daemon keeps running, so shortcuts still work. The native GTK4 and Libadwaita app (`wisp-app`) has four tabs.
+Launch **Wisp** from the desktop launcher after installation, or run `wisp` or `wisp app`. Opening it starts the daemon and the mascot if they aren’t running. Closing it also closes the mascot, once any current task ends. The daemon keeps running, so shortcuts still work. The settings window has four tabs.
 
 - **Control** shows live status, runs typed goals and offers **Start Live**, **Push-to-Talk** and **Stop**. Start or restart the daemon, launch or reload the HUD and pick the mascot color here.
 - **Provider & Models** starts ChatGPT browser sign-in with one click. Choose SubQ AI, OpenAI API, OpenRouter, Local (Ollama or LM Studio) or Custom for compatible endpoints. Refresh the live model picker or enter a model, then set thinking effort.
 - **Voice & Audio** selects the microphone, local recognizer and spoken feedback.
 - **Shortcuts & System** provides Niri bindings to copy and an option to start the daemon at login via the installed user service.
 
-**Test Connection** checks the model catalog without sending screenshots. **Save & Apply** reloads the provider and cancels active work. API keys use GNOME Keyring or another Secret Service via `secret-tool` from libsecret.
+**Test Connection** checks the model catalog without sending screenshots. **Save & Apply** reloads the provider and cancels active work. Wisp’s pure-Rust Secret Service client stores API keys in GNOME Keyring or another compatible keyring over D-Bus.
 
 ### Choose a vision provider from the CLI
 
@@ -78,7 +88,9 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 
 | Command | Purpose |
 | --- | --- |
-| `wisp app`, `wisp setup`, `wisp settings` | Open the desktop app. |
+| `wisp`, `wisp app`, `wisp setup`, `wisp settings` | Open the desktop app. |
+| `wisp daemon` | Start the daemon. The Arch package also provides `wispd` as a compatibility alias. |
+| `wisp hud [--software]` | Start the mascot overlay. Use `--software` to render on the CPU. |
 | `wisp model [SLUG]` | List models or select one. |
 | `wisp effort [default\|low\|medium\|high\|max\|xhigh]` | Show or set reasoning effort. |
 | `wisp reload-provider` | Reload provider settings and clear task history. |
@@ -91,16 +103,20 @@ Wisp uses area averaging to downscale screenshots. Coordinate marks and a ring a
 
 ## Voice and Live
 
-Install PipeWire’s `pw-record` for capture and `pw-play` for feedback. For local transcription, choose either recognizer below. Both installers use `curl` and verify downloaded model files against pinned SHA-256 hashes. **Gemini Live duplex streams audio and desktop images instead of using a local recognizer.**
+Wisp loads PipeWire’s `libpipewire-0.3.so.0` on demand for microphone discovery, recording and playback. If PipeWire is unavailable, a pure-Rust client connects to a PulseAudio-compatible server.
+
+For local transcription, choose either recognizer below. Both installers use `curl` and verify downloaded model files against pinned SHA-256 hashes. **Gemini Live duplex streams audio and desktop images instead of using a local recognizer.**
 
 | Recognizer | Requirements | Install | Verify |
 | --- | --- | --- | --- |
-| Parakeet-TDT v3 INT8 + Silero VAD | `uv` or Python 3.12/3.13 with venv and pip | `wisp models install-parakeet` | `wisp models verify-parakeet` |
+| Parakeet-TDT v3 INT8 + Silero VAD | `tar` for ONNX Runtime 1.23.2 (installed automatically) | `wisp models install-parakeet` | `wisp models verify-parakeet` |
 | Whisper Tiny English + Silero VAD | `whisper-cli` on the daemon’s `PATH` | `wisp models install` | `wisp models verify` |
 
-Run `wisp stt` to inspect availability. The default `wisp stt auto` prefers Parakeet when its files and Python runtime pass checks, otherwise it tries Whisper. Pin a recognizer with `wisp stt parakeet` or `wisp stt whisper`. Parakeet keeps a local CPU worker warm between turns.
+Run `wisp stt` to inspect availability. The default `wisp stt auto` prefers Parakeet when its models and ONNX Runtime pass verification. Otherwise it tries Whisper. Pin a recognizer with `wisp stt parakeet` or `wisp stt whisper`.
 
-Run `wisp mic` to list inputs with `pactl`. Select one with `wisp mic SOURCE` or follow the system input with `wisp mic default`. The change takes effect on the next recording without changing the desktop default.
+**Upgrading Parakeet?** Rerun `wisp models install-parakeet` to install the SHA-256-verified runtime. Wisp reuses verified models without downloading them again. The crash-isolated Rust worker streams PCM directly for transcription and unloads automatically when idle.
+
+Run `wisp mic` to list inputs by stable name. Select one with `wisp mic SOURCE` or follow the system input with `wisp mic default`. The change takes effect on the next recording without changing the desktop default.
 
 ### Choose how to speak
 
@@ -127,7 +143,28 @@ WISP_DRIVE=1 probes/desktop.sh       # Disposable nested Niri session, requires 
 packaging/arch/build.sh              # Build the x86-64 Arch package under target/arch/
 ```
 
-On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `gtk4>=4.14`, `libadwaita>=1.6` and GNU coreutils. It installs `wisp`, `wispd`, `wisp-app`, the Wisp desktop entry and icon, the HUD and the `wispd.service` user unit. Start the packaged overlay with `qs -p /usr/share/wisp/overlay.qml`.
+On Arch, run the build script as a regular user with `base-devel` and Cargo installed. The package requires `coreutils`, `gcc-libs` and `glibc`. It installs one executable, `wisp`, with compatibility symlinks for `wispd`, `wisp-setup` and `wisp-app`. It also includes the desktop entry, icons, GNOME Shell extension, documentation and `wispd.service` user unit.
+
+### Other distributions
+
+Use a current stable Rust toolchain, a C/C++ build toolchain, GNU tar, gzip, binutils and Python 3 for release builds. Python runs the build-time license audit.
+
+- **Portable Linux** — Run `scripts/build-release-tarball.sh --enforce-glibc-2.35` on Ubuntu 22.04 for the host architecture. Omit the flag to report the highest GLIBC symbol version without imposing a ceiling. From `target/dist/`, run `sha256sum -c *.sha256` before extracting. Archive timestamps default to zero and respect `SOURCE_DATE_EPOCH`.
+- **Debian/Ubuntu** — Run `packaging/debian/build-deb.sh` with dpkg installed on a GLIBC 2.35 build host. Install the resulting package with `sudo apt install ./target/dist/wisp_*.deb`.
+- **Nix** — Run `nix build .#`. For Home Manager, add Wisp as a flake input named `wisp`, import `inputs.wisp.homeManagerModules.default` and set `services.wisp.enable = true;`. Set `services.wisp.enableHud = true;` to start the HUD with your graphical session. Override `services.wisp.package` to select another build.
+- **Fedora/COPR** — Use [wisp.spec](packaging/fedora/wisp.spec) with the matching source archive and an offline vendor archive. In a clean checkout at the release tag, prepare the second source with the following commands, then supply both archives to the RPM build.
+
+```sh
+mkdir -p target/rpm/.cargo
+cargo vendor --locked target/rpm/vendor > target/rpm/.cargo/config.toml
+sed -i 's|target/rpm/vendor|vendor|g' target/rpm/.cargo/config.toml
+python3 scripts/check-licenses.py --notices target/rpm/THIRD-PARTY-NOTICES
+tar -C target/rpm -czf wisp-vendor-0.1.0.tar.gz vendor .cargo THIRD-PARTY-NOTICES
+```
+
+### Continuous integration
+
+Every PR checks locked SPDX expressions and required notices with `python3 scripts/check-licenses.py`. The audit permits the additional JPEG and font terms only for the reviewed versions of `jpeg-encoder` and `epaint_default_fonts`. Main pushes, `v*` tags and manual runs also build and smoke-test on Ubuntu 22.04, Debian trixie, Fedora 41 and Arch Linux.
 
 CI runs `cargo fmt`, `cargo clippy`, and `cargo test --locked --workspace` automatically on pushes and pull requests via [GitHub Actions](.github/workflows/ci.yml) — executing inside a [Daytona](https://daytona.io) sandbox when `DAYTONA_API_KEY` is configured and falling back to a `rust:1-trixie` container job on fork PRs. You can also run the Daytona CI script locally with `uv run --python 3.12 --with "daytona[v0-sdk]" python scripts/ci-daytona.py`.
 

@@ -28,17 +28,13 @@ Run `wisp reload-provider` after editing or removing the file. Reload cancels th
 
 Use HTTPS for remote endpoints. Plain HTTP is restricted to literal loopback addresses. URLs cannot contain credentials, query strings or fragments. The adapter does not follow redirects or use environment proxies. The server must support nonstreaming Chat Completions, system messages, strict JSON schema output and a single assistant response. Enable vision only for servers and models supporting PNG data URLs in image_url content. Native vendor protocols require their own adapter.
 
-For a server requiring a bearer key, set `keyring = true` and save the key using Secret Service. Replace the URL with the exact canonical endpoint displayed by Wisp. Enter the secret at the prompt.
+For a server requiring a bearer key, set `keyring = true`. Open **Provider & Models** with `wisp app`, select the exact endpoint, enable the system keyring, enter the key and choose **Save & Apply**. Wisp’s pure-Rust client talks directly to GNOME Keyring or another Secret Service provider over the session D-Bus.
 
-```sh
-secret-tool store --label="Wisp model provider" application wisp endpoint https://example.org/v1/chat/completions
-```
-
-Provider billing, retention and usage limits depend on your endpoint. Wisp does not forward ChatGPT credentials to this backend. To remove a stored key use `secret-tool clear application wisp endpoint URL`. Run `wisp reload-provider` after changing or clearing a key externally. The daemon caches it in memory for the current provider. Clearing a key in the app requests a reload automatically. The login and logout commands apply to the ChatGPT backend.
+Provider billing, retention and usage limits depend on your endpoint. Wisp does not forward ChatGPT credentials to this backend. Remove a stored key from **Provider & Models**. Run `wisp reload-provider` after changing or clearing a key externally. The daemon caches it in memory for the current provider. Clearing a key in the app requests a reload automatically. The login and logout commands apply to the ChatGPT backend.
 
 ## Live settings
 
-Run `wisp app` (aliases `setup`, `settings` and `onboarding`) to open the native Rust app with GTK4 and Libadwaita. Choose a preset or custom URL. Signing in with ChatGPT removes the endpoint file and reloads the daemon before opening the browser for plan consent. Cancelling in the browser leaves ChatGPT selected. The microphone, local recognizer and spoken feedback controls use the same settings as the CLI.
+Run `wisp` or `wisp app` to open settings. Choose a preset or custom URL. Signing in with ChatGPT removes the endpoint file and reloads the daemon before opening the browser for plan consent. Cancelling in the browser leaves ChatGPT selected. The microphone, local recognizer and spoken feedback controls use the same settings as the CLI.
 
 For hosted providers, enable the system keyring and enter a key once. Leave the field blank to reuse an existing key for that exact URL. Test Connection reads the model catalog with the entered or saved key. It sends no screenshots or inference requests. A catalog response does not guarantee vision or schema support. If the server lacks a catalog, type the model name manually.
 

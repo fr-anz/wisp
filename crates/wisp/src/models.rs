@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, ensure};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    process::Command,
+};
 use wisp_protocol::{SPEECH_MODEL, VAD_MODEL, model_dir, parakeet as pk};
 
 const FILES: [(&str, &str, &str); 2] = [
@@ -183,13 +188,6 @@ fn install_files(dir: &Path, source: Option<&Path>, files: &[(&str, u64, &str)])
     Ok(())
 }
 
-fn imports(python: &Path) -> bool {
-    Command::new(python)
-        .args(["-c", pk::IMPORTS])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 fn checked(cmd: &mut Command) -> Result<()> {
     ensure!(
         cmd.status()
@@ -200,72 +198,90 @@ fn checked(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-fn install_runtime(python: &Path) -> Result<()> {
-    if std::env::var_os("WISP_PARAKEET_PYTHON").is_some() || imports(python) {
+fn install_ort(dest: &Path, source: Option<&Path>, spec: &pk::OrtRuntimeSpec) -> Result<()> {
+    if pk::verify_ort(dest).is_ok() {
         return Ok(());
     }
-    let venv = pk::venv()?;
-    let available = |name: &str| {
-        Command::new(name)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    let packages = ["onnx-asr==0.13.0", "onnxruntime==1.23.2", "numpy==2.5.5"];
-    if available("uv") {
-        if !python.is_file() {
+    let parent = dest.parent().context("Invalid ONNX Runtime destination")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    pk::verify_ort_dir(parent)?;
+    let stage = tempfile::tempdir_in(parent)?;
+    fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
+    let staged = stage.path().join(spec.lib_name);
+    if let Some(lib) = source
+        .map(|src| src.join(spec.lib_name))
+        .filter(|p| p.is_file())
+    {
+        fs::copy(lib, &staged)?;
+    } else {
+        let archive = stage.path().join(spec.archive_name);
+        if let Some(src) = source {
+            let local = src.join(spec.archive_name);
+            ensure!(
+                local.is_file(),
+                "Expected {} or {} in {}",
+                spec.lib_name,
+                spec.archive_name,
+                src.display()
+            );
+            fs::copy(local, &archive)?;
+        } else {
+            eprintln!("Downloading {}", spec.archive_name);
             checked(
-                Command::new("uv")
-                    .args(["venv", "--python", "3.13"])
-                    .arg(&venv),
+                Command::new("curl")
+                    .args([
+                        "-q",
+                        "--fail",
+                        "--location",
+                        "--proto",
+                        "=https",
+                        "--max-time",
+                        "600",
+                        "--max-filesize",
+                        "25000000",
+                        "--progress-bar",
+                        "--output",
+                    ])
+                    .arg(&archive)
+                    .arg(spec.url),
             )?;
         }
+        pk::verify_file(&archive, spec.archive_size, spec.archive_sha256)?;
         checked(
-            Command::new("uv")
-                .args(["pip", "install", "--python"])
-                .arg(python)
-                .args(packages),
-        )
-    } else {
-        let interpreter = ["python3.13", "python3.12"]
-            .into_iter()
-            .find(|p| available(p))
-            .context("Install uv or Python 3.13/3.12 with venv and pip to set up Parakeet")?;
-        checked(Command::new(interpreter).args(["-m", "venv"]).arg(&venv))?;
-        checked(
-            Command::new(python)
-                .args(["-m", "pip", "install"])
-                .args(packages),
-        )
+            Command::new("tar")
+                .env_remove("TAR_OPTIONS")
+                .arg("-xzf")
+                .arg(&archive)
+                .args(["-O", spec.lib_member])
+                .stdout(fs::File::create(&staged)?),
+        )?;
     }
+    pk::verify_file(&staged, spec.lib_size, spec.lib_sha256)?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o644))?;
+    fs::rename(staged, dest)?;
+    Ok(())
 }
 
 pub fn parakeet(install: bool, source: Option<&Path>) -> Result<String> {
     let dir = pk::directory()?;
-    let python = pk::python()?;
+    let ort_lib = pk::ort_library()?;
+    let spec = pk::ort_spec()?;
     if install {
-        install_runtime(&python)?;
-    } else {
-        pk::verify(&dir)?;
-    }
-    ensure!(
-        imports(&python),
-        "{} cannot import onnx_asr and onnxruntime. Check WISP_PARAKEET_PYTHON or run wisp models install-parakeet",
-        python.display()
-    );
-    if install {
+        install_ort(&ort_lib, source, spec)?;
         let mut files = pk::FILES.to_vec();
-        if source.is_none_or(|src| src.join(pk::SILERO.0).exists()) {
-            files.push(pk::SILERO);
-        } else if dir.join(pk::SILERO.0).try_exists()? {
-            pk::verify_file(&dir.join(pk::SILERO.0), pk::SILERO.1, pk::SILERO.2)?;
-        }
+        files.push(pk::SILERO);
         install_files(&dir, source, &files)?;
+    } else {
+        pk::verify_all(&dir, &ort_lib)?;
     }
     Ok(format!(
-        "Verified Parakeet-TDT v3 INT8 in {} with {}",
+        "Verified Parakeet-TDT v3 INT8 in {} with ONNX Runtime {} ({})",
         dir.display(),
-        python.display()
+        spec.version,
+        ort_lib.display()
     ))
 }
 
@@ -310,5 +326,78 @@ mod tests {
             pk::verify_file(&dir.join(name), size, hash).unwrap();
         }
         assert_eq!(fs::read(dir.join("notes")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn runtime_manifests() {
+        for spec in [pk::ORT_X86_64, pk::ORT_AARCH64] {
+            assert!(spec.archive_size > 0 && spec.lib_size > 0);
+            for hash in [spec.archive_sha256, spec.lib_sha256] {
+                assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+            assert!(spec.url.ends_with(spec.archive_name));
+            assert!(spec.lib_member.ends_with(spec.lib_name));
+        }
+    }
+
+    #[test]
+    fn runtime_staged_install() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path();
+        let mut spec = pk::OrtRuntimeSpec {
+            lib_size: 3,
+            lib_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ..pk::ORT_X86_64
+        };
+        let member = src.join(spec.lib_member);
+        fs::create_dir_all(member.parent().unwrap())?;
+        fs::write(&member, b"abc")?;
+        fs::write(src.join("extra"), b"ignore")?;
+        let archive = src.join(spec.archive_name);
+        checked(
+            Command::new("tar")
+                .env_remove("TAR_OPTIONS")
+                .current_dir(src)
+                .args(["-czf", spec.archive_name, spec.lib_member, "extra"]),
+        )?;
+        spec.archive_size = archive.metadata()?.len();
+        let dir = src.join("runtime");
+        let dest = dir.join(spec.lib_name);
+        let install = |spec: &pk::OrtRuntimeSpec| install_ort(&dest, Some(src), spec);
+        let err = install(&spec).unwrap_err().to_string();
+        assert!(err.contains("SHA-256") && err.contains(spec.archive_name));
+        assert!(!dest.exists());
+        assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
+
+        let digest = Command::new("sha256sum")
+            .stdin(fs::File::open(&archive)?)
+            .output()?;
+        assert!(digest.status.success());
+        spec.archive_sha256 = String::from_utf8(digest.stdout[..64].to_vec())?.leak();
+        fs::write(&dest, b"old")?;
+        let old = src.join("old");
+        fs::hard_link(&dest, &old)?;
+        let bad = pk::OrtRuntimeSpec {
+            lib_sha256: pk::ORT_X86_64.lib_sha256,
+            ..spec
+        };
+        let err = install(&bad).unwrap_err().to_string();
+        assert!(err.contains("SHA-256") && err.contains(spec.lib_name));
+        assert_eq!(fs::read(&dest)?, b"old");
+        install(&spec)?;
+        assert_eq!(fs::read(&dest)?, b"abc");
+        assert_eq!(fs::read(old)?, b"old");
+        assert_eq!(dest.metadata()?.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+
+        let local = src.join(spec.lib_name);
+        fs::write(&local, b"bad")?;
+        assert!(install(&spec).is_err());
+        assert_eq!(fs::read(&dest)?, b"abc");
+        fs::remove_file(archive)?;
+        fs::write(local, b"abc")?;
+        install(&spec)?;
+        assert_eq!(fs::read(dest)?, b"abc");
+        Ok(())
     }
 }
