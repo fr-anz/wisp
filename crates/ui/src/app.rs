@@ -1,7 +1,9 @@
 //! Settings and control. Only the window thread mutates the draft. Blocking
 //! operations return continuations through a channel and wake the event loop.
 use crate::{
-    app_backend::{self as backend, EFFORT, LiveMode, PRESETS, Provider, SPEECH, STT, Settings},
+    app_backend::{
+        self as backend, EFFORT, LiveMode, PRESETS, Provider, SPEECH, STT, Settings, Toggle,
+    },
     app_instance::Instance,
     app_system as system,
     avatar::{Avatar, MINT, Motion, Pose},
@@ -379,6 +381,7 @@ struct WispApp {
     mic: usize,
     login: Option<bool>,
     keep_mascot: bool,
+    show_heard: bool,
     copied: Option<Instant>,
     opening: Option<thread::JoinHandle<()>>,
     colors: Option<(mpsc::Sender<String>, thread::JoinHandle<()>)>,
@@ -423,7 +426,7 @@ impl WispApp {
                 Ok(enabled) => login = Some(enabled),
                 Err(e) => notice = Some((e.to_string(), true)),
             }
-            match backend::read_keep_mascot(&root) {
+            match backend::read_toggle(&root, Toggle::KeepMascot) {
                 Ok(keep) => keep_mascot = keep,
                 Err(e) => notice = Some((e.to_string(), true)),
             }
@@ -431,7 +434,7 @@ impl WispApp {
         draft.chat_effort = settings.reasoning_effort;
         draft.switch(preset);
         let microphones = backend::microphones_from_sources(&[], &settings.audio_source);
-        Ok(Self {
+        let mut app = Self {
             mailbox,
             smoke,
             root,
@@ -441,6 +444,7 @@ impl WispApp {
             notice,
             login,
             keep_mascot,
+            show_heard: false,
             tab: 0,
             snapshot: None,
             stream: Stream::default(),
@@ -456,7 +460,11 @@ impl WispApp {
             copied: None,
             opening: None,
             colors: None,
-        })
+        };
+        if !smoke {
+            app.reload_show_heard();
+        }
+        Ok(app)
     }
     fn start(&mut self) {
         let Some(mail) = self.mailbox.clone() else {
@@ -519,8 +527,23 @@ impl WispApp {
         self.notice = Some((e.to_string(), true));
     }
     fn set_keep_mascot(&mut self, keep: bool) {
-        match backend::write_keep_mascot(&self.root, keep) {
+        match backend::write_toggle(&self.root, Toggle::KeepMascot, keep) {
             Ok(()) => self.keep_mascot = keep,
+            Err(e) => self.error(e),
+        }
+    }
+    fn reload_show_heard(&mut self) {
+        match backend::read_toggle(&self.root, Toggle::ShowHeard) {
+            Ok(show) => self.show_heard = show,
+            Err(e) => {
+                self.show_heard = false;
+                self.error(e);
+            }
+        }
+    }
+    fn set_show_heard(&mut self, show: bool) {
+        match backend::write_toggle(&self.root, Toggle::ShowHeard, show) {
+            Ok(()) => self.show_heard = show,
             Err(e) => self.error(e),
         }
     }
@@ -1172,6 +1195,15 @@ impl WispApp {
                 &mut self.speech,
                 &["Off", "Contextual", "Always"],
             );
+            ui.separator();
+            let mut show = self.show_heard;
+            if ui.checkbox(&mut show, "Show what Wisp heard").changed() {
+                self.set_show_heard(show);
+            }
+            caption(
+                ui,
+                "Show local voice commands in a separate bubble. Takes effect immediately; not used for typed goals or Gemini Live.",
+            );
         });
     }
     fn shortcuts(&mut self, ui: &mut Ui) {
@@ -1579,6 +1611,10 @@ impl ApplicationHandler<Event> for Handler {
         match event {
             WindowEvent::CloseRequested => self.close(),
             WindowEvent::RedrawRequested => d.draw(events),
+            WindowEvent::Focused(true) => {
+                d.app.reload_show_heard();
+                d.window.request_redraw();
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let size = d.window.inner_size();
                 if let (Ok(w), Ok(h)) = (size.width.try_into(), size.height.try_into()) {
@@ -1779,6 +1815,12 @@ fn run_smoke_test() -> Result<()> {
                 "Missing mascot setting"
             );
         }
+        if tab == 2 {
+            ensure!(
+                tree_has(&tree, "Show what Wisp heard"),
+                "Missing transcript setting"
+            );
+        }
     }
     check_presets(&ctx, &mut app)?;
     app.tab = 0;
@@ -1813,12 +1855,47 @@ mod tests {
         app.root = tmp.path().join("wisp");
         app.set_keep_mascot(false);
         assert!(!app.keep_mascot);
-        assert!(!backend::read_keep_mascot(&app.root)?);
+        assert!(!backend::read_toggle(&app.root, Toggle::KeepMascot)?);
         std::fs::remove_file(app.root.join("keep-mascot"))?;
         std::fs::create_dir(app.root.join("keep-mascot"))?;
         app.set_keep_mascot(true);
         assert!(!app.keep_mascot);
         assert!(app.notice.as_ref().is_some_and(|(_, error)| *error));
+        Ok(())
+    }
+
+    #[test]
+    fn heard_setting_reports_failed_saves_without_changing_the_switch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = WispApp::new(AvatarRenderer::software(), None)?;
+        app.root = tmp.path().join("wisp");
+        assert!(!app.show_heard);
+        app.set_show_heard(true);
+        assert!(app.show_heard && backend::read_toggle(&app.root, Toggle::ShowHeard)?);
+        std::fs::remove_file(app.root.join("show-heard"))?;
+        std::fs::create_dir(app.root.join("show-heard"))?;
+        app.set_show_heard(false);
+        assert!(app.show_heard);
+        assert!(app.notice.as_ref().is_some_and(|(_, error)| *error));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_heard_setting_is_off_and_reports_an_app_error() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = WispApp::new(AvatarRenderer::software(), None)?;
+        app.root = tmp.path().to_path_buf();
+        backend::write_toggle(&app.root, Toggle::ShowHeard, true)?;
+        app.reload_show_heard();
+        assert!(app.show_heard);
+        std::fs::write(app.root.join("show-heard"), "invalid")?;
+        app.reload_show_heard();
+        assert!(!app.show_heard);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(message, error)| { *error && message.contains("show-heard") })
+        );
         Ok(())
     }
 

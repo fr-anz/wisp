@@ -2248,6 +2248,7 @@ log.write("EOF\n")
     fn live_control_redacts_text_and_resets_on_drop() {
         let (sender, receiver) = tokio::sync::watch::channel(ControlState {
             active: true,
+            heard: "[redacted]".into(),
             freeze_epoch: 3,
             ..ControlState::idle(3)
         });
@@ -2255,6 +2256,7 @@ log.write("EOF\n")
             let guard = Controlling(&sender);
             guard.update("acting", 1, Some(&Step::Text("private".into())));
             assert_eq!(receiver.borrow().action, "Type");
+            assert_eq!(receiver.borrow().heard, "[redacted]");
             assert_eq!(receiver.borrow().seq, 4);
             assert_eq!(receiver.borrow().freeze_epoch, 0);
             guard.update("acting", 2, Some(&Step::Drag(1, 2, 3, 4)));
@@ -2263,6 +2265,7 @@ log.write("EOF\n")
         let idle = receiver.borrow();
         assert!(!idle.active && idle.points.is_empty());
         assert_eq!(idle.phase, "idle");
+        assert_eq!(idle.heard, "[redacted]");
         assert_eq!(idle.seq, 6);
     }
 

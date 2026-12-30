@@ -231,28 +231,45 @@ pub fn mascot_color(value: Option<&str>) -> Result<String> {
     wisp_protocol::mascot_color(&config_dir()?, value)
 }
 
-pub fn read_keep_mascot(dir: &Path) -> Result<bool> {
-    let path = dir.join("keep-mascot");
+#[derive(Clone, Copy)]
+pub enum Toggle {
+    KeepMascot,
+    ShowHeard,
+}
+
+impl Toggle {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::KeepMascot => "keep-mascot",
+            Self::ShowHeard => "show-heard",
+        }
+    }
+}
+
+pub fn read_toggle(dir: &Path, setting: Toggle) -> Result<bool> {
+    let path = dir.join(setting.filename());
     match wisp_protocol::read_settings(&path) {
         Ok(text) => match text.trim() {
             "on" => Ok(true),
             "off" => Ok(false),
             _ => anyhow::bail!("Invalid {}", path.display()),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(matches!(setting, Toggle::KeepMascot))
+        }
         Err(e) => Err(e).with_context(|| format!("Reading {}", path.display())),
     }
 }
 
-pub fn write_keep_mascot(dir: &Path, keep: bool) -> Result<()> {
+pub fn write_toggle(dir: &Path, setting: Toggle, enabled: bool) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    writeln!(file, "{}", if keep { "on" } else { "off" })?;
+    writeln!(file, "{}", if enabled { "on" } else { "off" })?;
     file.as_file().sync_all()?;
-    file.persist(dir.join("keep-mascot"))?;
+    file.persist(dir.join(setting.filename()))?;
     Ok(())
 }
 
@@ -521,22 +538,45 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("wisp");
         let path = dir.join("keep-mascot");
-        assert!(read_keep_mascot(&dir)?);
-        write_keep_mascot(&dir, false)?;
-        assert!(!read_keep_mascot(&dir)?);
+        assert!(read_toggle(&dir, Toggle::KeepMascot)?);
+        write_toggle(&dir, Toggle::KeepMascot, false)?;
+        assert!(!read_toggle(&dir, Toggle::KeepMascot)?);
         assert_eq!(fs::read_to_string(&path)?.trim(), "off");
         let old = fs::metadata(&path)?;
-        write_keep_mascot(&dir, true)?;
+        write_toggle(&dir, Toggle::KeepMascot, true)?;
         let new = fs::metadata(&path)?;
         assert_ne!(old.ino(), new.ino());
         assert_eq!(new.mode() & 0o777, 0o600);
-        assert!(read_keep_mascot(&dir)?);
+        assert!(read_toggle(&dir, Toggle::KeepMascot)?);
         assert_eq!(fs::read_to_string(&path)?.trim(), "on");
         fs::write(&path, "invalid")?;
-        assert!(read_keep_mascot(&dir).is_err());
+        assert!(read_toggle(&dir, Toggle::KeepMascot).is_err());
         fs::remove_file(&path)?;
         std::os::unix::fs::symlink("missing", &path)?;
-        assert!(read_keep_mascot(&dir).is_err());
+        assert!(read_toggle(&dir, Toggle::KeepMascot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn heard_setting_defaults_off_and_uses_private_atomic_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("wisp");
+        let path = dir.join("show-heard");
+        assert!(!read_toggle(&dir, Toggle::ShowHeard)?);
+        write_toggle(&dir, Toggle::ShowHeard, true)?;
+        assert!(read_toggle(&dir, Toggle::ShowHeard)?);
+        assert_eq!(fs::read_to_string(&path)?, "on\n");
+        let old = fs::metadata(&path)?;
+        write_toggle(&dir, Toggle::ShowHeard, false)?;
+        assert!(!read_toggle(&dir, Toggle::ShowHeard)?);
+        let new = fs::metadata(&path)?;
+        assert_ne!(old.ino(), new.ino());
+        assert_eq!(new.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&path)?, "off\n");
+        for invalid in ["", "true", "ON", "on\noff"] {
+            fs::write(&path, invalid)?;
+            assert!(read_toggle(&dir, Toggle::ShowHeard).is_err());
+        }
         Ok(())
     }
 

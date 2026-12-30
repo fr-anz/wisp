@@ -271,7 +271,7 @@ impl Engine {
         self.cancel.send_replace(state.epoch);
     }
     pub(super) async fn freeze_hud_for_capture(&self, epoch: u64, step: u32) -> Result<()> {
-        let mut cancel = self.cancel.subscribe();
+        let cancel = self.cancel.subscribe();
         let mut request = None;
         {
             let state = self.state.lock().unwrap();
@@ -290,6 +290,14 @@ impl Engine {
                 }
             });
         }
+        self.wait_for_hud_frame(request, cancel).await
+    }
+
+    async fn wait_for_hud_frame(
+        &self,
+        request: Option<(u64, u64)>,
+        mut cancel: watch::Receiver<u64>,
+    ) -> Result<()> {
         let Some((freeze_epoch, seq)) = request else {
             return Ok(());
         };
@@ -853,6 +861,8 @@ impl Engine {
         epoch: u64,
     ) -> Result<String> {
         let heard = format!("Heard: {text}");
+        let cancel = self.cancel.subscribe();
+        let mut request = None;
         {
             let state = self.state.lock().unwrap();
             ensure!(state.epoch == epoch, "Cancelled");
@@ -861,9 +871,15 @@ impl Engine {
                     phase: "thinking".into(),
                     heard: plain(&text, 120),
                     ..ControlState::idle(s.seq + 1)
+                };
+                // Do not let a fast local action overwrite this before the HUD commits it.
+                // Reuse the monotonic frame acknowledgement without freezing this animation.
+                if self.hud_watchers.load(Ordering::Relaxed) != 0 {
+                    request = Some((s.seq, s.seq));
                 }
             });
         }
+        self.wait_for_hud_frame(request, cancel).await?;
         if matches!(
             text.to_ascii_lowercase().as_str(),
             "stop" | "cancel" | "quit" | "exit" | "never mind" | "nevermind"
@@ -910,6 +926,68 @@ mod hud_tests {
         assert!(poll.as_mut().now_or_never().is_none());
         assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 1);
         poll
+    }
+
+    #[tokio::test]
+    async fn spoken_publishes_redacted_heard_before_task_validation() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        for secret in ["password=planted-password", "Verification code 123-456"] {
+            // Oversize goals fail validation before touching the desktop or a provider.
+            let text = format!("{secret} {}", "x".repeat(1024));
+            let result = engine.spoken((text, None), 0).now_or_never().unwrap();
+            assert_eq!(
+                result.unwrap_err().root_cause().to_string(),
+                "Expected a plain text goal"
+            );
+            let control = engine.control.borrow().clone();
+            assert_eq!(control.phase, "thinking");
+            assert!(!control.active && control.points.is_empty());
+            assert_eq!(control.heard, "[redacted]");
+            let json = serde_json::to_string(&control)?;
+            assert!(!json.contains("planted-password") && !json.contains("123-456"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spoken_waits_for_its_presented_frame_before_starting_the_task() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let watcher = watch(&engine);
+        // Too long for a task, so it fails validation. One long word would be redacted.
+        let text = "open downloads ".repeat(80);
+        let mut spoken = Box::pin(engine.spoken((text, None), 0));
+        assert!(spoken.as_mut().now_or_never().is_none());
+        let state: ControlState = serde_json::from_str(&watcher.now_or_never().unwrap()?)?;
+        assert_eq!(state.phase, "thinking");
+        assert!(!state.active && state.points.is_empty());
+        assert!(state.heard.starts_with("open downloads"));
+        assert_eq!(
+            state.freeze_epoch, 0,
+            "A presentation barrier must not hide the transcript"
+        );
+        engine
+            .handle(Command::HudFrozen {
+                epoch: state.seq,
+                seq: state.seq,
+            })
+            .await?;
+        let error = spoken.now_or_never().unwrap().unwrap_err();
+        assert_eq!(error.root_cause().to_string(), "Expected a plain text goal");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_the_transcript_presentation_barrier() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        let _watcher = watch(&engine);
+        let mut spoken = Box::pin(engine.spoken(("open downloads".into(), None), 0));
+        assert!(spoken.as_mut().now_or_never().is_none());
+        engine.handle(Command::Stop).await?;
+        assert_eq!(
+            spoken.now_or_never().unwrap().unwrap_err().to_string(),
+            "Cancelled"
+        );
+        Ok(())
     }
 
     #[tokio::test]

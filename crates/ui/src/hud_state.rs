@@ -15,6 +15,23 @@ pub struct HitRect {
     pub width: f32,
     pub height: f32,
 }
+impl HitRect {
+    pub fn overlaps(self, other: Self) -> bool {
+        self.x < other.x + other.width
+            && self.x + self.width > other.x
+            && self.y < other.y + other.height
+            && self.y + self.height > other.y
+    }
+
+    fn padded(self, gap: f32) -> Self {
+        Self {
+            x: self.x - gap,
+            y: self.y - gap,
+            width: self.width + gap * 2.,
+            height: self.height + gap * 2.,
+        }
+    }
+}
 /// Ellipse inscribed in a logical rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitRegion(pub HitRect);
@@ -158,6 +175,9 @@ pub struct HudState {
     /// Repeat the idle gesture every few seconds. Off when each frame is drawn on the CPU.
     pub fidgets: bool,
     pub stop_hover: bool,
+    pub show_heard: bool,
+    heard: String,
+    heard_left: f32,
     /// Acknowledge only after this frame has been presented. Remains set until a new control event.
     pub freeze_requested: Option<(u64, u64)>,
     pub width: f32,
@@ -189,6 +209,9 @@ impl HudState {
             reduced_motion: env::var("WISP_REDUCED_MOTION").as_deref() == Ok("1"),
             fidgets: true,
             stop_hover: false,
+            show_heard: false,
+            heard: String::new(),
+            heard_left: 0.,
             freeze_requested: None,
             width: width.max(1) as f32,
             height: height.max(1) as f32,
@@ -231,6 +254,132 @@ impl HudState {
         let changed = self.avatar.color != [r, g, b];
         self.avatar.color = [r, g, b];
         Ok(changed)
+    }
+    /// Invalid settings fail closed, including when replacing a previously valid file.
+    pub fn reload_show_heard(&mut self, config_dir: &Path) -> anyhow::Result<()> {
+        use crate::app_backend::{Toggle, read_toggle};
+        let result = read_toggle(config_dir, Toggle::ShowHeard);
+        let enabled = result.as_ref().is_ok_and(|show| *show);
+        if enabled != self.show_heard {
+            self.show_heard = enabled;
+            if enabled {
+                self.remember_heard();
+            } else {
+                self.clear_heard();
+            }
+        }
+        result.map(|_| ())
+    }
+    fn clear_heard(&mut self) {
+        self.heard.clear();
+        self.heard_left = 0.;
+    }
+    fn remember_heard(&mut self) {
+        self.heard.clone_from(&self.control.heard);
+        // Slow reading (~110 words/minute) plus three seconds to reach Stop.
+        self.heard_left = if self.heard.is_empty() {
+            0.
+        } else {
+            (3. + self.heard.chars().count() as f32 * 0.09).clamp(6., 14.)
+        };
+    }
+    pub fn heard(&self) -> Option<&str> {
+        (self.show_heard
+            && self.shown()
+            && !self.recording()
+            && self.freeze_requested.is_none()
+            && self.heard_left > 0.
+            && !self.heard.is_empty())
+        .then_some(self.heard.as_str())
+    }
+    /// The box the mascot is drawn in.
+    pub fn sprite(&self) -> HitRect {
+        let [x, y] = self.tip();
+        HitRect {
+            x: x - SIZE * TIP[0],
+            y: y - SIZE * TIP[1],
+            width: SIZE,
+            height: SIZE,
+        }
+    }
+    /// Candidates start from the pill and screen. The mascot, input regions and the whole
+    /// action path only rule candidates out.
+    pub fn heard_rect(
+        &self,
+        pill: HitRect,
+        width: f32,
+        height: f32,
+        reply: Option<HitRect>,
+    ) -> Option<HitRect> {
+        let margin = 8.;
+        if width <= 0.
+            || height <= 0.
+            || width + 2. * margin > self.width
+            || height + 2. * margin > self.height
+        {
+            return None;
+        }
+        let mut target: Option<HitRect> = None;
+        for point in &self.control.points {
+            let [x, y] = self.pixels(point.map(|v| v as f32));
+            target = Some(target.map_or(
+                HitRect {
+                    x,
+                    y,
+                    width: 0.,
+                    height: 0.,
+                },
+                |r| HitRect {
+                    x: r.x.min(x),
+                    y: r.y.min(y),
+                    width: (r.x + r.width).max(x) - r.x.min(x),
+                    height: (r.y + r.height).max(y) - r.y.min(y),
+                },
+            ));
+        }
+        let grip = self
+            .input_regions(pill)
+            .grip
+            .map(|grip| grip.0.padded(margin));
+        let mascot = self.sprite();
+        let right = self.width - width - margin;
+        let bottom = self.height - height - margin;
+        let centered_x = pill.x + (pill.width - width) / 2.;
+        let centered_y = pill.y + (pill.height - height) / 2.;
+        [
+            [centered_x, pill.y - height - margin],
+            [centered_x, pill.y + pill.height + margin],
+            [pill.x - width - margin, centered_y],
+            [pill.x + pill.width + margin, centered_y],
+            [margin, margin],
+            [right, margin],
+            [margin, bottom],
+            [right, bottom],
+        ]
+        .into_iter()
+        .map(|[x, y]| HitRect {
+            x: x.clamp(margin, right).round(),
+            y: y.clamp(margin, bottom).round(),
+            width,
+            height,
+        })
+        .find(|r| {
+            !r.overlaps(pill.padded(margin))
+                && reply.is_none_or(|reply| !r.overlaps(reply.padded(margin)))
+                && grip.is_none_or(|grip| !r.overlaps(grip))
+                && !r.overlaps(mascot)
+                && target.is_none_or(|target| !r.overlaps(target.padded(24.)))
+        })
+    }
+    /// Capture frames freeze; the first transcript frame only needs an ordered commit.
+    pub fn frame_requested(&self) -> Option<(u64, u64)> {
+        self.freeze_requested.or_else(|| {
+            (!self.control.active
+                && self.control.phase == "thinking"
+                && !self.control.heard.is_empty()
+                && (!self.show_heard || self.heard().is_some()))
+            .then_some((self.control.seq, self.control.seq))
+        })
     }
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1) as f32;
@@ -349,7 +498,10 @@ impl HudState {
     }
     /// Time in seconds until the next timer event when no frame callbacks are needed.
     pub fn next_wakeup(&self) -> Option<f32> {
-        if !self.shown() || self.still() {
+        if !self.shown() || self.freeze_requested.is_some() {
+            return None;
+        }
+        let ordinary = if self.still() {
             None
         } else if self.menu_open() {
             Some(self.menu)
@@ -359,6 +511,11 @@ impl HudState {
             Some(self.dismiss)
         } else {
             None
+        };
+        let heard = (self.show_heard && self.heard_left > 0.).then_some(self.heard_left);
+        match (ordinary, heard) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
     fn pixels(&self, [u, v]: Point) -> Point {
@@ -500,10 +657,14 @@ impl HudState {
         self.connected = false;
         self.control = ControlState::idle(0);
         self.freeze_requested = None;
+        self.clear_heard();
         self.settle(self.rest);
         self.tick(0.)
     }
     pub fn set_listening(&mut self, value: bool) {
+        if value && !self.listening {
+            self.clear_heard();
+        }
         self.listening = value;
         self.tick(0.)
     }
@@ -511,10 +672,20 @@ impl HudState {
         if self.connected && event.seq == self.control.seq {
             return;
         }
+        let new_heard = !event.heard.is_empty() && event.heard != self.control.heard;
+        if event.phase == "listening"
+            || event.heard.is_empty()
+                && (event.active || matches!(event.phase.as_str(), "thinking" | "transcribing"))
+        {
+            self.clear_heard();
+        }
         self.connected = true;
         self.freeze_requested =
             (event.freeze_epoch != 0).then_some((event.freeze_epoch, event.seq));
         self.control = event;
+        if self.show_heard && new_heard && self.control.phase != "listening" {
+            self.remember_heard();
+        }
         if self.finished() {
             self.dismiss = 5.5;
             self.fly(self.rest, None, false)
@@ -565,6 +736,10 @@ impl HudState {
     }
     pub fn tick(&mut self, dt: f32) {
         let dt = dt.max(0.);
+        // Captures omit the transcript entirely. Pause its reading allowance while hidden.
+        if self.freeze_requested.is_none() {
+            self.heard_left = (self.heard_left - dt).max(0.);
+        }
         if self.freeze_requested.is_some() {
             self.flight = None;
             self.trail.clear()
@@ -716,6 +891,176 @@ mod tests {
         }
     }
     #[test]
+    fn heard_arrives_before_actions_and_expires_without_animation() {
+        let mut h = hud();
+        h.reduced_motion = true;
+        h.show_heard = true;
+        h.update(ControlState {
+            heard: "open downloads".into(),
+            active: false,
+            ..event(1, "thinking", "")
+        });
+        assert_eq!(h.heard(), Some("open downloads"));
+        assert!(!h.controlling() && h.control.points.is_empty());
+        assert!(h.input_regions(h.pill(70.)).stop.is_some());
+        assert_eq!(h.frame_requested(), Some((1, 1)));
+        assert_eq!(h.freeze_requested, None);
+        assert!(!h.needs_redraw());
+        assert_eq!(h.next_wakeup(), Some(6.));
+        h.tick(2.);
+        h.update(ControlState {
+            heard: "open downloads".into(),
+            ..event(2, "acting", "Type")
+        });
+        assert_eq!(h.next_wakeup(), Some(4.));
+        h.tick(4.);
+        assert_eq!(h.heard(), None);
+        assert_eq!(h.next_wakeup(), None);
+        h.update(ControlState {
+            heard: "open downloads".into(),
+            ..event(3, "thinking", "")
+        });
+        assert_eq!(
+            h.heard(),
+            None,
+            "Repeated control events must not restart the timer"
+        );
+    }
+
+    #[test]
+    fn new_recording_replaces_heard_and_typed_goals_never_show_it() {
+        let mut h = hud();
+        h.show_heard = true;
+        h.update(ControlState {
+            heard: "first command".into(),
+            ..event(1, "thinking", "")
+        });
+        assert!(h.heard().is_some());
+        h.update(event(2, "listening", ""));
+        assert_eq!(h.heard(), None);
+        h.update(ControlState {
+            heard: "second command".into(),
+            ..event(3, "thinking", "")
+        });
+        assert_eq!(h.heard(), Some("second command"));
+        h.set_listening(true);
+        assert_eq!(h.heard(), None);
+        h.set_listening(false);
+        h.update(ControlState {
+            heard: "third command".into(),
+            ..event(4, "thinking", "")
+        });
+        h.update(event(5, "thinking", ""));
+        assert_eq!(
+            h.heard(),
+            None,
+            "A typed goal must clear the previous voice command"
+        );
+        assert_eq!(h.frame_requested(), None);
+        h.update(event(6, "acting", "Click"));
+        assert_eq!(h.heard(), None);
+        h.update(ControlState {
+            heard: "third command".into(),
+            ..event(7, "thinking", "")
+        });
+        h.disconnect();
+        assert_eq!(h.heard(), None);
+    }
+
+    #[test]
+    fn heard_is_opt_in_and_freezes_pause_its_reading_allowance() {
+        let mut h = hud();
+        h.reduced_motion = true;
+        let spoken = ControlState {
+            heard: "a".repeat(120),
+            ..event(1, "thinking", "")
+        };
+        h.update(spoken.clone());
+        assert_eq!(h.heard(), None);
+        assert_eq!(h.next_wakeup(), None);
+        h.show_heard = true;
+        h.update(event(2, "listening", ""));
+        h.update(ControlState { seq: 3, ..spoken });
+        let reading = h.next_wakeup().unwrap();
+        assert!((reading - 13.8).abs() < 0.001);
+        h.tick(1.);
+        h.update(ControlState {
+            seq: 4,
+            freeze_epoch: 4,
+            ..h.control.clone()
+        });
+        assert_eq!(h.heard(), None);
+        assert_eq!(h.next_wakeup(), None);
+        h.tick(40.);
+        h.update(ControlState {
+            seq: 5,
+            freeze_epoch: 0,
+            ..h.control.clone()
+        });
+        assert!(h.heard().is_some());
+        assert!((h.next_wakeup().unwrap() - (reading - 1.)).abs() < 0.001);
+        h.tick(reading);
+        assert_eq!(h.heard(), None);
+    }
+
+    #[test]
+    fn heard_layout_avoids_widgets_and_the_entire_drag_path() {
+        for [width, height] in [[1366, 768], [800, 600]] {
+            let mut h = HudState::new(width, height);
+            h.update(ControlState::idle(1));
+            let (w, hgt) = (width as f32, height as f32);
+            for [x, y] in [
+                [8., 8.],
+                [w / 2., 8.],
+                [w - 8., 8.],
+                [8., hgt / 2.],
+                [w - 8., hgt / 2.],
+                [8., hgt - 8.],
+                [w / 2., hgt - 8.],
+                [w - 8., hgt - 8.],
+            ] {
+                // A drag changes home; the layout must use the new pill, not the old anchor.
+                h.settle([500., 500.]);
+                assert!(h.begin_drag(w / 2., hgt / 2.));
+                h.drag_to(x, y);
+                h.end_drag();
+                let pill = h.pill(110.);
+                let reply = HitRect {
+                    x: (w - 300.) / 2.,
+                    y: (hgt - 120.) / 2.,
+                    width: 300.,
+                    height: 120.,
+                };
+                let bubble = h.heard_rect(pill, 260., 116., Some(reply)).unwrap();
+                assert!(bubble.x >= 0. && bubble.y >= 0.);
+                assert!(bubble.x + bubble.width <= w && bubble.y + bubble.height <= hgt);
+                assert!(!bubble.overlaps(pill) && !bubble.overlaps(reply));
+                h.control.points = vec![
+                    [
+                        (bubble.x * 1000. / w) as u32,
+                        (bubble.y * 1000. / hgt) as u32,
+                    ],
+                    [
+                        ((bubble.x + bubble.width) * 1000. / w) as u32,
+                        ((bubble.y + bubble.height) * 1000. / hgt) as u32,
+                    ],
+                ];
+                if let Some(moved) = h.heard_rect(pill, 260., 116., Some(reply)) {
+                    assert!(!moved.overlaps(bubble), "Must leave the drag path clear");
+                }
+                h.control.points.clear();
+            }
+            let screen = HitRect {
+                x: 0.,
+                y: 0.,
+                width: w,
+                height: hgt,
+            };
+            assert!(h.heard_rect(screen, 260., 116., None).is_none());
+        }
+    }
+
+    #[test]
     fn idle_timer_and_reduced_motion() {
         let mut h = hud();
         assert!(h.needs_redraw());
@@ -822,6 +1167,7 @@ mod tests {
             ..event(2, "observing", "")
         });
         assert_eq!(h.freeze_requested, Some((12, 2)));
+        assert_eq!(h.frame_requested(), Some((12, 2)));
         assert_eq!(h.tip(), [300., 500.]);
         assert!(!h.needs_redraw());
         assert!(h.still());
