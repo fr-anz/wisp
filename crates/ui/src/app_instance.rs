@@ -85,8 +85,9 @@ mod tests {
         let seen = calls.clone();
         let first = Instance::acquire(dir.path())?.unwrap();
         let first = first.listen(move |mut caller| {
-            // Drop the first request, as an exiting app would.
-            if seen.fetch_add(1, SeqCst) > 0 {
+            // Answer only the second request. The first and any after `first` is dropped
+            // get no reply, as from an exiting app.
+            if seen.fetch_add(1, SeqCst) == 1 {
                 caller.write_all(&[1]).unwrap();
             }
         })?;
