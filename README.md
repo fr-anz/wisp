@@ -15,7 +15,7 @@ Wisp ships as a **single pure-Rust executable**. It provides settings (`wisp` or
 The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. Ask Wisp to move himself and he stays there, remembering the spot just like after a drag. It shows microphone activity, pointer movement, clicks, drags and replies. It flies to each target and back home in at most 450 ms, and Wisp clicks when it lands. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**; when idle, right-click the mascot for **Close mascot**.
 
 > [!WARNING]
-> **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata and accessibility data to your provider. Close private content, silence notifications and supervise the task.
+> **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata, accessibility data and a bounded list of installed app IDs and names to your provider. Close private content, silence notifications and supervise the task.
 >
 > Wisp blocks known password managers on the active workspace and visible password fields it detects through AT-SPI. If the AT-SPI worker fails, Wisp stops desktop control. Run `wisp doctor` to check access to the accessibility bus. Detection can miss secrets. **Stop** cancels pending work and releases a held drag, but cannot undo delivered input or recall sent images.
 
@@ -58,18 +58,20 @@ Launch **Wisp** from the desktop launcher after installation, or run `wisp` or `
 - **Voice & Audio** selects the microphone, local recognizer and spoken feedback. Turn on **Show what Wisp heard** to see each local voice command in its own bubble before Wisp acts, so you can press **Stop** if it misheard. The bubble stays for 6 to 14 seconds, depending on length, and hides for a moment while Wisp takes a screenshot. It is off by default and does not cover Gemini Live.
 - **Shortcuts & System** provides Niri bindings to copy and an option to start the daemon at login via the installed user service.
 
+If an older daemon is still running after an update, the app offers **Restart**. Restarting stops any running task and may require signing in to ChatGPT again. If you started the daemon in a terminal, stop it there first, then start it again from the app.
+
 **Test Connection** checks the model catalog without sending screenshots. **Save & Apply** reloads the provider and cancels active work. Wisp’s pure-Rust Secret Service client stores API keys in GNOME Keyring or another compatible keyring over D-Bus.
 
 ### Choose a vision provider from the CLI
 
-**Sign in with ChatGPT.** With no provider file, Wisp uses OpenAI’s [open-source OAuth flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Install `xdg-utils` and grant plan access in your browser. No API key is required. Tokens stay in daemon memory, so sign in again after a restart.
+**Sign in with ChatGPT.** With no provider file, Wisp uses OpenAI’s [open-source OAuth flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Install `xdg-utils` and grant plan access in your browser. No API key is required. Wisp saves the refresh token, client ID, account subject and plan-use consent in your system Secret Service keyring (for example GNOME Keyring), so sign-in survives daemon restarts and reboots. Access tokens stay in daemon memory; no tokens are written to files. Without a working keyring, sign-in remains session only, as shown in the login result and `wisp status`.
 
 ```sh
 wisp login --consent
 wisp model
 ```
 
-Use `wisp model SLUG` to select a listed model and `wisp logout` to sign out. Wisp remembers the model after a restart. Until you choose one, it uses the first model OpenAI lists for your account.
+Use `wisp model SLUG` to select a listed model and `wisp logout` to delete the saved sign-in before attempting remote revocation, even when offline. If deletion fails, Wisp reports that the token may still be stored; unlock the keyring and retry. You can also remove the **Wisp ChatGPT sign-in** item (`application=wisp`, `session=chatgpt`) in your keyring manager after stopping the daemon, so an active session cannot save it again. Wisp remembers the model after a restart. Until you choose one, it uses the first model OpenAI lists for your account.
 
 **OpenAI-compatible vision endpoint.** Set the full Chat Completions URL and model in `~/.config/wisp/provider.toml`, enable vision and run `wisp reload-provider`. See [provider configuration](docs/providers.md) for a local example, protocol requirements and key storage.
 

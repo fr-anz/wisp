@@ -323,7 +323,12 @@ async fn inspect<T: AccessibilitySource>(
     let mut stack = vec![frame.clone()];
     let mut outer = None;
     while let Some(node) = stack.pop() {
-        let (role, states) = tokio::try_join!(source.role(&node), source.states(&node))?;
+        let (role, states, children) = tokio::join!(
+            source.role(&node),
+            source.states(&node),
+            source.children(&node, budget)
+        );
+        let (role, states) = (role?, states?);
         if states.contains(State::Showing) {
             if role == Role::PasswordText {
                 return Err(Failure::Sensitive);
@@ -365,7 +370,7 @@ async fn inspect<T: AccessibilitySource>(
                 }
             }
         }
-        let children = source.children(&node, budget).await?;
+        let children = children?;
         budget = budget.checked_sub(children.len()).ok_or(Failure::Budget)?;
         stack.extend(children);
     }

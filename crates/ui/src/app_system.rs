@@ -95,10 +95,10 @@ pub fn daemon(restart: bool) -> Result<String> {
 
 /// Opening the app brings Wisp up: the daemon if nothing answers, and the mascot, which hides without it.
 pub fn open() -> Result<()> {
-    let daemon = if crate::app_backend::status().is_ok() {
-        Ok(())
-    } else {
-        daemon(false).map(drop)
+    let daemon = match crate::app_backend::status() {
+        Ok(_) => Ok(()),
+        Err(e) if e.downcast_ref::<wisp_protocol::BuildMismatch>().is_some() => Ok(()),
+        Err(_) => daemon(false).map(drop),
     };
     hud(false)?;
     daemon
