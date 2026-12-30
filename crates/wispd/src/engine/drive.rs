@@ -988,7 +988,18 @@ impl Engine {
                     break;
                 }
                 executed += 1;
-                indicator.update("acting", executed as u32, Some(&step));
+                if !self
+                    .wait_for_pointer_arrival(
+                        epoch,
+                        || indicator.update("acting", executed as u32, Some(&step)),
+                        || initial.recheck(&self.atspi),
+                    )
+                    .await?
+                {
+                    executed -= 1;
+                    ok = false;
+                    break;
+                }
                 self.dispatch_step(
                     &step,
                     epoch,
@@ -1257,15 +1268,32 @@ impl Engine {
             let acting = Instant::now();
             progress.attempt(&step)?;
             let target = current.scene.id();
-            indicator.update(
-                if step == Step::Wait {
-                    "waiting"
-                } else {
-                    "acting"
-                },
-                number,
-                Some(&step),
-            );
+            if !self
+                .wait_for_pointer_arrival(
+                    epoch,
+                    || {
+                        indicator.update(
+                            if step == Step::Wait {
+                                "waiting"
+                            } else {
+                                "acting"
+                            },
+                            number,
+                            Some(&step),
+                        )
+                    },
+                    || current.scene.recheck(&self.atspi),
+                )
+                .await?
+            {
+                *had_error = true;
+                progress.record(raw, "rejected", "Reassess the changed workspace")?;
+                self.freeze_hud_for_capture(epoch, number).await?;
+                let start = Instant::now();
+                *current = Observation::read(stream, &self.atspi).await?;
+                timing.observe_ms += start.elapsed().as_millis();
+                break;
+            }
             self.dispatch_step(
                 &step,
                 epoch,

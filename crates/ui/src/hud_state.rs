@@ -120,39 +120,77 @@ pub fn save_position(path: &Path, [x, y]: Point) -> io::Result<()> {
     let [x, y] = [x, y].map(|value| (f64::from(value) * 10.).round() / 10.);
     writeln!(file, "{x:.1} {y:.1}")
 }
+fn bezier<const N: usize>(p: [[f32; N]; 4], t: f32) -> [f32; N] {
+    let a = 1. - t;
+    std::array::from_fn(|i| {
+        a.powi(3) * p[0][i]
+            + 3. * a * a * t * p[1][i]
+            + 3. * a * t * t * p[2][i]
+            + t.powi(3) * p[3][i]
+    })
+}
+fn tangent<const N: usize>(p: [[f32; N]; 4], t: f32) -> [f32; N] {
+    let a = 1. - t;
+    std::array::from_fn(|i| {
+        3. * a * a * (p[1][i] - p[0][i])
+            + 6. * a * t * (p[2][i] - p[1][i])
+            + 3. * t * t * (p[3][i] - p[2][i])
+    })
+}
 #[derive(Clone, Copy)]
 struct Flight {
-    start: Point,
+    /// Normalized fingertip path; all channels share the same cubic weights.
+    path: [Point; 4],
+    tips: [Point; 4],
+    bounds: [[f32; 4]; 4],
     target: Point,
     end: Option<Point>,
-    from_tip: Point,
-    to_tip: Point,
+    duration: f32,
+    /// Clock slope at departure. Shortening P1 while increasing this preserves velocity
+    /// when a retarget close to an edge needs a tighter control polygon. Zero from rest.
+    rate: f32,
     press: bool,
     twice: bool,
     right: bool,
     elapsed: f32,
 }
 impl Flight {
+    fn timing(self) -> (f32, f32) {
+        if self.duration == 0. || self.elapsed >= self.duration {
+            return (1., 0.);
+        }
+        let t = (self.elapsed / self.duration).max(0.);
+        let a = 1. - t;
+        if self.rate == 0. {
+            // From rest: slow start, fast middle, soft landing.
+            return (t * t * (3. - 2. * t), 6. * t * a / self.duration);
+        }
+        let decay = ((2. - self.rate) * t).exp();
+        (
+            (1. - a * a * decay).clamp(0., 1.),
+            a * decay * (2. + (self.rate - 2.) * a) / self.duration,
+        )
+    }
     fn gliding(self) -> bool {
-        self.elapsed < if self.end.is_some() { 0.565 } else { 0.180 }
+        self.elapsed < self.duration + if self.end.is_some() { 0.130 } else { 0. }
     }
     fn tapping(self) -> bool {
-        self.press && (0.180..0.580).contains(&self.elapsed)
+        self.press && (0. ..0.400).contains(&(self.elapsed - self.duration))
     }
     fn drag(self) -> f32 {
-        ((self.elapsed - 0.245) / 0.320).clamp(0., 1.)
+        ((self.elapsed - self.duration - 0.030) / 0.100).clamp(0., 1.)
     }
     fn strike(self) -> f32 {
         if !self.tapping() {
             return 0.;
         }
-        let t = self.elapsed - 0.180;
+        let age = self.elapsed - self.duration;
         let (t, rise, fall) = if self.twice {
-            (t % 0.140, 0.045, 0.095)
+            (age % 0.065, 0.020, 0.045)
         } else {
-            (t, 0.070, 0.210)
+            (age, 0.070, 0.210)
         };
-        if self.twice && self.elapsed >= 0.460 {
+        if self.twice && age >= 0.130 {
             0.
         } else if t < rise {
             t / rise
@@ -202,7 +240,20 @@ pub struct HudState {
 }
 impl HudState {
     pub fn new(width: u32, height: u32) -> Self {
-        let rest = [920., 905.];
+        let width = width.max(1) as f32;
+        let height = height.max(1) as f32;
+        let tip = Side::BottomRight.tip();
+        let bounds = Side::BottomRight.bounds();
+        let rest = if width > 1. && height > 1. {
+            [
+                (width * 0.920).min((width - SIZE * (bounds[2] - tip[0])).max(0.)) * 1000. / width,
+                (height * 0.905).min((height - SIZE * (bounds[3] - tip[1])).max(0.)) * 1000.
+                    / height,
+            ]
+        } else {
+            // Wayland has not configured an output yet; retain normalized saved homes.
+            [920., 905.]
+        };
         Self {
             avatar: Avatar::default(),
             control: ControlState::idle(0),
@@ -216,8 +267,8 @@ impl HudState {
             heard: String::new(),
             heard_left: 0.,
             freeze_requested: None,
-            width: width.max(1) as f32,
-            height: height.max(1) as f32,
+            width,
+            height,
             rest,
             position: rest,
             side: Side::BottomRight,
@@ -365,19 +416,25 @@ impl HudState {
                 && target.is_none_or(|target| !r.overlaps(target.padded(24.)))
         })
     }
-    /// Capture frames freeze; the first transcript frame only needs an ordered commit.
+    /// Captures pause; transcript and pointer-arrival barriers need an ordered commit.
     pub fn frame_requested(&self) -> Option<(u64, u64)> {
         self.freeze_requested.or_else(|| {
-            (!self.control.active
+            let arrived = self.control.phase == "acting"
+                && !self.control.points.is_empty()
+                && self.flight.is_none_or(|f| f.elapsed >= f.duration);
+            let heard = !self.control.active
                 && self.control.phase == "thinking"
                 && !self.control.heard.is_empty()
-                && (!self.show_heard || self.heard().is_some()))
-            .then_some((self.control.seq, self.control.seq))
+                && (!self.show_heard || self.heard().is_some());
+            (arrived || heard).then_some((self.control.seq, self.control.seq))
         })
     }
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1) as f32;
         self.height = height.max(1) as f32;
+        if self.flight.is_none() && self.position == self.rest {
+            self.settle(self.rest);
+        }
         self.trail.clear()
     }
     pub fn shown(&self) -> bool {
@@ -519,25 +576,26 @@ impl HudState {
         [x * 1000. / self.width, y * 1000. / self.height]
     }
     fn travel(&self, f: Flight) -> f32 {
-        if self.reduced_motion {
-            1.
-        } else {
-            1. - (1. - f.elapsed / 0.18).max(0.).powi(3)
-        }
+        f.timing().0
     }
     fn location(&self, f: Flight) -> Point {
-        let travel = self.travel(f);
+        let point = bezier(f.path, self.travel(f));
         let end = f.end.unwrap_or(f.target);
-        let mut point = self.pixels(std::array::from_fn(|i| {
-            f.start[i] + (f.target[i] - f.start[i]) * travel + (end[i] - f.target[i]) * f.drag()
-        }));
-        point[1] -= 4.
-            * travel
-            * (1. - travel)
-            * 48_f32
-                .min((f.target[0] - f.start[0]).abs() / 10.)
-                .min(point[1]);
-        point
+        self.pixels(std::array::from_fn(|i| {
+            point[i] + (end[i] - f.target[i]) * f.drag()
+        }))
+    }
+    fn velocity(&self, f: Flight) -> Point {
+        let (t, speed) = f.timing();
+        let mut velocity = tangent(f.path, t).map(|v| v * speed);
+        if let Some(end) = f.end
+            && (0.030..0.130).contains(&(f.elapsed - f.duration))
+        {
+            for (i, value) in velocity.iter_mut().enumerate() {
+                *value += (end[i] - f.target[i]) / 0.100;
+            }
+        }
+        velocity
     }
     pub fn tip(&self) -> Point {
         self.flight
@@ -551,11 +609,7 @@ impl HudState {
         let Some(f) = self.flight else {
             return self.side.tip();
         };
-        let t = self.travel(f);
-        [
-            f.from_tip[0] + (f.to_tip[0] - f.from_tip[0]) * t,
-            f.from_tip[1] + (f.to_tip[1] - f.from_tip[1]) * t,
-        ]
+        bezier(f.tips, self.travel(f))
     }
     /// Bounding rectangle in logical pixels where the mascot sprite is drawn.
     pub fn sprite(&self) -> HitRect {
@@ -570,11 +624,12 @@ impl HudState {
     }
     pub fn arrow(&self) -> Option<[Point; 2]> {
         let f = self.flight?;
-        (f.gliding() && f.elapsed >= 0.18).then_some([self.pixels(f.target), self.pixels(f.end?)])
+        (f.gliding() && f.elapsed >= f.duration)
+            .then_some([self.pixels(f.target), self.pixels(f.end?)])
     }
     pub fn ripple(&self) -> Option<(Point, f32, f32)> {
         let f = self.flight.filter(|f| f.tapping())?;
-        let opacity = 1. - (f.elapsed - 0.18) / 0.4;
+        let opacity = 1. - (f.elapsed - f.duration) / 0.4;
         Some((self.pixels(f.target), 1. - 0.85 * opacity.powi(3), opacity))
     }
     fn heading(&self) -> Direction {
@@ -582,16 +637,17 @@ impl HudState {
         let Some(f) = self.flight.filter(|f| f.gliding()) else {
             return Rest;
         };
-        let (a, b) = if f.elapsed < 0.18 {
-            // Bank into the target facing during the final approach so arrival and click face it.
-            if f.elapsed >= 0.09 {
-                return Rest;
-            }
-            (f.start, f.target)
+        // Face the actual tangent when redirected, then bank into the pointing pose.
+        if f.elapsed < f.duration && f.elapsed >= f.duration * 0.75 {
+            return Rest;
+        }
+        let velocity = self.velocity(f);
+        let direction = if velocity == [0.; 2] && f.elapsed < f.duration {
+            [f.target[0] - f.path[0][0], f.target[1] - f.path[0][1]]
         } else {
-            (f.target, f.end.unwrap_or(f.target))
+            velocity
         };
-        let [x, y] = self.pixels([b[0] - a[0], b[1] - a[1]]);
+        let [x, y] = self.pixels(direction);
         if self.reduced_motion || x.hypot(y) < 24. {
             return Rest;
         }
@@ -605,7 +661,7 @@ impl HudState {
         }
         if let Some(f) = self.flight {
             if f.gliding() {
-                return if f.end.is_some() && f.drag() > 0. {
+                return if f.end.is_some() && f.elapsed >= f.duration {
                     Drag
                 } else {
                     Fly
@@ -713,25 +769,112 @@ impl HudState {
         let start = self.normalized(self.tip());
         let from_tip = self.tip_uv();
         let to_tip = to_side.tip();
+        let (velocity, tip_velocity, from_bounds, bounds_velocity) =
+            self.flight
+                .map_or(([0.; 2], [0.; 2], self.side.bounds(), [0.; 4]), |f| {
+                    let (t, speed) = f.timing();
+                    (
+                        self.velocity(f),
+                        tangent(f.tips, t).map(|v| v * speed),
+                        bezier(f.bounds, t),
+                        tangent(f.bounds, t).map(|v| v * speed),
+                    )
+                });
+        let distance = self.pixels([target[0] - start[0], target[1] - start[1]]);
+        let duration = if self.reduced_motion
+            || distance[0].hypot(distance[1]) < 0.5
+                && self.pixels(velocity)[0].hypot(self.pixels(velocity)[1]) < 1.
+                && from_tip == to_tip
+        {
+            0.
+        } else {
+            // 160 ms minimum, saturating at 700 ms by 80% of the screen diagonal.
+            0.160
+                + 0.540
+                    * (distance[0].hypot(distance[1]) / (0.8 * self.width.hypot(self.height)))
+                        .min(1.)
+                        .sqrt()
+        };
+        let to_bounds = to_side.bounds();
+        let start_px = self.pixels(start);
+        let velocity_px = self.pixels(velocity);
+        // Each body edge is affine in fingertip, tip offset and silhouette bound.
+        // Limit the shared tangent handle, never an individual velocity component.
+        let mut handle = duration / 3.;
+        for i in 0..4 {
+            let axis = i % 2;
+            let sign = if i < 2 { -1. } else { 1. };
+            let edge = start_px[axis] + SIZE * (from_bounds[i] - from_tip[axis]);
+            let speed = velocity_px[axis] + SIZE * (bounds_velocity[i] - tip_velocity[axis]);
+            let limit = if i < 2 {
+                if axis == 1 { -6.5 } else { 0. }
+            } else if axis == 0 {
+                self.width
+            } else {
+                self.height
+            };
+            if sign * speed > 0. {
+                handle = handle.min(((limit - edge) / speed).max(0.));
+            }
+        }
+        for axis in 0..2 {
+            let speed = velocity_px[axis];
+            if speed != 0. {
+                let limit = if speed < 0. {
+                    0.
+                } else if axis == 0 {
+                    self.width
+                } else {
+                    self.height
+                };
+                handle = handle.min(((limit - start_px[axis]) / speed).max(0.));
+            }
+        }
+        // A positive handle keeps both the position and the velocity continuous.
+        let resting = velocity == [0.; 2] && tip_velocity == [0.; 2] && bounds_velocity == [0.; 4];
+        let rate = if duration == 0. || resting {
+            0.
+        } else {
+            duration / (3. * handle.max(0.000_001))
+        };
+        let control1 = std::array::from_fn(|i| start[i] + velocity[i] * handle);
+        let tip1 = std::array::from_fn(|i| from_tip[i] + tip_velocity[i] * handle);
+        let bounds1 = std::array::from_fn(|i| from_bounds[i] + bounds_velocity[i] * handle);
         self.side = to_side;
         self.flight = Some(Flight {
-            start,
+            path: [start, control1, target, target],
+            tips: [from_tip, tip1, to_tip, to_tip],
+            bounds: [from_bounds, bounds1, to_bounds, to_bounds],
             target,
             end,
-            from_tip,
-            to_tip,
+            duration,
+            rate,
             press,
             twice: self.action() == "Double-click",
             right: self.action() == "Right-click",
             elapsed: 0.,
         });
+        // Avoid constructing a stationary home flight, but retain arrival-relative gestures.
+        if duration == 0. && !press && end.is_none() {
+            self.flight = None;
+        }
         self.position = end.unwrap_or(target);
         self.trail.clear();
-        if !self.reduced_motion {
+        if !self.reduced_motion && duration > 0. {
             self.trail.push(self.tip())
         }
     }
     pub fn settle(&mut self, rest: Point) {
+        let tip = Side::BottomRight.tip();
+        let bounds = Side::BottomRight.bounds();
+        let mut rest = self.pixels(rest);
+        if self.width > 1. && self.height > 1. {
+            for (i, value) in rest.iter_mut().enumerate() {
+                let edge = if i == 0 { self.width } else { self.height };
+                *value = value.clamp(0., (edge - SIZE * (bounds[i + 2] - tip[i])).max(0.));
+            }
+        }
+        let rest = self.normalized(rest);
         self.rest = rest;
         self.position = rest;
         self.side = Side::BottomRight;
@@ -749,6 +892,9 @@ impl HudState {
     pub fn set_listening(&mut self, value: bool) {
         if value && !self.listening {
             self.clear_heard();
+            if self.position != self.rest {
+                self.fly(self.rest, None, false, Side::BottomRight);
+            }
         }
         self.listening = value;
         self.tick(0.)
@@ -780,10 +926,10 @@ impl HudState {
             let end = self.control.points.get(1).copied().map(point);
             let side = self.choose_side(target, end);
             self.fly(target, end, self.action() != "Move", side)
-        } else if self.control.phase == "idle" && self.position != self.rest {
+        } else if matches!(self.control.phase.as_str(), "idle" | "listening")
+            && self.position != self.rest
+        {
             self.fly(self.rest, None, false, Side::BottomRight)
-        } else if self.control.phase == "listening" {
-            self.settle(self.rest)
         }
         self.tick(0.);
     }
@@ -825,8 +971,9 @@ impl HudState {
             self.heard_left = (self.heard_left - dt).max(0.);
         }
         if self.freeze_requested.is_some() {
-            self.flight = None;
-            self.trail.clear()
+            // Pause the exact rendered pose and path, including a return home. A capture
+            // must neither snap to the destination nor advance between compared frames.
+            return;
         }
         if !self.grip_ready() {
             self.end_drag();
@@ -975,6 +1122,273 @@ mod tests {
             ..ControlState::idle(seq)
         }
     }
+    #[test]
+    fn flight_duration_scales_and_starts_and_stops_at_rest() {
+        let mut h = hud();
+        h.settle([100., 500.]);
+        let mut previous = 0.;
+        for x in [101., 120., 300., 600., 1000.] {
+            h.flight = None;
+            h.position = h.rest;
+            h.fly([x, 500.], None, false, Side::BottomLeft);
+            let f = h.flight.unwrap();
+            assert!((0.160..=0.700).contains(&f.duration));
+            assert!(f.duration >= previous);
+            previous = f.duration;
+            assert_eq!(h.velocity(f), [0.; 2]);
+            let departing = Flight {
+                elapsed: 0.00001,
+                ..f
+            };
+            let arriving = Flight {
+                elapsed: f.duration - 0.00001,
+                ..f
+            };
+            assert!(
+                h.pixels(h.velocity(departing))[0].hypot(h.pixels(h.velocity(departing))[1]) < 5.
+            );
+            assert!(
+                h.pixels(h.velocity(arriving))[0].hypot(h.pixels(h.velocity(arriving))[1]) < 5.
+            );
+            let landed = Flight {
+                elapsed: f.duration,
+                ..f
+            };
+            assert_eq!(h.location(landed), h.pixels(f.target));
+            assert_eq!(h.velocity(landed), [0.; 2]);
+        }
+        h.settle([0., 0.]);
+        h.fly([1000., 1000.], None, false, Side::TopLeft);
+        assert!((h.flight.unwrap().duration - 0.700).abs() < 0.001);
+    }
+
+    #[test]
+    fn flight_is_straight_with_a_slow_start_fast_middle_and_soft_landing() {
+        let mut h = hud();
+        h.settle([100., 200.]);
+        let start = h.tip();
+        h.fly([900., 800.], None, false, Side::BottomRight);
+        let f = h.flight.unwrap();
+        let end = h.pixels(f.target);
+        let covered = |part: f32| {
+            let point = h.location(Flight {
+                elapsed: f.duration * part,
+                ..f
+            });
+            let [x, y] = std::array::from_fn(|i| (point[i] - start[i]) / (end[i] - start[i]));
+            assert!((x - y).abs() < 0.001, "left the straight line: {x} {y}");
+            x
+        };
+        assert!(covered(0.25) < 0.08);
+        assert!((covered(0.5) - 0.5).abs() < 0.01);
+        assert!(covered(0.75) > 0.92);
+    }
+
+    #[test]
+    fn retarget_preserves_fingertip_sprite_and_velocity() {
+        let mut h = hud();
+        h.settle([100., 500.]);
+        h.fly([900., 200.], None, false, Side::BottomLeft);
+        h.tick(h.flight.unwrap().duration * 0.4);
+        let point = h.tip();
+        let sprite = h.sprite();
+        let speed = h.pixels(h.velocity(h.flight.unwrap()));
+        h.fly([200., 800.], None, false, Side::TopRight);
+        for (a, b) in h.tip().into_iter().zip(point) {
+            assert!((a - b).abs() < 0.001);
+        }
+        assert!((h.sprite().x - sprite.x).abs() < 0.001);
+        assert!((h.sprite().y - sprite.y).abs() < 0.001);
+        for (a, b) in h
+            .pixels(h.velocity(h.flight.unwrap()))
+            .into_iter()
+            .zip(speed)
+        {
+            assert!((a - b).abs() < 0.1, "{a} != {b}");
+        }
+        h.tick(0.0001);
+        let after = h.tip();
+        assert!((after[0] - point[0]) * speed[0] > 0.);
+        assert!((after[1] - point[1]) * speed[1] > 0.);
+    }
+
+    #[test]
+    fn grid_of_flights_and_retargets_stays_on_screen_and_lands_exactly() {
+        let grid = [0, 250, 500, 750, 1000];
+        for [width, height] in [[800, 600], [1366, 768]] {
+            let mut h = HudState::new(width, height);
+            h.reduced_motion = false;
+            h.update(ControlState::idle(0));
+            for &y in &grid {
+                for &x in &grid {
+                    let target = [x as f32, y as f32];
+                    for redirect in [false, true] {
+                        h.settle([if x < 500 { 900. } else { 100. }, 500.]);
+                        let side = h.choose_side(target, None);
+                        h.fly(target, None, false, side);
+                        if redirect {
+                            h.tick(h.flight.unwrap().duration * 0.45);
+                            let before = h.tip();
+                            let velocity = h.pixels(h.velocity(h.flight.unwrap()));
+                            let target = [1000. - target[0], 1000. - target[1]];
+                            let side = h.choose_side(target, None);
+                            h.fly(target, None, false, side);
+                            for (a, b) in h.tip().into_iter().zip(before) {
+                                assert!((a - b).abs() < 0.001);
+                            }
+                            for (a, b) in h
+                                .pixels(h.velocity(h.flight.unwrap()))
+                                .into_iter()
+                                .zip(velocity)
+                            {
+                                assert!((a - b).abs() < 0.1);
+                            }
+                        }
+                        let f = h.flight.unwrap();
+                        for frame in 0..=60 {
+                            let f = Flight {
+                                elapsed: f.duration * frame as f32 / 60.,
+                                ..f
+                            };
+                            let t = f.timing().0;
+                            let point = h.location(f);
+                            let tip = bezier(f.tips, t);
+                            let bounds = bezier(f.bounds, t);
+                            let edges: [f32; 4] = std::array::from_fn(|i| {
+                                point[i % 2] + SIZE * (bounds[i] - tip[i % 2])
+                            });
+                            assert!(edges[0] >= -0.01 && edges[2] <= h.width + 0.01, "{edges:?}");
+                            assert!(
+                                edges[1] >= -6.51 && edges[3] <= h.height + 0.01,
+                                "{edges:?}"
+                            );
+                            assert!(point[0] >= -0.01 && point[0] <= h.width + 0.01);
+                            assert!(point[1] >= -0.01 && point[1] <= h.height + 0.01);
+                        }
+                        h.tick(f.duration + 0.001);
+                        for (a, b) in h.tip().into_iter().zip(h.pixels(f.target)) {
+                            assert!((a - b).abs() < 0.01);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_fingertip_lands_within_one_pixel_from_each_side() {
+        let mut h = hud();
+        for target in [[0, 0], [1000, 0], [0, 1000], [1000, 1000], [500, 500]] {
+            let side = h.choose_side(target.map(|v| v as f32), None);
+            h.update(ControlState {
+                points: vec![target],
+                ..event(h.control.seq + 1, "acting", "Click")
+            });
+            assert_eq!(h.side, side);
+            let duration = h.flight.unwrap().duration;
+            let frames = (duration / 0.008).ceil().max(1.) as u32;
+            for _ in 0..frames {
+                h.tick(duration / frames as f32);
+            }
+            // Roundoff may leave the final sample just before the exact endpoint.
+            h.tick(0.00001);
+            let sprite = h.sprite();
+            let tip = h.avatar.uniforms(104).tip;
+            let [x, y] = h.pixels(target.map(|v| v as f32));
+            assert!((sprite.x + SIZE * tip[0] - x).hypot(sprite.y + SIZE * tip[1] - y) < 1.);
+            h.tick(0.401);
+        }
+    }
+
+    #[test]
+    fn home_and_listening_fly_but_settle_is_immediate() {
+        for listening in [false, true] {
+            let mut h = hud();
+            h.update(ControlState {
+                points: vec![[200, 300]],
+                ..event(1, "acting", "Move")
+            });
+            h.tick(1.);
+            let point = h.tip();
+            if listening {
+                h.set_listening(true);
+            } else {
+                h.update(ControlState::idle(2));
+            }
+            assert_eq!(h.tip(), point);
+            assert!(h.gliding());
+            h.tick(0.701);
+            assert_eq!(h.tip(), h.pixels(h.rest));
+            h.settle([500., 500.]);
+            assert_eq!(h.tip(), [500., 500.]);
+            assert!(h.flight.is_none());
+        }
+    }
+
+    #[test]
+    fn arrival_ack_reduced_motion_and_landed_idle_do_not_redraw() {
+        for reduced in [false, true] {
+            let mut h = hud();
+            h.reduced_motion = reduced;
+            h.fidgets = false;
+            h.update(ControlState {
+                points: vec![[200, 300]],
+                ..event(1, "acting", "Move")
+            });
+            if !reduced {
+                assert_eq!(h.frame_requested(), None);
+                h.tick(h.flight.unwrap().duration);
+            }
+            assert_eq!(h.tip(), [200., 300.]);
+            assert_eq!(h.frame_requested(), Some((1, 1)));
+            h.update(ControlState::idle(2));
+            h.tick(3.);
+            assert!(!h.needs_redraw());
+            assert_eq!(h.next_wakeup(), None);
+            let uniforms = h.avatar.uniforms(104);
+            h.tick(60.);
+            assert_eq!(uniforms, h.avatar.uniforms(104));
+        }
+    }
+
+    #[test]
+    fn freeze_midflight_and_home_keeps_identical_software_capture_frames() {
+        for home in [false, true] {
+            let mut h = HudState::new(320, 240);
+            h.reduced_motion = false;
+            h.update(ControlState {
+                points: vec![[200, 300]],
+                ..event(1, "acting", "Move")
+            });
+            if home {
+                h.tick(0.701);
+                h.update(ControlState::idle(2));
+            }
+            h.tick(0.050);
+            let point = h.tip();
+            let elapsed = h.flight.unwrap().elapsed;
+            let pose = h.avatar.uniforms(104);
+            h.update(ControlState {
+                freeze_epoch: 4,
+                ..event(4, "observing", "")
+            });
+            assert_eq!(h.tip(), point);
+            assert_eq!(h.avatar.uniforms(104), pose);
+            assert_eq!(h.frame_requested(), Some((4, 4)));
+            let mut renderer = crate::renderer::HudCompositor::software();
+            let before = renderer.render_to_argb8888(&h, 320, 240, 1.);
+            h.tick(30.);
+            assert_eq!(h.flight.unwrap().elapsed, elapsed);
+            assert_eq!(h.tip(), point);
+            assert_eq!(before, renderer.render_to_argb8888(&h, 320, 240, 1.));
+            assert!(!h.needs_redraw());
+            h.update(event(5, "thinking", ""));
+            assert_eq!(h.tip(), point);
+            h.tick(0.701);
+            assert!(!h.gliding());
+        }
+    }
+
     #[test]
     fn heard_arrives_before_actions_and_expires_without_animation() {
         let mut h = hud();
@@ -1239,7 +1653,7 @@ mod tests {
         assert!(h.needs_redraw());
     }
     #[test]
-    fn freeze_preempts_flight_and_waits_for_next_event() {
+    fn freeze_pauses_flight_and_waits_for_next_event() {
         let mut h = hud();
         h.update(ControlState {
             points: vec![[300, 500]],
@@ -1247,20 +1661,22 @@ mod tests {
         });
         h.tick(0.05);
         assert!(h.gliding());
+        let point = h.tip();
+        let frozen = h.avatar.uniforms(104);
         h.update(ControlState {
             freeze_epoch: 12,
             ..event(2, "observing", "")
         });
         assert_eq!(h.freeze_requested, Some((12, 2)));
         assert_eq!(h.frame_requested(), Some((12, 2)));
-        assert_eq!(h.tip(), [300., 500.]);
+        assert_eq!(h.tip(), point);
         assert!(!h.needs_redraw());
         assert!(h.still());
-        let frozen = h.avatar.uniforms(104);
-        assert_eq!(frozen.motion[2], 1.);
         h.tick(100.);
         assert_eq!(frozen, h.avatar.uniforms(104));
         h.update(event(3, "acting", "Type text"));
+        assert_eq!(h.tip(), point);
+        h.tick(1.);
         assert!(h.still());
         assert_eq!(h.freeze_requested, None);
         h.update(event(4, "observing", ""));
@@ -1338,21 +1754,23 @@ mod tests {
             ..event(1, "acting", "Drag")
         });
         assert_eq!(h.heading(), Direction::E);
-        h.tick(0.09);
-        assert_eq!(h.tip(), [800., 479.]);
-        h.tick(0.09);
-        assert_eq!(h.heading(), Direction::S);
+        let arrival = h.flight.unwrap().duration;
+        h.tick(arrival * 0.5);
+        assert!(h.tip()[0] > 100. && h.tip()[0] < 900.);
+        assert!(h.ripple().is_none());
+        h.tick(arrival * 0.5);
         assert!(h.ripple().is_some());
         assert!(h.arrow().is_some());
+        assert_eq!(h.frame_requested(), Some((1, 1)));
         h.update(event(2, "observing", ""));
         assert!(!h.still());
-        h.tick(0.065);
-        assert_eq!(h.trail.len(), 14);
-        assert_eq!(h.tip(), [900., 500.]);
-        h.tick(0.16);
+        h.tick(0.030);
+        assert!((h.tip()[0] - 900.).hypot(h.tip()[1] - 500.) < 0.01);
+        h.tick(0.050);
+        assert_eq!(h.heading(), Direction::S);
         assert_eq!(h.pose(), Pose::Drag);
         assert!((h.tip()[1] - 700.).abs() < 0.01);
-        h.tick(0.18);
+        h.tick(0.321);
         assert!(h.still());
         assert_eq!(h.tip(), [900., 900.]);
         assert!(h.trail.is_empty());
@@ -1365,11 +1783,12 @@ mod tests {
             ..event(1, "acting", "Double-click")
         });
         assert_eq!(h.activity(), "Double-clicking");
-        h.tick(0.225);
+        let arrival = h.flight.unwrap().duration;
+        h.tick(arrival + 0.020);
         assert!(h.motion().strike > 0.99);
-        h.tick(0.14);
+        h.tick(0.065);
         assert!(h.motion().strike > 0.99);
-        h.tick(0.1);
+        h.tick(0.060);
         assert_eq!(h.motion().strike, 0.);
         h.update(ControlState {
             level: 1.,
@@ -1394,7 +1813,7 @@ mod tests {
                         points: vec![[u, v]],
                         ..event(1, "acting", "Double-click")
                     });
-                    for _ in 0..16 {
+                    for _ in 0..40 {
                         h.tick(0.016);
                     }
                     let [tx, ty] = h.tip();
@@ -1538,7 +1957,7 @@ mod tests {
                 points: vec![pt],
                 ..event(1, "acting", "Click")
             });
-            for _ in 0..40 {
+            for _ in 0..50 {
                 normal.tick(0.016);
             }
 

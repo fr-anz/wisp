@@ -12,7 +12,7 @@ Say “Open Firefox and find the Rust book,” then “Jump to the chapter on ow
 
 Wisp ships as a **single pure-Rust executable**. It provides settings (`wisp` or `wisp app`), the background daemon (`wisp daemon`), the mascot HUD (`wisp hud`), voice and desktop commands, and isolated worker processes. It runs without GTK, Qt or Python.
 
-The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**; when idle, right-click the mascot for **Close mascot**.
+The built-in Rust HUD (`wisp hud`) is an animated mascot that points at what Wisp clicks. It waits in the bottom-right corner while the daemon runs, and you can drag it somewhere else. It shows microphone activity, pointer movement, clicks, drags and replies. It flies to each target and back home in at most 700 ms, and Wisp clicks when it lands. It never takes keyboard focus. While Wisp works, clicks pass through except on **Stop**; when idle, right-click the mascot for **Close mascot**.
 
 > [!WARNING]
 > **Experimental. Bind `wisp stop` before your first goal.** Wisp can send messages, submit forms and delete items immediately. Each step can send a full screenshot, your goal, recent history, window metadata, accessibility data and a bounded list of installed app IDs and names to your provider. Close private content, silence notifications and supervise the task.
