@@ -225,6 +225,32 @@ impl Step {
     }
 }
 
+/// Some window could not be read in full, often because an app was busy or a dialog closed.
+#[derive(Debug)]
+struct Incomplete;
+impl std::fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AT-SPI password-field check incomplete")
+    }
+}
+impl std::error::Error for Incomplete {}
+
+/// Repeats `read` from the start while it is incomplete. Any other result ends it at once, and
+/// a check that never completes is still an error, so input never follows a partial one.
+async fn until_complete<T, F: Future<Output = Result<T>>>(
+    mut read: impl FnMut() -> F,
+) -> Result<T> {
+    for _ in 0..3 {
+        match read().await {
+            Err(error) if error.is::<Incomplete>() => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            result => return result,
+        }
+    }
+    read().await
+}
+
 #[derive(Default, Deserialize, PartialEq)]
 struct Access {
     accessible: bool,
@@ -246,13 +272,11 @@ impl Access {
     const FAILED: &'static str =
         "AT-SPI password-field check failed. Run wisp doctor before retrying desktop control.";
 
-    const INCOMPLETE: &'static str = "AT-SPI password-field check incomplete";
-
     fn from_value(value: Value) -> Result<Self> {
         let value = match AtspiOutcome::classify(value) {
             AtspiOutcome::Safe(value) => value,
             AtspiOutcome::Sensitive => bail!("Close sensitive fields before desktop control"),
-            AtspiOutcome::Incomplete(_) => bail!(Self::INCOMPLETE),
+            AtspiOutcome::Incomplete(_) => bail!(Incomplete),
             AtspiOutcome::Unavailable(_) => bail!(Self::FAILED),
         };
         // Serde errors can quote untrusted accessibility labels in the IPC reply.
@@ -384,7 +408,12 @@ impl Scene {
         Ok(self.same_target(&current) && self.windows == current.windows)
     }
 
+    /// The window list is read again with each attempt, because a dialog may have opened or closed.
     async fn read_with(atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
+        until_complete(|| Self::read_once(atspi)).await
+    }
+
+    async fn read_once(atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
         let snapshot = desktop::snapshot().await?;
         ensure!(!snapshot.overview, "Close the workspace overview");
         let output = snapshot.output;
@@ -2287,7 +2316,10 @@ log.write("EOF\n")
     #[test]
     fn password_check_requires_a_complete_observation() {
         for (status, expected) in [
-            (json!("incomplete"), Access::INCOMPLETE),
+            (
+                json!("incomplete"),
+                "AT-SPI password-field check incomplete",
+            ),
             (json!("unavailable"), Access::FAILED),
             (
                 json!("sensitive"),
@@ -2321,6 +2353,51 @@ log.write("EOF\n")
         assert!(
             Access::from_value(json!({"accessible":false,"editable":false,"controls":[]})).is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_password_check_is_repeated_but_never_skipped() {
+        // Replies in order, the expected result and how many of them are read.
+        for (replies, expected, reads) in [
+            (vec!["incomplete", "safe"], Ok(()), 2),
+            (
+                vec!["incomplete", "incomplete", "incomplete", "safe"],
+                Ok(()),
+                4,
+            ),
+            (
+                vec!["incomplete"; 5],
+                Err("AT-SPI password-field check incomplete"),
+                4,
+            ),
+            (
+                vec!["incomplete", "sensitive", "safe"],
+                Err("Close sensitive fields before desktop control"),
+                2,
+            ),
+            (
+                vec!["sensitive", "safe"],
+                Err("Close sensitive fields before desktop control"),
+                1,
+            ),
+            (vec!["unavailable", "safe"], Err(Access::FAILED), 1),
+        ] {
+            let mut read = 0;
+            let result = until_complete(|| {
+                let status = replies[read];
+                read += 1;
+                std::future::ready(Access::from_value(json!({
+                    "status":status, "reason":"busy", "accessible":true, "editable":false, "controls":[]
+                })))
+            })
+            .await;
+            assert_eq!(
+                result.map(drop).map_err(|e| e.to_string()),
+                expected.map_err(String::from),
+                "{replies:?}"
+            );
+            assert_eq!(read, reads, "{replies:?}");
+        }
     }
 
     #[test]
