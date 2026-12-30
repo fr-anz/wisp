@@ -218,13 +218,21 @@ async fn talk_and_ptt_redirect_before_reacquiring_busy_lock() {
 #[tokio::test]
 async fn spoken_stop_and_live_cancellation() {
     let (_dir, e) = setup();
-    for word in ["Stop", "CANCEL", "never mind", "quit", "exit"] {
-        assert!(
-            e.spoken(word.into(), 0)
-                .await
-                .unwrap()
-                .ends_with("Cancelled")
-        );
+    for word in ["Stop", "CANCEL", "never mind", "nevermind", "quit", "exit"] {
+        for focus in [
+            None,
+            Some(voice::Focus {
+                id: 7,
+                app_id: "firefox".into(),
+            }),
+        ] {
+            assert!(
+                e.spoken((word.into(), focus), 0)
+                    .await
+                    .unwrap()
+                    .ends_with("Cancelled")
+            );
+        }
     }
     let token = e.handle(LiveToken).await.unwrap().parse().unwrap();
     e.handle(Stop).await.unwrap();

@@ -407,6 +407,53 @@ impl Scene {
     fn id(&self) -> Option<u64> {
         self.focus().map(|w| w.id)
     }
+    fn local_plan(
+        &self,
+        goal: &str,
+        recording_focus: Option<&crate::voice::Focus>,
+        desktop_id: &impl Fn(&str) -> bool,
+    ) -> Result<Option<fastpath::FastPlan>> {
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .map(|w| fastpath::WindowInfo {
+                id: w.id,
+                app_id: w.app_id.clone(),
+                title: w.title.clone(),
+                is_focused: w.is_focused,
+            })
+            .collect();
+        let controls: Vec<_> = self
+            .access
+            .controls
+            .iter()
+            .map(|c| fastpath::ControlInfo {
+                name: c.name.clone(),
+                role: c.role.clone(),
+                focused: c.focused,
+                center: c.center,
+            })
+            .collect();
+        let plan = fastpath::resolve(goal, &windows, &controls, desktop_id);
+        if let Some(focus) = recording_focus {
+            // Empty plans mean the explicitly named app already has focus.
+            let names_target = plan.as_ref().is_some_and(|plan| {
+                plan.actions.iter().all(|action| {
+                    matches!(
+                        action,
+                        fastpath::FastAction::Launch(_)
+                            | fastpath::FastAction::Focus(_)
+                            | fastpath::FastAction::Workspace(_)
+                    )
+                })
+            });
+            ensure!(
+                self.id() == Some(focus.id) || focus.app_id == "dev.wisp.App" || names_target,
+                "The focused window changed while you were speaking. Please say it again."
+            );
+        }
+        Ok(plan)
+    }
     fn same_target(&self, other: &Self) -> bool {
         self.workspace == other.workspace
             && self.output == other.output
@@ -825,10 +872,20 @@ impl Engine {
         Ok(format!("Executed {}", step.label()))
     }
 
-    pub(super) async fn drive(&self, goal: &str, epoch: u64) -> Result<String> {
+    pub(super) async fn drive(
+        &self,
+        goal: &str,
+        epoch: u64,
+        recording_focus: Option<&crate::voice::Focus>,
+    ) -> Result<String> {
         ensure!(safe(goal, 1024), "Expected a plain text goal");
         let started = Instant::now();
         let mut initial = Scene::read_with(&self.atspi).await?;
+        let desktop_id = |app: &str| {
+            let id = app.strip_suffix(".desktop").unwrap_or(app);
+            linux::desktop_file(&[id]).is_ok()
+        };
+        let plan = initial.local_plan(goal, recording_focus, &desktop_id)?;
         let initial_ms = started.elapsed().as_millis();
         let initial_app = initial.focus().map(|w| w.app_id.clone());
         let check = || {
@@ -857,32 +914,7 @@ impl Engine {
         check()?;
 
         // Tier 5: 0-LLM deterministic local fast-path router + exact AT-SPI clicker.
-        let win_info: Vec<fastpath::WindowInfo> = initial
-            .windows
-            .iter()
-            .map(|w| fastpath::WindowInfo {
-                id: w.id,
-                app_id: w.app_id.clone(),
-                title: w.title.clone(),
-                is_focused: w.is_focused,
-            })
-            .collect();
-        let ctrl_info: Vec<fastpath::ControlInfo> = initial
-            .access
-            .controls
-            .iter()
-            .map(|c| fastpath::ControlInfo {
-                name: c.name.clone(),
-                role: c.role.clone(),
-                focused: c.focused,
-                center: c.center,
-            })
-            .collect();
-        let desktop_id = |app: &str| {
-            let id = app.strip_suffix(".desktop").unwrap_or(app);
-            linux::desktop_file(&[id]).is_ok()
-        };
-        if let Some(plan) = fastpath::resolve(goal, &win_info, &ctrl_info, &desktop_id) {
+        if let Some(plan) = plan {
             let mut pointer = None;
             let mut keyboard = None;
             let mut executed = 0usize;
@@ -1502,6 +1534,164 @@ for line in sys.stdin:
             }
             assert_eq!(steps, expected_steps, "{goal}");
             assert_eq!(sink.0, expected_keys, "{goal}");
+        }
+    }
+
+    #[test]
+    fn changed_recording_focus_rejects_input_and_unresolved_goals() {
+        let mut scene = focused_scene();
+        scene.windows[0].id = 9;
+        scene.windows[0].app_id = "firefox".into();
+        scene.access.controls.push(Control {
+            name: "Save".into(),
+            role: "push button".into(),
+            focused: false,
+            bounds: None,
+            center: Some([10, 20]),
+        });
+        let focus = crate::voice::Focus {
+            id: 7,
+            app_id: "firefox".into(),
+        };
+        for app in ["kitty", "firefox"] {
+            scene.windows[0].app_id = app.into();
+            for goal in [
+                "type sample text",
+                "type sample text and press enter",
+                "paste",
+                "scroll down",
+                "click Save",
+                "search for kittens",
+                "open example.com",
+                "open firefox and search for kittens",
+                "send a message to Alice",
+            ] {
+                assert_eq!(
+                    scene
+                        .local_plan(goal, Some(&focus), &|_| false)
+                        .unwrap_err()
+                        .to_string(),
+                    "The focused window changed while you were speaking. Please say it again.",
+                    "{app}: {goal}"
+                );
+            }
+        }
+        scene.windows[0].is_focused = false;
+        assert!(
+            scene
+                .local_plan("type sample text", Some(&focus), &|_| false)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_uncaptured_and_settings_focus_allow_text_entry() {
+        let recorded = crate::voice::Focus {
+            id: 7,
+            app_id: "firefox".into(),
+        };
+        let settings = crate::voice::Focus {
+            id: 7,
+            app_id: "dev.wisp.App".into(),
+        };
+        for (focus, current_id) in [(Some(&recorded), 7), (None, 9), (Some(&settings), 9)] {
+            // The original window need not still be on the active workspace.
+            let mut scene = focused_scene();
+            scene.windows[0].id = current_id;
+            scene.windows[0].app_id = "kitty".into();
+            let plan = scene
+                .local_plan("type sample text", focus, &|_| false)
+                .unwrap()
+                .unwrap();
+            let mut sink = RecordedKeys::default();
+            for action in plan.actions {
+                let step = Step::parse(&action.to_command()).unwrap();
+                scene.validate(&step).unwrap();
+                let Step::Text(text) = step else {
+                    panic!("unexpected non-text action");
+                };
+                type_text_checked(
+                    &text,
+                    false,
+                    scene.id(),
+                    || std::future::ready(scene.id()),
+                    &mut sink,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(sink.0.concat(), "sample text");
+        }
+    }
+
+    #[test]
+    fn changed_recording_focus_allows_explicit_local_targets() {
+        let focus = crate::voice::Focus {
+            id: 7,
+            app_id: "firefox".into(),
+        };
+        for (goal, app, expected) in [
+            (
+                "open firefox",
+                "kitty",
+                vec![fastpath::FastAction::Launch("firefox".into())],
+            ),
+            (
+                "switch to firefox",
+                "kitty",
+                vec![fastpath::FastAction::Launch("firefox".into())],
+            ),
+            ("open firefox", "firefox", vec![]),
+            (
+                "workspace 2",
+                "kitty",
+                vec![fastpath::FastAction::Workspace(2)],
+            ),
+        ] {
+            let mut scene = focused_scene();
+            scene.windows[0].id = 9;
+            scene.windows[0].app_id = app.into();
+            let plan = scene
+                .local_plan(goal, Some(&focus), &|_| false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.actions, expected, "{goal}");
+        }
+        let mut scene = focused_scene();
+        scene.windows[0].id = 9;
+        scene.windows[0].app_id = "kitty".into();
+        let mut firefox = scene.windows[0].clone();
+        firefox.id = 7;
+        firefox.app_id = "firefox".into();
+        firefox.is_focused = false;
+        scene.windows.push(firefox);
+        let plan = scene
+            .local_plan("open firefox", Some(&focus), &|_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.actions, [fastpath::FastAction::Focus(7)]);
+    }
+
+    #[test]
+    fn settings_recording_exception_requires_exact_starting_app_id() {
+        let mut scene = focused_scene();
+        scene.windows[0].app_id = "dev.wisp.App".into();
+        for app_id in [
+            "dev.wisp.app",
+            "dev.wisp.Hud",
+            "dev.wisp.App.other",
+            "kitty",
+        ] {
+            let focus = crate::voice::Focus {
+                id: 7,
+                app_id: app_id.into(),
+            };
+            assert!(
+                scene
+                    .local_plan("type sample text", Some(&focus), &|_| false)
+                    .is_err(),
+                "{app_id}"
+            );
         }
     }
 
