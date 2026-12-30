@@ -172,23 +172,30 @@ fn owns_lock(dir: &Path, pid: i32) -> Result<bool> {
 fn signal_owner(dir: &Path) -> Result<()> {
     // Pin the process before inspecting /proc. A numeric kill after the check
     // could signal a different process if the HUD exited in between.
-    unsafe extern "C" {
-        fn pidfd_open(pid: i32, flags: u32) -> i32;
-        fn pidfd_send_signal(fd: i32, sig: i32, info: *const std::ffi::c_void, flags: u32) -> i32;
-    }
+    // Use raw syscalls instead of glibc wrappers (added in GLIBC 2.36) so
+    // portable builds link cleanly against Ubuntu 22.04's GLIBC 2.35.
     let pid: i32 = wisp_protocol::read_settings(&dir.join("hud.pid"))?
         .trim()
         .parse()?;
     ensure!(pid > 1, "Invalid HUD PID");
-    // SAFETY: pidfd_open returns a fresh owned descriptor or -1.
-    let raw = unsafe { pidfd_open(pid, 0) };
+    // SAFETY: SYS_pidfd_open returns a fresh owned descriptor or -1 on error.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
     if raw < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as std::os::fd::RawFd) };
     ensure!(owns_lock(dir, pid)?, "HUD PID does not own hud.lock");
-    // SAFETY: fd is live and null requests kernel-generated SIGTERM info.
-    if unsafe { pidfd_send_signal(fd.as_raw_fd(), 15, std::ptr::null(), 0) } < 0 {
+    // SAFETY: fd is live and null info requests kernel-generated SIGTERM info.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::c_void>(),
+            0 as libc::c_uint,
+        )
+    } < 0
+    {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
