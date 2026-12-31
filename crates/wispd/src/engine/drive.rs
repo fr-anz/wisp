@@ -143,6 +143,7 @@ enum Step {
     Text(String),
     Submit(String),
     Focus(u64),
+    Place(u64, u32, u32),
     Launch(String),
 }
 impl Step {
@@ -195,6 +196,7 @@ impl Step {
                 | "Ctrl+Tab" | "Ctrl+Shift+Tab" | "Alt+Left" | "Alt+Right"),
             ] => Self::Key(key.to_string()),
             ["focus", id] => Self::Focus(id.parse()?),
+            ["place", id, x, y] => Self::Place(id.parse()?, point(x)?, point(y)?),
             ["workspace", n] => {
                 let n = n.parse()?;
                 ensure!((1..=99).contains(&n), "Invalid workspace");
@@ -221,6 +223,7 @@ impl Step {
             Self::Key(k) => return format!("Key {k}"),
             Self::Workspace(n) => return format!("Workspace {n}"),
             Self::Focus(id) => return format!("Focus {id}"),
+            Self::Place(id, ..) => return format!("Place {id}"),
             Self::Launch(app) => return format!("Launch {app}"),
         }
         .into()
@@ -450,6 +453,9 @@ impl Scene {
     fn focus(&self) -> Option<&Window> {
         self.windows.iter().find(|w| w.is_focused)
     }
+    fn layout(&self, id: u64) -> Option<&Value> {
+        self.windows.iter().find(|w| w.id == id).map(|w| &w.layout)
+    }
     fn id(&self) -> Option<u64> {
         self.focus().map(|w| w.id)
     }
@@ -520,7 +526,10 @@ impl Scene {
         let windows = self
             .windows
             .iter()
-            .map(|w| json!({"id":w.id,"app":w.app_id,"focused":w.is_focused}))
+            .map(|w| {
+                json!({"id":w.id,"app":w.app_id,"focused":w.is_focused,
+                    "frame":w.frame(&self.output),"movable":w.movable()})
+            })
             .collect::<Vec<_>>();
         let controls = self
             .access
@@ -551,6 +560,17 @@ impl Scene {
                 self.windows.iter().any(|w| w.id == *id && !w.is_focused),
                 "Unknown or already focused window"
             ),
+            Step::Place(id, ..) => {
+                let layout = self.layout(*id).context("Unknown window")?;
+                ensure!(
+                    layout["movable"] != false,
+                    "This window cannot be moved now, for example because it is fullscreen"
+                );
+                ensure!(
+                    layout["movable"] == true,
+                    "This desktop cannot place windows. Drag an empty part of the top bar instead"
+                );
+            }
             _ => (),
         }
         Ok(())
@@ -823,6 +843,18 @@ impl Engine {
             Step::Focus(id) => {
                 permit().dispatch(|| Ok(()))?;
                 desktop::focus_window(*id).await?;
+            }
+            Step::Place(id, x, y) => {
+                let mut tries = 0;
+                loop {
+                    permit().dispatch(|| Ok(()))?;
+                    if desktop::place_window(*id, *x, *y).await? {
+                        break;
+                    }
+                    tries += 1;
+                    ensure!(tries < 4, "The window did not leave its maximized state");
+                    sleep(Duration::from_millis(250)).await;
+                }
             }
             Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
                 // A flush or acknowledgement failure can mean partial delivery.
@@ -1445,9 +1477,14 @@ impl Engine {
                 }
             };
             timing.observe_ms += observing.elapsed().as_millis();
-            let changed = pixels
-                || !current.scene.same_target(&next.scene)
-                || current.scene.access != next.scene.access;
+            let changed = if let Step::Place(id, ..) = step {
+                // Other pixels may change too, so only the window's own position counts.
+                current.scene.layout(id) != next.scene.layout(id)
+            } else {
+                pixels
+                    || !current.scene.same_target(&next.scene)
+                    || current.scene.access != next.scene.access
+            };
             let unexpected_focus =
                 target != next.scene.id() && !matches!(step, Step::Focus(_) | Step::Launch(_));
             if !verified(next.scene.focus()) {
@@ -2593,6 +2630,42 @@ log.write("EOF\n")
         assert!(!data.contains("Fixture") && !data.contains("pid"));
     }
     #[test]
+    fn windows_are_placed_only_where_the_desktop_can_and_the_model_sees_their_edges() {
+        let place = Step::parse("place 8 0 999").unwrap();
+        assert_eq!(place, Step::Place(8, 0, 999));
+        assert!(place.points().is_empty());
+        for raw in [
+            "place 8",
+            "place 8 0",
+            "place 8 0 1000",
+            "place 8 -1 0",
+            "place x 0 0",
+        ] {
+            assert!(Step::parse(raw).is_err(), "{raw}");
+        }
+        let mut scene = focused_scene();
+        let shown = |scene: &Scene| {
+            let context = scene.context("move it", &[], &[], "{}").unwrap();
+            serde_json::from_str::<Value>(&context).unwrap()["task"]["windows"][0].clone()
+        };
+        // An unknown layout, an older extension and other desktops never offer the action.
+        assert_eq!(shown(&scene)["frame"], Value::Null);
+        assert_eq!(shown(&scene)["movable"], false);
+        let error = scene.validate(&place).unwrap_err().to_string();
+        assert!(error.contains("top bar"), "{error}");
+        // The window hangs off the right edge.
+        scene.windows[0].layout = json!({"movable": true,
+            "tile_pos_in_workspace_view": [683, 76.8], "window_offset_in_tile": [0, 0],
+            "window_size": [1366, 384]});
+        assert_eq!(shown(&scene)["frame"], json!([500, 100, 999, 600]));
+        assert_eq!(shown(&scene)["movable"], true);
+        assert!(scene.validate(&place).is_ok());
+        assert!(scene.validate(&Step::Place(9, 0, 0)).is_err());
+        scene.windows[0].layout["movable"] = json!(false);
+        let error = scene.validate(&place).unwrap_err().to_string();
+        assert!(error.contains("fullscreen"), "{error}");
+    }
+    #[test]
     fn profiled_kinds_leave_out_everything_private() {
         let mut progress = Progress::default();
         progress.record("wait", "waited", "").unwrap();
@@ -2636,6 +2709,7 @@ log.write("EOF\n")
             "type hello",
             "launch files",
             "focus 6",
+            "place 6 0 999",
             "wait",
         ] {
             assert!(Step::parse(raw).is_ok(), "{raw}");

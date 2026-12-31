@@ -1046,7 +1046,15 @@ mod hud_tests {
             assert!(pending.now_or_never().unwrap()?);
             assert_eq!(checks.get(), before + 1);
         }
-        for action in ["Type", "Key", "Launch", "Focus", "Workspace", "Wait"] {
+        for action in [
+            "Type",
+            "Key",
+            "Launch",
+            "Focus",
+            "Place",
+            "Workspace",
+            "Wait",
+        ] {
             let _watcher = watch(&engine);
             engine.control.send_modify(|s| {
                 s.seq += 1;

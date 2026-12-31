@@ -105,6 +105,32 @@ pub struct Window {
     pub layout: Value,
 }
 
+impl Window {
+    /// Whether the desktop can place this window directly. Older extensions do not say.
+    pub fn movable(&self) -> bool {
+        self.layout["movable"] == true
+    }
+
+    /// Visible edges [left, top, right, bottom] in thousandths of the output.
+    pub fn frame(&self, output: &Output) -> Option<[u32; 4]> {
+        let pair = |key: &str| {
+            let value = &self.layout[key];
+            Some([value[0].as_f64()?, value[1].as_f64()?])
+        };
+        let [x, y] = pair("tile_pos_in_workspace_view")?;
+        let [dx, dy] = pair("window_offset_in_tile")?;
+        let [width, height] = pair("window_size")?;
+        let scale =
+            |at: f64, size: u32| (1000. * at / f64::from(size)).round().clamp(0., 999.) as u32;
+        Some([
+            scale(x + dx, output.width),
+            scale(y + dy, output.height),
+            scale(x + dx + width, output.width),
+            scale(y + dy + height, output.height),
+        ])
+    }
+}
+
 /// The active output in logical pixels. `transform` uses Niri's names.
 #[derive(Deserialize, Serialize, PartialEq, Clone, Debug)]
 pub struct Output {
@@ -177,6 +203,16 @@ pub async fn focus_window(id: u64) -> Result<()> {
         Desktop::Hyprland => hyprland::focus_window(id).await,
         Desktop::Sway => sway::focus_window(id).await,
         Desktop::Unknown => anyhow::bail!(Desktop::UNSUPPORTED),
+    }
+}
+
+/// Moves a window's top-left corner to a point in thousandths of the output. False means it is
+/// still being restored from a maximized state, so the call must be repeated.
+/// Only windows whose layout says `movable` support this.
+pub async fn place_window(id: u64, x: u32, y: u32) -> Result<bool> {
+    match Desktop::current() {
+        Desktop::Gnome => gnome::place_window(id, x, y).await,
+        _ => anyhow::bail!("This desktop cannot place windows"),
     }
 }
 

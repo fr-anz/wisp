@@ -1,7 +1,7 @@
 {
   "uuid": "wisp@fr-anz.github.io",
   "name": "Wisp",
-  "description": "Lets the Wisp desktop agent list and focus windows and workspaces, and keeps its HUD above other windows without taking focus. It never captures the screen or sends input.",
+  "description": "Lets the Wisp desktop agent list, focus and move windows, switch workspaces, and keeps its HUD above other windows without taking focus. It never captures the screen or sends input.",
   "url": "https://github.com/fr-anz/wisp",
   "shell-version": ["48", "49", "50", "51"],
   "version": 1

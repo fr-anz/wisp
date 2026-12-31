@@ -2,7 +2,7 @@
 
 Wisp runs on GNOME Shell 48 to 51 on Wayland with **one unrotated monitor**. Testing so far covers GNOME Shell 51.1 on Fedora, in a headless session.
 
-GNOME’s own permission dialog controls screen capture, mouse and keyboard. A small Shell extension lists windows, changes focus and switches workspaces. The extension never captures the screen or sends input.
+GNOME’s own permission dialog controls screen capture, mouse and keyboard. A small Shell extension lists windows, changes focus, moves windows and switches workspaces. The extension never captures the screen or sends input.
 
 The CLI and daemon talk to the extension directly over D-Bus using `zbus`, without launching `busctl` or `gdbus`. The extension authenticates the `dev.wisp.Hud` process using the D-Bus sender’s PID and `/proc`, then checks whether Mutter supports pinning the mascot above other windows without taking focus. Mutter 49+ supports pinning. On Mutter 48 the HUD stays hidden, so use **F8** or `wisp stop`.
 
