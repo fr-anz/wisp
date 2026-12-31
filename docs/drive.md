@@ -42,3 +42,9 @@ The loop allows 25 proposals, four unsuccessful attempts and three consecutive w
 Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. The built-in pure-Rust AT-SPI worker uses the desktop accessibility bus (`at-spi2-core`). Run `wisp doctor` to check bus access. If the worker cannot complete the check, Wisp stops desktop control. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
 
 Use `wisp watch-control --json` for activity events, `wisp watch-control` for on/off state and `wisp watch-mic` for microphone activity.
+
+## Measuring speed
+
+`python3 scripts/measure-tasks.py` runs four fixed tasks three times and prints where the time went. It uses your own provider and really controls the desktop, so quit Wisp first and leave the mouse and keyboard alone. Model requests may cost money. Saved workflows are set aside during the run and put back afterwards.
+
+The script starts the daemon with `WISP_PROFILE=1`, which prints one line of timings per model request and one per task to standard error. These lines hold numbers and kinds of action only, never goals, typed text, window titles or replies.
