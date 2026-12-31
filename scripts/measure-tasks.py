@@ -84,10 +84,15 @@ def wait_for(ready, seconds):
 
 
 def round_of_tasks(wisp, log_path, results):
-    def online():
-        return subprocess.run([wisp, "status"], capture_output=True, timeout=20).returncode == 0
+    def status():
+        return subprocess.run([wisp, "status"], capture_output=True, text=True, timeout=20)
 
-    if online():
+    def online():
+        return status().returncode == 0
+
+    # A daemon from another build refuses to answer, but it is still running.
+    found = status()
+    if found.returncode == 0 or "build mismatch" in found.stdout + found.stderr:
         sys.exit("Wisp is running. Quit it first, for example: systemctl --user stop wispd.service")
     with open(log_path, "wb") as log:
         env = dict(os.environ, WISP_PROFILE="1")
