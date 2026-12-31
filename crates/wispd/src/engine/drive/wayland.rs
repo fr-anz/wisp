@@ -611,6 +611,20 @@ impl Keyboard {
         }
     }
 
+    /// Reset Wlr modifier state on Stop. On the portal backend, key chords
+    /// release atomically inside the helper; `release` clears any held pointer buttons.
+    pub fn emergency_release(&self) {
+        match &self.0 {
+            Typist::Wlr { device, conn } => {
+                device.modifiers(0, 0, 0, 0);
+                let _ = conn.flush();
+                let conn = conn.clone();
+                tokio::task::spawn_blocking(move || conn.roundtrip());
+            }
+            Typist::Portal(lease) => lease.send(serde_json::json!({"op": "release"})),
+        }
+    }
+
     fn keymap(symbols: &[String], keys: Vec<u32>, mask: u32) -> Result<PreparedKeys> {
         let mut map = String::from("xkb_keymap { xkb_keycodes \"wisp\" { minimum=8; maximum=255;");
         for i in 0..symbols.len() {
