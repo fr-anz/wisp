@@ -631,6 +631,7 @@ async fn disabled_provider_preserves_validation_across_startup_reload_and_tasks(
                         },
                         || Ok(()),
                         tokio::sync::watch::channel(0).1,
+                        |_| (),
                     )
                     .await
                     .err()
