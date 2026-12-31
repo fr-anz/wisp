@@ -1,8 +1,15 @@
-//! Bounded, locally validated desktop control. Only this module accepts pointer proposals.
+//! Bounded, locally validated desktop control. Only the executor sends desktop input.
+mod coordinator;
+mod events;
+mod executor;
+mod perception;
+mod planner;
 mod portal;
 mod timing;
 mod wayland;
-use super::{Engine, Permit};
+use super::Engine;
+#[cfg(test)]
+use super::Permit;
 use crate::{
     fastpath,
     linux::{
@@ -10,18 +17,16 @@ use crate::{
         atspi::{AtspiOutcome, AtspiWorker},
         desktop::{self, Output, Window},
     },
-    provider::{InferenceError, Input, Kind, Proposal, safe},
+    provider::{InferenceError, Proposal, safe},
     safe_message::SafeMessage,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{process::Stdio, sync::Arc, time::Duration};
-use timing::{StepTiming, TaskTiming};
+use std::{sync::Arc, time::Duration};
 use tokio::{
-    process::Command,
     sync::Mutex as AsyncMutex,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 pub(super) use wayland::Frame;
 use wayland::{Keyboard, Mouse, Stream};
@@ -259,7 +264,7 @@ async fn until_complete<T, F: Future<Output = Result<T>>>(
     read().await
 }
 
-#[derive(Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 struct Access {
     accessible: bool,
     editable: bool,
@@ -297,7 +302,7 @@ impl Access {
     }
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct Control {
     name: String,
     role: String,
@@ -400,7 +405,7 @@ impl Drop for Controlling<'_> {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Scene {
     workspace: u64,
     windows: Vec<Window>,
@@ -618,31 +623,34 @@ pub(super) fn frames_differ(a: &Frame, b: &Frame) -> bool {
     a.size != b.size || pixel_change(&a.rgb, &b.rgb, 0.001)
 }
 
-struct Observation {
-    scene: Scene,
-    frame: Arc<Frame>,
+pub(super) struct Observation {
+    pub(super) scene: Arc<Scene>,
+    pub(super) frame: Arc<Frame>,
 }
 impl Observation {
     async fn read(stream: &mut Stream, atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
-        Self::capture(stream, Scene::read_with(atspi).await?, atspi).await
+        Self::capture(stream, Arc::new(Scene::read_with(atspi).await?), atspi).await
     }
     async fn capture(
         stream: &mut Stream,
-        scene: Scene,
+        scene: Arc<Scene>,
         atspi: &AsyncMutex<AtspiWorker>,
     ) -> Result<Self> {
-        Self::capture_checked(stream, scene, || Scene::read_with(atspi)).await
+        Self::capture_checked(stream, &scene, || Scene::read_with(atspi)).await
     }
     async fn capture_checked<F: Future<Output = Result<Scene>>>(
         stream: &mut impl FrameSource,
-        before: Scene,
+        before: &Scene,
         check: impl FnOnce() -> F,
     ) -> Result<Self> {
         let frame = stream.next_frame().await?;
         let scene = check().await?;
         ensure!(before.same_target(&scene), "Desktop changed during capture");
         ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
-        Ok(Self { scene, frame })
+        Ok(Self {
+            scene: Arc::new(scene),
+            frame,
+        })
     }
     fn reacted(&self, frame: &Frame, step: &Step) -> bool {
         self.frame.size != frame.size
@@ -697,17 +705,6 @@ impl Step {
     }
 }
 
-struct DriveSession {
-    stream: Stream,
-    current: Observation,
-    pointer: Option<Mouse>,
-    keyboard: Option<Keyboard>,
-    last_point: Option<[u32; 2]>,
-    progress: Progress,
-    executed: Vec<String>,
-    had_error: bool,
-}
-
 fn pixel_change(a: &[u8], b: &[u8], ratio: f64) -> bool {
     if a.len() != b.len() {
         return true;
@@ -723,67 +720,6 @@ fn pixel_change(a: &[u8], b: &[u8], ratio: f64) -> bool {
         }
     }
     false
-}
-
-// Release a pressed button even when Stop drops a drag future.
-struct Held<'a>(Option<&'a Mouse>);
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        if let Some(mouse) = self.0.take() {
-            mouse.emergency_release();
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InputPart<'a> {
-    Text(&'a str),
-    Key(&'a str),
-}
-
-trait KeySink {
-    async fn send(&mut self, part: InputPart<'_>) -> Result<()>;
-}
-
-struct DesktopKeys<'a> {
-    keyboard: &'a Keyboard,
-    state: &'a std::sync::Mutex<super::State>,
-    epoch: u64,
-}
-
-impl KeySink for DesktopKeys<'_> {
-    async fn send(&mut self, part: InputPart<'_>) -> Result<()> {
-        let permit = Permit {
-            state: self.state,
-            epoch: self.epoch,
-        };
-        let keys = match part {
-            InputPart::Text(text) => self.keyboard.text(text)?,
-            InputPart::Key(key) => self.keyboard.combo(key)?,
-        };
-        permit.dispatch(|| self.keyboard.send(&keys))?;
-        self.keyboard.finish().await
-    }
-}
-
-async fn type_text_checked<F: Future<Output = Option<u64>>>(
-    mut text: &str,
-    submit: bool,
-    expected: Option<u64>,
-    mut focus: impl FnMut() -> F,
-    sink: &mut impl KeySink,
-) -> Result<()> {
-    while !text.is_empty() || submit {
-        if let Some(id) = expected {
-            ensure!(focus().await == Some(id), "Focus changed during text entry");
-        }
-        if text.is_empty() {
-            return sink.send(InputPart::Key("Return")).await;
-        }
-        let end = text.char_indices().nth(8).map_or(text.len(), |(i, _)| i);
-        sink.send(InputPart::Text(&text[..end])).await?;
-        text = &text[end..];
-    }
-    Ok(())
 }
 
 impl Engine {
@@ -819,139 +755,6 @@ impl Engine {
         }
     }
 
-    async fn dispatch_step(
-        &self,
-        step: &Step,
-        epoch: u64,
-        expected_focus: Option<u64>,
-        launch: Option<&str>,
-        pointer: &mut Option<Mouse>,
-        keyboard: &mut Option<Keyboard>,
-    ) -> Result<()> {
-        let permit = || Permit {
-            state: &self.state,
-            epoch,
-        };
-        match step {
-            // Mascot movement is announced and acknowledged separately, never desktop input.
-            Step::Mascot(..) => bail!("Unsupported desktop action"),
-            Step::Wait => sleep(Duration::from_secs(1)).await,
-            Step::Workspace(n) => {
-                permit().dispatch(|| Ok(()))?;
-                desktop::focus_workspace(*n).await?;
-            }
-            Step::Focus(id) => {
-                permit().dispatch(|| Ok(()))?;
-                desktop::focus_window(*id).await?;
-            }
-            Step::Place(id, x, y) => {
-                let mut tries = 0;
-                loop {
-                    permit().dispatch(|| Ok(()))?;
-                    if desktop::place_window(*id, *x, *y).await? {
-                        break;
-                    }
-                    tries += 1;
-                    ensure!(tries < 4, "The window did not leave its maximized state");
-                    sleep(Duration::from_millis(250)).await;
-                }
-            }
-            Step::Text(_) | Step::Submit(_) | Step::Key(_) => {
-                // A flush or acknowledgement failure can mean partial delivery.
-                // Never retry, and only cache the keyboard after the entire step succeeds.
-                let kb = match keyboard.take() {
-                    Some(kb) => kb,
-                    None => tokio::task::spawn_blocking(Keyboard::open)
-                        .await?
-                        .context("Virtual keyboard unavailable")?,
-                };
-                let mut sink = DesktopKeys {
-                    keyboard: &kb,
-                    state: &self.state,
-                    epoch,
-                };
-                match step {
-                    Step::Key(key) => sink.send(InputPart::Key(key)).await?,
-                    Step::Text(text) | Step::Submit(text) => {
-                        kb.preflight_text(text).await?;
-                        type_text_checked(
-                            text,
-                            matches!(step, Step::Submit(_)),
-                            expected_focus,
-                            desktop::focus_id,
-                            &mut sink,
-                        )
-                        .await?;
-                    }
-                    _ => unreachable!(),
-                }
-                *keyboard = Some(kb);
-            }
-            Step::Launch(_) => {
-                let mut cmd = Command::new("gio");
-                cmd.args(["launch", launch.context("Missing desktop file")?])
-                    .kill_on_drop(true)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let mut child = permit().dispatch(|| Ok(cmd.spawn()?))?;
-                ensure!(
-                    timeout(Duration::from_secs(4), child.wait())
-                        .await??
-                        .success(),
-                    "Desktop input failed"
-                );
-            }
-            _ => {
-                let mut mouse = match pointer.take() {
-                    Some(mouse) => mouse,
-                    None => tokio::task::spawn_blocking(Mouse::open).await??,
-                };
-                let [x, y] = step.points()[0];
-                // Only retry positioning. Replaying a click or scroll could duplicate input.
-                // Keep transport errors inside the outer cancellation result.
-                if permit().dispatch(|| Ok(mouse.motion(x, y)))?.is_err() {
-                    mouse = tokio::task::spawn_blocking(Mouse::open).await??;
-                    permit().dispatch(|| mouse.motion(x, y))?;
-                }
-                match *step {
-                    Step::Scroll(_, _, n) => permit().dispatch(|| mouse.scroll(n))?,
-                    Step::Move(..) => (),
-                    Step::Click(_, _, button) => {
-                        for i in 0..=usize::from(button == Button::Double) {
-                            if i > 0 {
-                                sleep(Duration::from_millis(65)).await;
-                            }
-                            permit().dispatch(|| {
-                                mouse.button(button.code(), true)?;
-                                mouse.button(button.code(), false)
-                            })?;
-                        }
-                    }
-                    Step::Drag(_, _, u, v) => {
-                        permit().dispatch(|| mouse.button(0x110, true))?;
-                        let mut held = Held(Some(&mouse));
-                        sleep(Duration::from_millis(30)).await;
-                        for i in 1..=10 {
-                            sleep(Duration::from_millis(10)).await;
-                            permit().dispatch(|| {
-                                mouse.motion(
-                                    (x * (10 - i) + u * i) / 10,
-                                    (y * (10 - i) + v * i) / 10,
-                                )
-                            })?;
-                        }
-                        mouse.button(0x110, false)?;
-                        held.0 = None;
-                    }
-                    _ => unreachable!(),
-                }
-                mouse.finish().await?;
-                *pointer = Some(mouse);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) async fn execute_live_tool_step(
         &self,
         scene: &Scene,
@@ -960,22 +763,10 @@ impl Engine {
         pointer: &mut Option<Mouse>,
         keyboard: &mut Option<Keyboard>,
     ) -> Result<String> {
-        let step = Step::parse(raw)?;
-        scene.validate(&step)?;
-        let launch = match &step {
-            Step::Launch(app) => Some(find_entry(app).await?),
-            _ => None,
-        };
-        self.dispatch_step(
-            &step,
-            epoch,
-            scene.id(),
-            launch.as_ref().map(|(_, path)| path.as_str()),
-            pointer,
-            keyboard,
-        )
-        .await?;
-        Ok(format!("Executed {}", step.label()))
+        let mut exec = executor::DesktopExecutor::from_parts(self, pointer.take(), keyboard.take());
+        let result = exec.execute_live_tool_step(scene, raw, epoch).await;
+        (*pointer, *keyboard) = exec.into_parts();
+        result
     }
 
     pub(super) async fn drive(
@@ -984,542 +775,48 @@ impl Engine {
         epoch: u64,
         recording_focus: Option<&crate::voice::Focus>,
     ) -> Result<String> {
-        ensure!(safe(goal, 1024), "Expected a plain text goal");
-        let mut task = TaskTiming::start();
-        let started = Instant::now();
-        let mut initial = Scene::read_with(&self.atspi).await?;
-        let desktop_id = |app: &str| {
-            let id = app.strip_suffix(".desktop").unwrap_or(app);
-            linux::desktop_file(&[id]).is_ok()
-        };
-        let plan = initial.local_plan(goal, recording_focus, &desktop_id)?;
-        let initial_ms = started.elapsed().as_millis();
-        let initial_app = initial.focus().map(|w| w.app_id.clone());
-        let check = || {
-            ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-            Ok(())
-        };
-        let memory = self.state.lock().unwrap().memory.clone();
-        {
-            let state = self.state.lock().unwrap();
-            ensure!(state.epoch == epoch, "Cancelled");
-            self.control.send_modify(|s| {
-                *s = ControlState {
-                    heard: if s.phase == "thinking" {
-                        s.heard.clone()
-                    } else {
-                        String::new()
-                    },
-                    active: true,
-                    phase: "observing".into(),
-                    step: 1,
-                    ..ControlState::idle(s.seq + 1)
-                }
-            });
-        }
-        let indicator = Controlling(&self.control);
-        check()?;
-
-        // Tier 5: 0-LLM deterministic local fast-path router + exact AT-SPI clicker.
-        if let Some(plan) = plan {
-            let mut pointer = None;
-            let mut keyboard = None;
-            let mut executed = 0usize;
-            let mut ok = true;
-            for action in &plan.actions {
-                let raw = action.to_command();
-                let Ok(step) = Step::parse(&raw) else {
-                    ok = false;
-                    break;
-                };
-                if initial.validate(&step).is_err() {
-                    ok = false;
-                    break;
-                }
-                let launch = match &step {
-                    Step::Launch(app) => match launch_entry(app).await {
-                        Ok(entry) => Some(entry),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    },
-                    _ => None,
-                };
-                if executed > 0 && !initial.recheck(&self.atspi).await? {
-                    ok = false;
-                    break;
-                }
-                executed += 1;
-                if !self
-                    .wait_for_pointer_arrival(
-                        epoch,
-                        || indicator.update("acting", executed as u32, Some(&step)),
-                        || initial.recheck(&self.atspi),
-                    )
-                    .await?
-                {
-                    executed -= 1;
-                    ok = false;
-                    break;
-                }
-                task.input_at(Some(Instant::now()));
-                self.dispatch_step(
-                    &step,
-                    epoch,
-                    initial.id(),
-                    launch.as_ref().map(|(_, path)| path.as_str()),
-                    &mut pointer,
-                    &mut keyboard,
-                )
-                .await?;
-            }
-            // An empty local plan means the requested app already has focus.
-            if ok {
-                let mut state = self.state.lock().unwrap();
-                ensure!(state.epoch == epoch, "Cancelled");
-                state.current.get_or_insert_with(|| super::Turn {
-                    goal: super::plain(goal, 120),
-                    status: "running",
-                    summary: String::new(),
-                    actions: executed,
-                });
-                if let Some(turn) = state.current.as_mut() {
-                    turn.actions = executed;
-                    turn.summary = super::plain(&plan.summary, 200);
-                }
-                let noun = if executed == 1 { "action" } else { "actions" };
-                return Ok(format!("local · {executed} {noun} · {}", plan.summary));
-            }
-            if executed > 0 {
-                initial = Scene::read_with(&self.atspi).await?;
-            }
-        }
-
-        // Tier 5: Parameterized skill replay cache (verified local replay, falls back to cloud).
-        let cached_skill = self
-            .skills
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|cache| cache.match_goal(goal, initial_app.as_deref()));
-        let started = Instant::now();
-        self.freeze_hud_for_capture(epoch, 1).await?;
-        let mut stream = Stream::start(output_flipped(&initial))?;
-        let current = Observation::capture(&mut stream, initial, &self.atspi).await?;
-        let mut session = DriveSession {
-            stream,
-            current,
-            pointer: None,
-            keyboard: None,
-            last_point: None,
-            progress: Progress::default(),
-            executed: Vec::new(),
-            had_error: false,
-        };
-        let mut observe_ms = initial_ms + started.elapsed().as_millis();
-        if let Some(skill) = cached_skill {
-            let mut replay_timing = StepTiming::after_observing(observe_ms);
-            observe_ms = 0;
-            let replayed = self
-                .execute_steps(
-                    &skill.steps,
-                    epoch,
-                    &indicator,
-                    &mut session,
-                    &mut replay_timing,
-                )
-                .await;
-            task.input_at(replay_timing.first_input);
-            if replayed.is_ok()
-                && !session.had_error
-                && session.progress.actions == skill.steps.len()
-            {
-                if let Some(cache) = self.skills.lock().unwrap().as_mut() {
-                    let _ = cache.record_hit(skill.skill_id);
-                }
-                let mut state = self.state.lock().unwrap();
-                ensure!(state.epoch == epoch, "Cancelled");
-                state.current.get_or_insert_with(|| super::Turn {
-                    goal: super::plain(goal, 120),
-                    status: "running",
-                    summary: super::plain(&skill.summary, 200),
-                    actions: session.progress.actions,
-                });
-                let noun = if session.progress.actions == 1 {
-                    "action"
-                } else {
-                    "actions"
-                };
-                return Ok(format!(
-                    "cached · {} {noun} · {}",
-                    session.progress.actions, skill.summary
-                ));
-            }
-            if let Some(cache) = self.skills.lock().unwrap().as_mut() {
-                let _ = cache.record_failure(skill.skill_id);
-            }
-            // A failed observation leaves the previous frame in the session.
-            // Only fall back to the model after a completed replay attempt.
-            replayed?;
-        }
-
-        // Refresh once per cloud task, off the async runtime. Stop can drop this
-        // read-only future without waiting for filesystem I/O or dispatching input.
-        let installed_apps = tokio::task::spawn_blocking(|| {
-            linux::installed_apps(|name| blocked(name) || fastpath::blocked(name))
-        })
-        .await?;
-        check()?;
-        let mut provider = self.provider.lock().await;
-        let model = provider.vision_model().await?;
-        let limit = 25;
-        for turn in 0..=limit {
-            let mut timing = StepTiming::after_observing(observe_ms);
-            observe_ms = 0;
-            let DriveSession {
-                current,
-                progress,
-                last_point,
-                ..
-            } = &mut session;
-            let number = progress.actions as u32 + 1;
-            if let Some(turn) = &mut self.state.lock().unwrap().current {
-                turn.actions = progress.actions;
-            }
-            let encode = Instant::now();
-            let context =
-                current
-                    .scene
-                    .context(goal, &progress.history, &memory, &installed_apps)?;
-            let jpeg = current.frame.annotated_jpeg(last_point.take(), 75)?;
-            {
-                let mut state = self.state.lock().unwrap();
-                ensure!(state.epoch == epoch, "Cancelled");
-                state.current.get_or_insert_with(|| super::Turn {
-                    goal: super::plain(goal, 120),
-                    status: "running",
-                    summary: String::new(),
-                    actions: 0,
-                });
-            }
-            indicator.update("thinking", number, None);
-            timing.encode_ms = encode.elapsed().as_millis();
-            task.requests += 1;
-            let profile = timing::enabled();
-            let infer = Instant::now();
-            let reply = provider
-                .infer(
-                    Input::DriveFrame {
-                        goal: &context,
-                        image: Some(("image/jpeg", &jpeg)),
-                    },
-                    check,
-                    self.cancel.subscribe(),
-                    |delta| {
-                        if profile {
-                            timing.reply.push(delta, infer.elapsed().as_millis());
-                        }
-                    },
-                )
-                .await;
-            timing.infer_ms = infer.elapsed().as_millis();
-            check()?;
-            let Some(reply) = progress.proposal(reply)? else {
-                session.had_error = true;
-                ensure!(turn < limit, "Stopped after {limit} attempts");
-                continue;
-            };
-            match reply.kind {
-                Kind::Answer | Kind::Clarify => {
-                    if matches!(reply.kind, Kind::Answer)
-                        && !session.had_error
-                        && (1..=crate::skills::MAX_SKILL_STEPS).contains(&session.executed.len())
-                        && let Some(cache) = self.skills.lock().unwrap().as_mut()
-                    {
-                        let _ = cache.record(goal, initial_app.as_deref(), &session.executed);
-                    }
-                    let mut state = self.state.lock().unwrap();
-                    ensure!(state.epoch == epoch, "Cancelled");
-                    let turn = state.current.as_mut().context("Missing active task")?;
-                    turn.summary = super::plain(&reply.text, 200);
-                    if matches!(reply.kind, Kind::Clarify) {
-                        turn.status = "clarify";
-                    }
-                    let noun = if session.progress.actions == 1 {
-                        "action"
-                    } else {
-                        "actions"
-                    };
-                    return Ok(format!(
-                        "{model} · {} {noun} · {}",
-                        session.progress.actions, reply.text
-                    ));
-                }
-                Kind::Action => (),
-            }
-            ensure!(turn < limit, "Stopped after {limit} attempts");
-            let actions: Vec<String> = reply.steps().into_iter().map(str::to_owned).collect();
-            let before = session.progress.history.len();
-            let executed = self
-                .execute_steps(&actions, epoch, &indicator, &mut session, &mut timing)
-                .await;
-            if profile {
-                timing.steps = session.progress.kinds(before);
-            }
-            task.input_at(timing.first_input);
-            executed?;
-        }
-        unreachable!()
-    }
-
-    async fn execute_steps(
-        &self,
-        actions: &[String],
-        epoch: u64,
-        indicator: &Controlling<'_>,
-        session: &mut DriveSession,
-        timing: &mut StepTiming,
-    ) -> Result<()> {
-        let DriveSession {
-            stream,
-            current,
-            pointer,
-            keyboard,
-            last_point,
-            progress,
-            executed,
-            had_error,
-        } = session;
-        let steps = match Step::batch(actions) {
-            Ok(steps) => steps,
-            Err(error) => {
-                *had_error = true;
-                progress.record(
-                    actions.first().map_or("", String::as_str),
-                    "rejected",
-                    &error.to_string(),
-                )?;
-                self.freeze_hud_for_capture(epoch, progress.actions as u32 + 1)
-                    .await?;
-                let start = Instant::now();
-                *current = Observation::read(stream, &self.atspi).await?;
-                timing.observe_ms += start.elapsed().as_millis();
-                return Ok(());
-            }
-        };
-        let total = steps.len();
-        for (idx, (raw, step)) in actions.iter().zip(steps).enumerate() {
-            ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-            ensure!(progress.actions < 25, "Stopped after 25 actions");
-            let number = progress.actions as u32 + 1;
-            let start = Instant::now();
-            let unchanged = current.scene.recheck(&self.atspi).await?;
-            timing.observe_ms += start.elapsed().as_millis();
-            let proposal = async {
-                ensure!(unchanged, "Reassess the changed workspace");
-                current.scene.validate(&step)?;
-                let launch = match &step {
-                    Step::Launch(app) => Some(find_entry(app).await?),
-                    _ => None,
-                };
-                Ok::<_, anyhow::Error>((step, launch))
-            }
-            .await;
-            let (step, launch) = match proposal {
-                Ok(step) => step,
-                Err(error) => {
-                    *had_error = true;
-                    progress.record(raw, "rejected", &error.to_string())?;
-                    self.freeze_hud_for_capture(epoch, number).await?;
-                    let start = Instant::now();
-                    *current = Observation::read(stream, &self.atspi).await?;
-                    timing.observe_ms += start.elapsed().as_millis();
-                    break;
-                }
-            };
-            let acting = Instant::now();
-            progress.attempt(&step)?;
-            if matches!(step, Step::Mascot(..)) {
-                self.execute_mascot_step(raw, &step, epoch, indicator, progress, || {
-                    current.scene.recheck(&self.atspi)
-                })
-                .await?;
-                timing.act_ms += acting.elapsed().as_millis();
-                if progress.failures == 0 {
-                    // Keep the whole run ineligible for skill caching, including mixed batches.
-                    executed.push(raw.clone());
-                } else {
-                    *had_error = true;
-                }
-                self.freeze_hud_for_capture(epoch, number).await?;
-                let start = Instant::now();
-                *current = Observation::read(stream, &self.atspi).await?;
-                timing.observe_ms += start.elapsed().as_millis();
-                if progress.failures > 0 {
-                    break;
-                }
-                continue;
-            }
-            let target = current.scene.id();
-            let arriving = Instant::now();
-            let arrived = self
-                .wait_for_pointer_arrival(
-                    epoch,
-                    || {
-                        indicator.update(
-                            if step == Step::Wait {
-                                "waiting"
-                            } else {
-                                "acting"
-                            },
-                            number,
-                            Some(&step),
-                        )
-                    },
-                    || current.scene.recheck(&self.atspi),
-                )
-                .await?;
-            timing.arrive_ms += arriving.elapsed().as_millis();
-            if !arrived {
-                *had_error = true;
-                progress.record(raw, "rejected", "Reassess the changed workspace")?;
-                self.freeze_hud_for_capture(epoch, number).await?;
-                let start = Instant::now();
-                *current = Observation::read(stream, &self.atspi).await?;
-                timing.observe_ms += start.elapsed().as_millis();
-                break;
-            }
-            timing.first_input.get_or_insert_with(Instant::now);
-            self.dispatch_step(
-                &step,
-                epoch,
-                target,
-                launch.as_ref().map(|(_, path)| path.as_str()),
-                pointer,
-                keyboard,
-            )
-            .await?;
-            let points = step.points();
-            if let [point] = points.as_slice() {
-                *last_point = Some(*point);
-            }
-            timing.act_ms += acting.elapsed().as_millis();
-            let has_more = idx + 1 < total;
-            // Between intra-batch deterministic keyboard/move steps, defer capture until the batch ends.
-            if has_more
-                && matches!(
-                    step,
-                    Step::Key(_) | Step::Text(_) | Step::Submit(_) | Step::Move(..)
-                )
-            {
-                executed.push(raw.clone());
-                progress.record(raw, "changed", "Batched step executed")?;
-                continue;
-            }
-            self.freeze_hud_for_capture(epoch, number).await?;
-            let observing = Instant::now();
-            let expected = launch.map(LaunchTarget::from_entry);
-            let verified = |focus: Option<&Window>| match &step {
-                Step::Focus(id) => focus.is_some_and(|w| w.id == *id),
-                Step::Launch(app) => expected
-                    .as_ref()
-                    .is_some_and(|target| target.verified(app, focus)),
-                _ => true,
-            };
-            let (next, pixels) = if matches!(step, Step::Launch(_) | Step::Focus(_)) {
-                let until = Instant::now()
-                    + Duration::from_millis(if expected.is_some() { 8000 } else { 1250 });
-                // Give a running app time to open a new window before raising an old one.
-                let reuse = Instant::now() + Duration::from_millis(1500);
-                while Instant::now() < until {
-                    ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-                    let windows = Scene::active_windows().await?;
-                    if verified(windows.iter().find(|w| w.is_focused)) {
-                        break;
-                    }
-                    if desktop::launches_unfocused()
-                        && matches!(step, Step::Launch(_))
-                        && let Some(window) = windows.iter().find(|w| {
-                            verified(Some(w))
-                                && (Instant::now() >= reuse
-                                    || !current.scene.windows.iter().any(|old| old.id == w.id))
-                        })
-                    {
-                        desktop::focus_window(window.id).await?;
-                    }
-                    sleep(Duration::from_millis(25)).await;
-                }
-                (Observation::read(stream, &self.atspi).await?, false)
-            } else if step == Step::Wait {
-                (Observation::read(stream, &self.atspi).await?, false)
-            } else {
-                match current.wait_for_visual_settle(stream, &step).await? {
-                    Some((frame, pixels)) => {
-                        let scene = Scene::read_with(&self.atspi).await?;
-                        if current.scene.same_target(&scene) {
-                            (Observation { scene, frame }, pixels)
-                        } else {
-                            // Actions can legitimately change focus or workspace. Discard
-                            // transitional pixels and capture the new target from scratch.
-                            drop(frame);
-                            let next = Observation::capture(stream, scene, &self.atspi).await?;
-                            let pixels = current.reacted(&next.frame, &step);
-                            (next, pixels)
-                        }
-                    }
-                    // A slow capture may miss the polling window. Never reuse a stale frame.
-                    None => {
-                        let next = Observation::read(stream, &self.atspi).await?;
-                        let pixels = current.reacted(&next.frame, &step);
-                        (next, pixels)
-                    }
-                }
-            };
-            timing.observe_ms += observing.elapsed().as_millis();
-            let changed = if let Step::Place(id, ..) = step {
-                // Other pixels may change too, so only the window's own position counts.
-                current.scene.layout(id) != next.scene.layout(id)
-            } else {
-                pixels
-                    || !current.scene.same_target(&next.scene)
-                    || current.scene.access != next.scene.access
-            };
-            let unexpected_focus =
-                target != next.scene.id() && !matches!(step, Step::Focus(_) | Step::Launch(_));
-            if !verified(next.scene.focus()) {
-                *had_error = true;
-                progress.record(
-                    raw,
-                    "no_effect",
-                    "Focus or launch unverified. Check the new screen",
-                )?;
-            } else if step == Step::Wait {
-                progress.record(raw, "waited", "Check the latest screen")?;
-            } else if changed || matches!(step, Step::Move(..) | Step::Focus(_) | Step::Launch(_)) {
-                executed.push(raw.clone());
-                progress.record(raw, "changed", "Verify the visible result")?;
-            } else {
-                *had_error = true;
-                progress.record(
-                    raw,
-                    "no_effect",
-                    "Screen unchanged. Reassess and try another method",
-                )?;
-            }
-            *current = next;
-            if progress.failures > 0 || unexpected_focus {
-                break;
-            }
-        }
-        Ok(())
+        coordinator::run_pipeline(
+            self,
+            goal,
+            epoch,
+            recording_focus,
+            coordinator::PipelineBackends {
+                perception: perception::DesktopPerception::new(self, epoch),
+                planner: planner::ProviderPlanner::new(self, epoch),
+                executor: executor::DesktopExecutor::new(self),
+                hooks: coordinator::DesktopHooks,
+            },
+        )
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::executor::{DesktopExecutor, InputPart, KeySink, type_text_checked};
     use super::*;
+    use crate::provider::Input;
     use futures_util::FutureExt;
+    use tokio::time::sleep;
+
+    impl Engine {
+        async fn dispatch_step(
+            &self,
+            step: &Step,
+            epoch: u64,
+            expected_focus: Option<u64>,
+            launch: Option<&str>,
+            pointer: &mut Option<Mouse>,
+            keyboard: &mut Option<Keyboard>,
+        ) -> Result<()> {
+            let mut exec = DesktopExecutor::from_parts(self, pointer.take(), keyboard.take());
+            let result = exec
+                .dispatch_step(step, epoch, expected_focus, launch)
+                .await;
+            (*pointer, *keyboard) = exec.into_parts();
+            result
+        }
+    }
 
     #[test]
     fn mascot_coordinates_and_control_event_are_distinct_from_pointer_motion() {
@@ -2159,7 +1456,7 @@ for line in sys.stdin:
             });
             let weak = Arc::downgrade(&frame);
             let mut stream = vec![frame].into_iter();
-            let result = Observation::capture_checked(&mut stream, focused_scene(), || async {
+            let result = Observation::capture_checked(&mut stream, &focused_scene(), || async {
                 assert!(weak.upgrade().is_some());
                 let mut after = focused_scene();
                 match failure {
@@ -2444,12 +1741,12 @@ log.write("EOF\n")
             })
         };
         let current = Observation {
-            scene: Scene {
+            scene: Arc::new(Scene {
                 workspace: 1,
                 windows: vec![],
                 access: Access::default(),
                 output: output(),
-            },
+            }),
             frame: frame(1),
         };
         let mut frames = vec![frame(1), frame(40), frame(90)].into_iter();

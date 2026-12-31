@@ -21,6 +21,9 @@ use uuid::Uuid;
 pub mod parakeet;
 pub mod privacy;
 pub mod safe_message;
+pub mod task_event;
+
+pub use task_event::{TaskEvent, TaskEventKind};
 
 pub const VERSION: u8 = 2;
 pub const LIVE_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";

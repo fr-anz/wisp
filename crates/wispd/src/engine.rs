@@ -13,15 +13,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
 use wisp_protocol::{
     BUILD_ID, Command, ControlState, DaemonMode, MicrophoneStatus, ProviderKind, ProviderStatus,
-    SpeechMode, SpeechStatus, StatusSnapshot, SttBackend, VERSION,
+    SpeechMode, SpeechStatus, StatusSnapshot, SttBackend, TaskEvent, VERSION,
 };
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -109,6 +109,8 @@ pub struct Engine {
     cancel: watch::Sender<u64>,
     microphones: watch::Sender<usize>,
     control: watch::Sender<ControlState>,
+    task_events: broadcast::Sender<TaskEvent>,
+    next_task_id: AtomicU64,
     hud_frozen: watch::Sender<(u64, u64)>,
     hud_watchers: AtomicUsize,
     busy: tokio::sync::Mutex<()>,
@@ -245,6 +247,8 @@ impl Engine {
             cancel: watch::channel(0).0,
             microphones: watch::channel(0).0,
             control: watch::channel(ControlState::idle(0)).0,
+            task_events: broadcast::channel(64).0,
+            next_task_id: AtomicU64::new(1),
             hud_frozen: watch::channel((0, 0)).0,
             hud_watchers: AtomicUsize::new(0),
             busy: tokio::sync::Mutex::new(()),
@@ -255,6 +259,10 @@ impl Engine {
             .as_deref()
             .or(state.settings.audio_source.as_deref())
             .filter(|s| *s != "default")
+    }
+
+    pub(super) fn next_task_id(&self) -> u64 {
+        self.next_task_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub async fn warm_background(&self) {
