@@ -1,4 +1,4 @@
-// Window list, focus and workspaces for Wisp on GNOME, plus pinning of the Wisp HUD.
+// Window list, focus, placement and workspaces for Wisp on GNOME, plus pinning of the Wisp HUD.
 // It never captures the screen or injects input: those go through the portal, with the user's consent.
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -23,6 +23,12 @@ const IFACE = `<node>
     </method>
     <method name="UnregisterHudParent"><arg type="u" name="hud_pid" direction="in"/></method>
     <method name="FocusWindow"><arg type="t" name="id" direction="in"/></method>
+    <method name="PlaceWindow">
+      <arg type="t" name="id" direction="in"/>
+      <arg type="u" name="x" direction="in"/>
+      <arg type="u" name="y" direction="in"/>
+      <arg type="b" name="placed" direction="out"/>
+    </method>
     <method name="FocusWorkspace"><arg type="u" name="index" direction="in"/></method>
   </interface>
 </node>`;
@@ -347,6 +353,7 @@ export default class WispExtension extends Extension {
                 is_focused: window === focus,
                 workspace_id: window.is_on_all_workspaces() || !workspace ? active : workspace.index() + 1,
                 layout: {
+                    movable: window.allows_move(),
                     tile_pos_in_workspace_view: [frame.x - area.x, frame.y - area.y],
                     window_offset_in_tile: [0, 0],
                     window_size: [frame.width, frame.height],
@@ -379,6 +386,35 @@ export default class WispExtension extends Extension {
         if (!window)
             throw invalid(`No window with id ${id}`);
         Main.activateWindow(window);
+    }
+
+    // Moves the top-left corner to a point in thousandths of the primary monitor, on screen.
+    // A maximized or tiled window is restored first. That takes effect only once its app has
+    // redrawn, so this returns false and the caller asks again.
+    PlaceWindow(id, x, y) {
+        const window = this.listed().find(w => w.get_id() === id);
+        if (!window)
+            throw invalid(`No window with id ${id}`);
+        if (!window.allows_move())
+            throw invalid('This window cannot be moved');
+        if (window.maximized_horizontally || window.maximized_vertically) {
+            // GNOME 49 dropped the flags argument.
+            if (window.unmaximize.length)
+                window.unmaximize(Meta.MaximizeFlags.BOTH);
+            else
+                window.unmaximize();
+            return false;
+        }
+        const primary = global.display.get_primary_monitor();
+        const monitor = global.display.get_monitor_geometry(primary);
+        const area = window.get_work_area_for_monitor(primary);
+        const frame = window.get_frame_rect();
+        const at = (start, size, part) => start + Math.round(size * part / 1000);
+        const fit = (point, start, room, size) => Math.max(start, Math.min(point, start + room - size));
+        window.move_frame(true,
+            fit(at(monitor.x, monitor.width, x), area.x, area.width, frame.width),
+            fit(at(monitor.y, monitor.height, y), area.y, area.height, frame.height));
+        return true;
     }
 
     FocusWorkspace(index) {

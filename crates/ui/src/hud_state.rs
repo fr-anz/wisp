@@ -497,6 +497,7 @@ impl HudState {
                 "Type" | "Key" => "Typing",
                 "Launch" => "Opening",
                 "Focus" => "Focusing",
+                "Place" => "Moving window",
                 "Workspace" => "Switching",
                 _ => "Waiting",
             },

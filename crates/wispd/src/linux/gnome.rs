@@ -19,6 +19,7 @@ trait WispShell {
     fn snapshot(&self) -> zbus::Result<String>;
     fn hud_capabilities(&self) -> zbus::Result<String>;
     fn focus_window(&self, id: u64) -> zbus::Result<()>;
+    fn place_window(&self, id: u64, x: u32, y: u32) -> zbus::Result<bool>;
     fn focus_workspace(&self, index: u32) -> zbus::Result<()>;
 }
 
@@ -120,6 +121,10 @@ pub(super) async fn focus_window(id: u64) -> Result<()> {
     call(async { proxy().await?.focus_window(id).await }).await
 }
 
+pub(super) async fn place_window(id: u64, x: u32, y: u32) -> Result<bool> {
+    call(async { proxy().await?.place_window(id, x, y).await }).await
+}
+
 pub(super) async fn focus_workspace(index: u8) -> Result<()> {
     call(async { proxy().await?.focus_workspace(index.into()).await }).await
 }
@@ -145,6 +150,10 @@ mod tests {
             assert_eq!(id, u64::MAX);
         }
 
+        fn place_window(&self, id: u64, x: u32, y: u32) -> bool {
+            (id, x, y) == (u64::MAX, 0, 999)
+        }
+
         fn focus_workspace(&self, index: u32) {
             assert_eq!(index, u32::MAX);
         }
@@ -168,6 +177,8 @@ mod tests {
         assert_eq!(caps.snapshot_pinning, Some(false));
         assert!(!caps.hud_pinning?);
         call(shell.focus_window(u64::MAX)).await?;
+        assert!(call(shell.place_window(u64::MAX, 0, 999)).await?);
+        assert!(!call(shell.place_window(7, 0, 0)).await?);
         call(shell.focus_workspace(u32::MAX)).await?;
         Ok(())
     }
