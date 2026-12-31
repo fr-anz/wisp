@@ -70,14 +70,12 @@ impl ReplyTiming {
         }
         let from = self.text.len();
         self.text.push_str(delta);
-        // A command is complete at its closing quote. Models follow the order of the schema's
-        // fields, which is not fixed, so accept the first of `actions` or an action's `text`.
+        // A command is complete at its closing quote. An action's `text` is only a note.
         let ready = delta.match_indices('"').any(|(i, _)| {
             let so_far = &self.text[..=from + i];
             let filled = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
             let parse = |end| serde_json::from_str::<Value>(&format!("{so_far}{end}"));
             parse("]}").is_ok_and(|v| filled(&v["actions"][0]))
-                || parse("}").is_ok_and(|v| v["kind"] == "action" && filled(&v["text"]))
         });
         if ready {
             self.first_action_ms = Some(elapsed_ms);
@@ -140,7 +138,7 @@ mod tests {
     fn first_action_is_marked_when_its_command_is_complete() {
         let reply = feed(&[
             "{\"kind\":\"act",
-            "ion\",\"text\":\"type a, \\\"b\\\"",
+            "ion\",\"text\":\"saw a, \\\"b\\\"",
             ", c",
             "\",\"actions\":[\"type a",
             "\"]}",
@@ -153,7 +151,7 @@ mod tests {
         ]);
         assert_eq!(actions_first.first_action_ms, Some(2));
         assert_eq!(reply.first_text_ms, Some(0));
-        assert_eq!(reply.first_action_ms, Some(3));
+        assert_eq!(reply.first_action_ms, Some(4));
         // The whole reply can also arrive at once.
         let whole =
             feed(&["{ \"kind\": \"action\", \"text\": \"wait\", \"actions\": [\"wait\"] }"]);
@@ -183,7 +181,7 @@ mod tests {
         step.infer_ms = 5;
         step.steps = vec!["Type:changed".into(), "Key:no_effect".into()];
         step.reply
-            .push("{\"kind\":\"action\",\"text\":\"type hunter2\",", 4);
+            .push("{\"kind\":\"action\",\"actions\":[\"type hunter2\",", 4);
         assert_eq!(
             step.line(),
             "drive observe_ms=3 encode_ms=0 infer_ms=5 act_ms=0 arrive_ms=0 first_text_ms=4 first_action_ms=4 steps=Type:changed,Key:no_effect"
