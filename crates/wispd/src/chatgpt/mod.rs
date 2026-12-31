@@ -235,16 +235,8 @@ impl Account {
             .collect::<Vec<_>>()
             .join("\n"))
     }
-    pub async fn infer(
-        &mut self,
-        input: Input<'_>,
-        check: impl FnOnce() -> Result<()>,
-    ) -> Result<Proposal> {
-        self.infer_streaming(input, check, |_| {}).await
-    }
-
     /// Deltas are unvalidated previews. Only the completed proposal can be executed.
-    pub async fn infer_streaming(
+    pub async fn infer(
         &mut self,
         input: Input<'_>,
         check: impl FnOnce() -> Result<()>,

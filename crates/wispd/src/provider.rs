@@ -523,18 +523,21 @@ impl Provider {
             _ => bail!(SafeMessage::PROVIDER_LOGOUT),
         }
     }
+    /// `on_delta` gets unvalidated pieces of a streamed reply. Providers that do not stream never
+    /// call it, and only the returned proposal may be executed.
     pub async fn infer(
         &mut self,
         input: Input<'_>,
         check: impl Fn() -> Result<()>,
         mut cancel: tokio::sync::watch::Receiver<u64>,
+        mut on_delta: impl FnMut(&str),
     ) -> Result<Proposal> {
         // Only repeat inference on the same frame. Desktop dispatch is outside this loop.
         let mut delays = [250, 500].into_iter();
         loop {
             check()?;
             let result = match self {
-                Self::ChatGpt(a) => a.infer(input, &check).await,
+                Self::ChatGpt(a) => a.infer(input, &check, &mut on_delta).await,
                 Self::Compatible(c) => c.infer(input, &check).await,
                 Self::Disabled(reason) => bail!(*reason),
             };
@@ -766,6 +769,7 @@ mod tests {
             },
             || Ok(()),
             cancel,
+            |_| panic!("This provider does not stream"),
         );
         let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(server, client)

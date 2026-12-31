@@ -1,5 +1,6 @@
 //! Bounded, locally validated desktop control. Only this module accepts pointer proposals.
 mod portal;
+mod timing;
 mod wayland;
 use super::{Engine, Permit};
 use crate::{
@@ -16,6 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{process::Stdio, sync::Arc, time::Duration};
+use timing::{StepTiming, TaskTiming};
 use tokio::{
     process::Command,
     sync::Mutex as AsyncMutex,
@@ -663,24 +665,6 @@ impl Step {
     }
 }
 
-#[derive(Default)]
-struct StepTiming {
-    observe_ms: u128,
-    encode_ms: u128,
-    infer_ms: u128,
-    act_ms: u128,
-}
-impl Drop for StepTiming {
-    fn drop(&mut self) {
-        if std::env::var("WISP_PROFILE").as_deref() == Ok("1") {
-            eprintln!(
-                "drive observe_ms={} encode_ms={} infer_ms={} act_ms={}",
-                self.observe_ms, self.encode_ms, self.infer_ms, self.act_ms
-            );
-        }
-    }
-}
-
 struct DriveSession {
     stream: Stream,
     current: Observation,
@@ -957,6 +941,7 @@ impl Engine {
         recording_focus: Option<&crate::voice::Focus>,
     ) -> Result<String> {
         ensure!(safe(goal, 1024), "Expected a plain text goal");
+        let mut task = TaskTiming::start();
         let started = Instant::now();
         let mut initial = Scene::read_with(&self.atspi).await?;
         let desktop_id = |app: &str| {
@@ -1034,6 +1019,7 @@ impl Engine {
                     ok = false;
                     break;
                 }
+                task.input_at(Some(Instant::now()));
                 self.dispatch_step(
                     &step,
                     epoch,
@@ -1089,10 +1075,7 @@ impl Engine {
         };
         let mut observe_ms = initial_ms + started.elapsed().as_millis();
         if let Some(skill) = cached_skill {
-            let mut replay_timing = StepTiming {
-                observe_ms,
-                ..Default::default()
-            };
+            let mut replay_timing = StepTiming::after_observing(observe_ms);
             observe_ms = 0;
             let replayed = self
                 .execute_steps(
@@ -1103,6 +1086,7 @@ impl Engine {
                     &mut replay_timing,
                 )
                 .await;
+            task.input_at(replay_timing.first_input);
             if replayed.is_ok()
                 && !session.had_error
                 && session.progress.actions == skill.steps.len()
@@ -1147,10 +1131,7 @@ impl Engine {
         let model = provider.vision_model().await?;
         let limit = 25;
         for turn in 0..=limit {
-            let mut timing = StepTiming {
-                observe_ms,
-                ..Default::default()
-            };
+            let mut timing = StepTiming::after_observing(observe_ms);
             observe_ms = 0;
             let DriveSession {
                 current,
@@ -1180,6 +1161,8 @@ impl Engine {
             }
             indicator.update("thinking", number, None);
             timing.encode_ms = encode.elapsed().as_millis();
+            task.requests += 1;
+            let profile = timing::enabled();
             let infer = Instant::now();
             let reply = provider
                 .infer(
@@ -1189,6 +1172,11 @@ impl Engine {
                     },
                     check,
                     self.cancel.subscribe(),
+                    |delta| {
+                        if profile {
+                            timing.reply.push(delta, infer.elapsed().as_millis());
+                        }
+                    },
                 )
                 .await;
             timing.infer_ms = infer.elapsed().as_millis();
@@ -1228,8 +1216,11 @@ impl Engine {
             }
             ensure!(turn < limit, "Stopped after {limit} attempts");
             let actions: Vec<String> = reply.steps().into_iter().map(str::to_owned).collect();
-            self.execute_steps(&actions, epoch, &indicator, &mut session, &mut timing)
-                .await?;
+            let executed = self
+                .execute_steps(&actions, epoch, &indicator, &mut session, &mut timing)
+                .await;
+            task.input_at(timing.first_input);
+            executed?;
         }
         unreachable!()
     }
@@ -1323,7 +1314,8 @@ impl Engine {
                 continue;
             }
             let target = current.scene.id();
-            if !self
+            let arriving = Instant::now();
+            let arrived = self
                 .wait_for_pointer_arrival(
                     epoch,
                     || {
@@ -1339,8 +1331,9 @@ impl Engine {
                     },
                     || current.scene.recheck(&self.atspi),
                 )
-                .await?
-            {
+                .await?;
+            timing.arrive_ms += arriving.elapsed().as_millis();
+            if !arrived {
                 *had_error = true;
                 progress.record(raw, "rejected", "Reassess the changed workspace")?;
                 self.freeze_hud_for_capture(epoch, number).await?;
@@ -1349,6 +1342,7 @@ impl Engine {
                 timing.observe_ms += start.elapsed().as_millis();
                 break;
             }
+            timing.first_input.get_or_insert_with(Instant::now);
             self.dispatch_step(
                 &step,
                 epoch,
