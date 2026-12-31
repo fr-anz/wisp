@@ -1,5 +1,5 @@
 //! Timings printed to standard error when `WISP_PROFILE=1`. `scripts/measure-tasks.py` reads them.
-//! They hold numbers only: never goals, typed text, window titles or model replies.
+//! They hold numbers and kinds of action only: never goals, typed text, window titles or replies.
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -22,6 +22,8 @@ pub(super) struct StepTiming {
     /// Waiting for the mascot to land and checking the screen again.
     pub arrive_ms: u128,
     pub reply: ReplyTiming,
+    /// Each action's kind and result, such as `Click:changed`.
+    pub steps: Vec<String>,
     /// When this step first sent an action to the desktop.
     pub first_input: Option<Instant>,
 }
@@ -33,7 +35,7 @@ impl StepTiming {
     }
     fn line(&self) -> String {
         format!(
-            "drive observe_ms={} encode_ms={} infer_ms={} act_ms={} arrive_ms={} first_text_ms={} first_action_ms={}",
+            "drive observe_ms={} encode_ms={} infer_ms={} act_ms={} arrive_ms={} first_text_ms={} first_action_ms={} steps={}",
             self.observe_ms,
             self.encode_ms,
             self.infer_ms,
@@ -41,6 +43,7 @@ impl StepTiming {
             self.arrive_ms,
             or_dash(self.reply.first_text_ms),
             or_dash(self.reply.first_action_ms),
+            self.steps.join(","),
         )
     }
 }
@@ -67,11 +70,14 @@ impl ReplyTiming {
         }
         let from = self.text.len();
         self.text.push_str(delta);
-        // `text` repeats the first command, so the comma after it means that command is complete.
-        let ready = delta.match_indices(',').any(|(i, _)| {
-            let fields = format!("{}}}", &self.text[..from + i]);
-            serde_json::from_str::<Value>(&fields)
-                .is_ok_and(|v| v["kind"] == "action" && v["text"].is_string())
+        // A command is complete at its closing quote. Models follow the order of the schema's
+        // fields, which is not fixed, so accept the first of `actions` or an action's `text`.
+        let ready = delta.match_indices('"').any(|(i, _)| {
+            let so_far = &self.text[..=from + i];
+            let filled = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+            let parse = |end| serde_json::from_str::<Value>(&format!("{so_far}{end}"));
+            parse("]}").is_ok_and(|v| filled(&v["actions"][0]))
+                || parse("}").is_ok_and(|v| v["kind"] == "action" && filled(&v["text"]))
         });
         if ready {
             self.first_action_ms = Some(elapsed_ms);
@@ -139,6 +145,13 @@ mod tests {
             "\",\"actions\":[\"type a",
             "\"]}",
         ]);
+        let actions_first = feed(&[
+            "{\"actions\":[\"",
+            "type a, \\\"b",
+            "\\\"\",\"key Return",
+            "\"],\"kind\":\"action\",\"text\":\"type a\"}",
+        ]);
+        assert_eq!(actions_first.first_action_ms, Some(2));
         assert_eq!(reply.first_text_ms, Some(0));
         assert_eq!(reply.first_action_ms, Some(3));
         // The whole reply can also arrive at once.
@@ -155,6 +168,8 @@ mod tests {
                 "\"actions\":[]}",
             ][..],
             &["{\"kind\":\"action\",\"text\":\"click 1 2"][..],
+            &["{\"actions\":[\"click 1 2"][..],
+            &["{\"actions\":[],", "\"kind\":\"answer\",\"text\":\"Done\"}"][..],
         ] {
             let reply = feed(deltas);
             assert_eq!(reply.first_text_ms, Some(0));
@@ -163,14 +178,15 @@ mod tests {
     }
 
     #[test]
-    fn printed_lines_hold_numbers_only() {
+    fn printed_lines_hold_numbers_and_kinds_only() {
         let mut step = StepTiming::after_observing(3);
         step.infer_ms = 5;
+        step.steps = vec!["Type:changed".into(), "Key:no_effect".into()];
         step.reply
             .push("{\"kind\":\"action\",\"text\":\"type hunter2\",", 4);
         assert_eq!(
             step.line(),
-            "drive observe_ms=3 encode_ms=0 infer_ms=5 act_ms=0 arrive_ms=0 first_text_ms=4 first_action_ms=4"
+            "drive observe_ms=3 encode_ms=0 infer_ms=5 act_ms=0 arrive_ms=0 first_text_ms=4 first_action_ms=4 steps=Type:changed,Key:no_effect"
         );
         let mut task = TaskTiming::start();
         let first = task.started + Duration::from_millis(7);

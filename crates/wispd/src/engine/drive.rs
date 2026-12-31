@@ -326,6 +326,18 @@ impl Progress {
             Err(error) => Err(error),
         }
     }
+    /// Each result since `from` as `Kind:status`, without what was typed, opened or pointed at.
+    fn kinds(&self, from: usize) -> Vec<String> {
+        self.history[from..]
+            .iter()
+            .map(|entry| {
+                let step = entry["step"].as_str().and_then(|raw| Step::parse(raw).ok());
+                let label = step.map_or("Invalid".into(), |step| step.label());
+                let kind = label.split(' ').next().unwrap_or_default();
+                format!("{kind}:{}", entry["status"].as_str().unwrap_or_default())
+            })
+            .collect()
+    }
     fn attempt(&mut self, step: &Step) -> Result<()> {
         self.waits = if *step == Step::Wait {
             self.waits + 1
@@ -1216,9 +1228,13 @@ impl Engine {
             }
             ensure!(turn < limit, "Stopped after {limit} attempts");
             let actions: Vec<String> = reply.steps().into_iter().map(str::to_owned).collect();
+            let before = session.progress.history.len();
             let executed = self
                 .execute_steps(&actions, epoch, &indicator, &mut session, &mut timing)
                 .await;
+            if profile {
+                timing.steps = session.progress.kinds(before);
+            }
             task.input_at(timing.first_input);
             executed?;
         }
@@ -2575,6 +2591,28 @@ log.write("EOF\n")
         );
         let data = context.to_string();
         assert!(!data.contains("Fixture") && !data.contains("pid"));
+    }
+    #[test]
+    fn profiled_kinds_leave_out_everything_private() {
+        let mut progress = Progress::default();
+        progress.record("wait", "waited", "").unwrap();
+        for (raw, status) in [
+            ("type hunter2", "changed"),
+            ("key Ctrl+s", "no_effect"),
+            ("launch org.example.Private App", "changed"),
+            ("hunter2 is not a command", "rejected"),
+        ] {
+            progress.record(raw, status, "note").unwrap();
+        }
+        assert_eq!(
+            progress.kinds(1),
+            [
+                "Type:changed",
+                "Key:no_effect",
+                "Launch:changed",
+                "Invalid:rejected"
+            ]
+        );
     }
     #[test]
     fn bounded_vocabulary() {

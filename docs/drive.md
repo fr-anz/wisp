@@ -47,4 +47,4 @@ Use `wisp watch-control --json` for activity events, `wisp watch-control` for on
 
 `python3 scripts/measure-tasks.py` runs four fixed tasks three times and prints where the time went. It uses your own provider and really controls the desktop, so quit Wisp first and leave the mouse and keyboard alone. Model requests may cost money. Saved workflows are set aside during the run and put back afterwards.
 
-The script starts the daemon with `WISP_PROFILE=1`, which prints one line of timings per model request and one per task to standard error. These lines hold numbers only, never goals, typed text, window titles or replies.
+The script starts the daemon with `WISP_PROFILE=1`, which prints one line of timings per model request and one per task to standard error. These lines hold numbers and kinds of action only, never goals, typed text, window titles or replies.

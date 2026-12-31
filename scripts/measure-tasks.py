@@ -6,7 +6,8 @@
 
 It uses your own provider and really controls the desktop, so leave the mouse and keyboard
 alone while it runs. Model requests may cost money. Quit Wisp first: the script starts its own
-daemon with WISP_PROFILE=1. Only timings are printed, never replies or window titles.
+daemon with WISP_PROFILE=1. Only timings and kinds of action are printed,
+never replies, typed text or window titles.
 """
 
 import argparse
@@ -26,8 +27,8 @@ TASKS = {
     "keyboard": "Open the calculator, work out 12 times 34 and tell me the result, then close the calculator.",
     "mixed": "Open Files, click the Documents folder, then close that window.",
 }
-COLUMNS = ("total", "first input", "requests", "screen", "model", "acting", "landing", "other", "early")
-FIELD = re.compile(r"(\w+)=(\d+|-)")
+COLUMNS = ("total", "first input", "requests", "actions", "failed", "screen", "model", "acting", "landing", "other", "early")
+FIELD = re.compile(r"(\w+)=(\d+|-)(?= |$)")
 
 
 def summarize(lines):
@@ -37,6 +38,7 @@ def summarize(lines):
         kind, _, rest = line.partition(" ")
         fields = {k: None if v == "-" else int(v) for k, v in FIELD.findall(rest)}
         if kind == "drive":
+            fields["steps"] = re.findall(r"\w+:\w+", rest)
             steps.append(fields)
         elif kind == "task":
             task = fields
@@ -46,6 +48,7 @@ def summarize(lines):
     def total(key):
         return sum(step[key] for step in steps)
 
+    trail = [name for step in steps for name in step["steps"]]
     screen = total("observe_ms") + total("encode_ms")
     model, acting = total("infer_ms"), total("act_ms")
     early = [s["infer_ms"] - s["first_action_ms"] for s in steps if s["first_action_ms"] is not None]
@@ -53,6 +56,9 @@ def summarize(lines):
         "total": task["total_ms"],
         "first input": task["first_input_ms"],
         "requests": task["requests"],
+        "actions": len(trail),
+        "failed": sum(step.endswith((":no_effect", ":rejected")) for step in trail),
+        "trail": trail,
         "screen": screen,
         "model": model,
         "acting": acting,
@@ -143,6 +149,10 @@ def main():
         if saved.exists():
             saved.replace(skills)
     print(table(results))
+    print("\nLongest run of each task, action by action:")
+    for name, runs in results.items():
+        longest = max((r["trail"] for _, r in runs if r), key=len, default=[])
+        print(f"- {name}: {' '.join(longest) or 'no actions'}")
     print("\nTimes are medians in milliseconds. `landing` is part of `acting`. `early` is how much sooner")
     print("the first action was ready than the full reply, and is empty if the provider does not stream.")
 
