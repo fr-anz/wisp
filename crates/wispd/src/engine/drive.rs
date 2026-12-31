@@ -638,19 +638,36 @@ impl Observation {
     ) -> Result<Self> {
         Self::capture_checked(stream, &scene, || Scene::read_with(atspi)).await
     }
+    /// Looks again when a window opens, closes or takes focus meanwhile, so the pixels always
+    /// match the scene that passed the password check.
     async fn capture_checked<F: Future<Output = Result<Scene>>>(
         stream: &mut impl FrameSource,
         before: &Scene,
-        check: impl FnOnce() -> F,
+        mut check: impl FnMut() -> F,
     ) -> Result<Self> {
-        let frame = stream.next_frame().await?;
-        let scene = check().await?;
-        ensure!(before.same_target(&scene), "Desktop changed during capture");
-        ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
-        Ok(Self {
-            scene: Arc::new(scene),
-            frame,
-        })
+        let mut changed = None;
+        for _ in 0..4 {
+            let frame = stream.next_frame().await?;
+            let scene = check().await?;
+            let expected = changed.as_ref().unwrap_or(before);
+            // The stream was started for one output and orientation.
+            ensure!(
+                expected.output == scene.output,
+                "Desktop changed during capture"
+            );
+            if expected.same_target(&scene) {
+                ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
+                return Ok(Self {
+                    scene: Arc::new(scene),
+                    frame,
+                });
+            }
+            drop(frame);
+            changed = Some(scene);
+            // A new window fades in for about this long.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        bail!("Desktop changed during capture")
     }
     fn reacted(&self, frame: &Frame, step: &Step) -> bool {
         self.frame.size != frame.size
@@ -1471,8 +1488,6 @@ for line in sys.stdin:
             "sensitive",
             "incomplete",
             "unavailable",
-            "workspace",
-            "focus",
             "output",
         ] {
             let frame = Arc::new(Frame {
@@ -1486,8 +1501,6 @@ for line in sys.stdin:
                 assert!(weak.upgrade().is_some());
                 let mut after = focused_scene();
                 match failure {
-                    "workspace" => after.workspace += 1,
-                    "focus" => after.windows[0].is_focused = false,
                     "output" => after.output.transform = "Flipped180".into(),
                     "password manager" => {
                         after.windows[0].app_id = "Bitwarden".into();
@@ -1501,6 +1514,77 @@ for line in sys.stdin:
             assert!(result.is_err(), "{failure}");
             assert!(weak.upgrade().is_none(), "{failure}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_change_during_capture_looks_again() {
+        let frames = |count: u8| {
+            (1..=count)
+                .map(|shade| {
+                    Arc::new(Frame {
+                        size: (1, 1),
+                        rgb: vec![shade; 3],
+                        started: std::time::Instant::now(),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let with_window = |id| {
+            let mut scene = focused_scene();
+            scene.windows[0].is_focused = false;
+            let mut opened = focused_scene().windows.remove(0);
+            opened.id = id;
+            scene.windows.push(opened);
+            scene
+        };
+
+        // The window opens during the first look, so only the second frame shows it.
+        let next = Observation::capture_checked(&mut frames(4), &focused_scene(), || async {
+            Ok(with_window(9))
+        })
+        .await
+        .unwrap();
+        assert_eq!(next.frame.rgb[0], 2);
+        assert_eq!(next.scene.id(), Some(9));
+
+        // A password box on the second look still ends it, and no pixels are kept.
+        let mut looks = 0;
+        let mut stream = frames(4);
+        let kept: Vec<_> = stream.as_slice().iter().map(Arc::downgrade).collect();
+        let result = Observation::capture_checked(&mut stream, &focused_scene(), || {
+            looks += 1;
+            let mut scene = with_window(9);
+            let access = Access::from_value(json!({"status":"sensitive"}));
+            let second = looks == 2;
+            async move {
+                if second {
+                    scene.access = access?;
+                }
+                Ok(scene)
+            }
+        })
+        .await;
+        assert_eq!(
+            result.err().unwrap().downcast_ref::<SafeMessage>(),
+            Some(&SafeMessage::SENSITIVE_FIELDS)
+        );
+        assert_eq!(looks, 2);
+        assert!(kept[..2].iter().all(|frame| frame.upgrade().is_none()));
+
+        // A desktop that never settles still ends the task.
+        let mut looks = 0;
+        let result = Observation::capture_checked(&mut frames(9), &focused_scene(), || {
+            looks += 1;
+            let scene = with_window(looks + 100);
+            async move { Ok(scene) }
+        })
+        .await;
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Desktop changed during capture"
+        );
+        assert_eq!(looks, 4);
     }
 
     /// Runs a drag the way `handle_delayed` does and stops it after `after`.
