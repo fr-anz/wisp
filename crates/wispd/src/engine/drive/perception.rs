@@ -26,6 +26,11 @@ pub(super) trait PerceptionBackend {
         scene: Arc<Scene>,
     ) -> impl Future<Output = Result<Arc<Observation>>> + Send;
     fn recheck(&mut self, expected: &Scene) -> impl Future<Output = Result<bool>> + Send;
+    fn wait_until_still(
+        &mut self,
+        previous: &Observation,
+        step: &Step,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn observe_fresh(&mut self) -> impl Future<Output = Result<Arc<Observation>>> + Send;
     fn active_windows(&mut self) -> impl Future<Output = Result<Vec<Window>>> + Send;
     fn observe_settle(
@@ -74,6 +79,11 @@ impl PerceptionBackend for DesktopPerception<'_> {
 
     async fn recheck(&mut self, expected: &Scene) -> Result<bool> {
         expected.recheck(&self.engine.atspi).await
+    }
+
+    async fn wait_until_still(&mut self, previous: &Observation, step: &Step) -> Result<()> {
+        let stream = self.stream.as_mut().context("Capture has not started")?;
+        previous.wait_until_still(stream, step).await
     }
 
     async fn observe_fresh(&mut self) -> Result<Arc<Observation>> {
@@ -222,16 +232,17 @@ pub(super) async fn run_perception<B: PerceptionBackend>(
             }
             PerceptionCommand::ObserveFresh {
                 step_number,
-                freeze_hud,
+                opened,
                 ..
             } => {
-                let frozen = if freeze_hud {
-                    cancellable!(backend.freeze_hud(task_id, step_number))
-                } else {
-                    Ok(())
+                let ready = match opened {
+                    Some((previous, step)) => {
+                        cancellable!(backend.wait_until_still(&previous.observation, &step))
+                    }
+                    None => cancellable!(backend.freeze_hud(task_id, step_number)),
                 };
                 let started = Instant::now();
-                let result = match frozen {
+                let result = match ready {
                     Ok(()) => cancellable!(backend.observe_fresh()),
                     Err(error) => Err(error),
                 }
@@ -307,6 +318,10 @@ mod tests {
         }
 
         async fn recheck(&mut self, _: &Scene) -> Result<bool> {
+            unreachable!()
+        }
+
+        async fn wait_until_still(&mut self, _: &Observation, _: &Step) -> Result<()> {
             unreachable!()
         }
 

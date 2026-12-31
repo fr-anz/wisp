@@ -17,6 +17,7 @@ class MeasureTasksTest(unittest.TestCase):
         self.assertEqual(result["model"], 4000)
         self.assertEqual(result["landing"], 400)
         self.assertEqual(result["other"], 180)
+        self.assertEqual(result["first token"], 1800)
         self.assertEqual(result["early"], 800)
         self.assertEqual((result["actions"], result["failed"]), (2, 1))
 
@@ -28,7 +29,7 @@ class MeasureTasksTest(unittest.TestCase):
             return measure.summarize([f"task total_ms={total} first_input_ms=- requests=0"])
 
         rows = measure.table({"a": [(True, run(10)), (False, run(30)), (True, run(1000))]}).splitlines()
-        self.assertEqual(rows[2], "| a | 2 of 3 | 30 | - | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 30 | - |")
+        self.assertEqual(rows[2], "| a | 2 of 3 | 30 | - | 0 | 0 | 0 | 0 | 0 | - | 0 | 0 | 30 | - |")
 
 
 if __name__ == "__main__":

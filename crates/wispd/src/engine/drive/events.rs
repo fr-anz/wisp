@@ -78,7 +78,9 @@ pub(super) enum PerceptionCommand {
     ObserveFresh {
         task_id: TaskId,
         step_number: u32,
-        freeze_hud: bool,
+        /// The screen before a launch or focus, whose HUD is already frozen. Waits for the
+        /// window to finish appearing. Otherwise freezes the HUD first.
+        opened: Option<(VersionedObservation, Step)>,
     },
     /// Read active windows (with password-manager guard) during a launch/focus wait.
     ReadActiveWindows { task_id: TaskId },

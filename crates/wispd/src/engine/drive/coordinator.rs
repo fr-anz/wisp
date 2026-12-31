@@ -292,7 +292,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
     async fn observe_fresh(
         &mut self,
         step_number: u32,
-        freeze_hud: bool,
+        opened: Option<(VersionedObservation, Step)>,
     ) -> Result<(VersionedObservation, u128)> {
         let task_id = self.task_id;
         let epoch = self.epoch;
@@ -301,7 +301,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
             PerceptionCommand::ObserveFresh {
                 task_id,
                 step_number,
-                freeze_hud,
+                opened,
             },
             &mut self.cancel_rx,
             epoch,
@@ -926,7 +926,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                     )
                 });
                 recorded?;
-                let (next, obs_ms) = self.observe_fresh(number, true).await?;
+                let (next, obs_ms) = self.observe_fresh(number, None).await?;
                 session.current = next;
                 timing.observe_ms += obs_ms;
                 return Ok(());
@@ -982,7 +982,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                         )
                     });
                     recorded?;
-                    let (next, obs_ms) = self.observe_fresh(number, true).await?;
+                    let (next, obs_ms) = self.observe_fresh(number, None).await?;
                     session.current = next;
                     timing.observe_ms += obs_ms;
                     break;
@@ -1036,7 +1036,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                     });
                 }
                 mascot_result?;
-                let (next, obs_ms) = self.observe_fresh(number, true).await?;
+                let (next, obs_ms) = self.observe_fresh(number, None).await?;
                 session.current = next;
                 timing.observe_ms += obs_ms;
                 if session.progress.failures > 0 {
@@ -1085,7 +1085,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                     )
                 });
                 recorded?;
-                let (next, obs_ms) = self.observe_fresh(number, true).await?;
+                let (next, obs_ms) = self.observe_fresh(number, None).await?;
                 session.current = next;
                 timing.observe_ms += obs_ms;
                 break;
@@ -1178,10 +1178,11 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                         () = sleep(Duration::from_millis(25)) => (),
                     }
                 }
-                let (next, _) = self.observe_fresh(number, false).await?;
+                let opened = Some((session.current.clone(), step.clone()));
+                let (next, _) = self.observe_fresh(number, opened).await?;
                 (next, false, observing.elapsed().as_millis())
             } else if step == Step::Wait {
-                let (next, obs_ms) = self.observe_fresh(number, true).await?;
+                let (next, obs_ms) = self.observe_fresh(number, None).await?;
                 (next, false, obs_ms)
             } else {
                 self.observe_settle(number, session.current.clone(), step.clone())
@@ -1501,6 +1502,9 @@ mod tests {
             log.rechecks += 1;
             Ok(!(self.changed_on_arrival && log.rechecks == 2))
         }
+        async fn wait_until_still(&mut self, _: &Observation, _: &Step) -> Result<()> {
+            panic!("unexpected launch")
+        }
         async fn observe_fresh(&mut self) -> Result<Arc<Observation>> {
             self.log.lock().unwrap().fresh += 1;
             Ok(observation(scene()))
@@ -1697,6 +1701,9 @@ mod tests {
                 log.rechecks += 1;
                 // First recheck is between local step 1 and step 2 -> trigger fallback.
                 Ok(log.rechecks != 1)
+            }
+            async fn wait_until_still(&mut self, _: &Observation, _: &Step) -> Result<()> {
+                panic!("unexpected launch")
             }
             async fn observe_fresh(&mut self) -> Result<Arc<Observation>> {
                 Ok(observation(self.scene.clone()))

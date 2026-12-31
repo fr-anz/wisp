@@ -27,7 +27,7 @@ TASKS = {
     "keyboard": "Open the calculator, work out 12 times 34 and tell me the result, then close the calculator.",
     "mixed": "Open Files, click the Documents folder, then close that window.",
 }
-COLUMNS = ("total", "first input", "requests", "actions", "failed", "screen", "model", "acting", "landing", "other", "early")
+COLUMNS = ("total", "first input", "requests", "actions", "failed", "screen", "model", "first token", "acting", "landing", "other", "early")
 FIELD = re.compile(r"(\w+)=(\d+|-)(?= |$)")
 
 
@@ -51,6 +51,7 @@ def summarize(lines):
     trail = [name for step in steps for name in step["steps"]]
     screen = total("observe_ms") + total("encode_ms")
     model, acting = total("infer_ms"), total("act_ms")
+    first_token = [s["first_text_ms"] for s in steps if s["first_text_ms"] is not None]
     early = [s["infer_ms"] - s["first_action_ms"] for s in steps if s["first_action_ms"] is not None]
     return {
         "total": task["total_ms"],
@@ -61,6 +62,7 @@ def summarize(lines):
         "trail": trail,
         "screen": screen,
         "model": model,
+        "first token": sum(first_token) if first_token else None,
         "acting": acting,
         "landing": total("arrive_ms"),
         "other": task["total_ms"] - screen - model - acting,
@@ -153,7 +155,7 @@ def main():
     for name, runs in results.items():
         longest = max((r["trail"] for _, r in runs if r), key=len, default=[])
         print(f"- {name}: {' '.join(longest) or 'no actions'}")
-    print("\nTimes are medians in milliseconds. `landing` is part of `acting`. `early` is how much sooner")
+    print("\nTimes are medians in milliseconds. `landing` is part of `acting`. `first token` is the part\nof `model` before the reply starts. `early` is how much sooner")
     print("the first action was ready than the full reply, and is empty if the provider does not stream.")
 
 

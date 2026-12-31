@@ -685,6 +685,32 @@ impl Observation {
         }
         Ok(last.map(|frame| (frame, false)))
     }
+
+    /// Waits for a window that just got focus to finish opening, so it is not captured mid-fade.
+    async fn wait_until_still(&self, source: &mut impl FrameSource, step: &Step) -> Result<()> {
+        const STILL: Duration = Duration::from_millis(150);
+        // Focus can arrive before the window is drawn. A window already on top may never change.
+        const REACTION: Duration = Duration::from_millis(400);
+        const LIMIT: Duration = Duration::from_millis(1200);
+        let begun = Instant::now();
+        let mut reacted = false;
+        // Compared with the first still frame, not the previous one, to catch slow fades.
+        let mut still: Option<(Arc<Frame>, Instant)> = None;
+        while let Ok(frame) = timeout_at(begun + LIMIT, source.next_frame()).await {
+            let frame = frame?;
+            let now = Instant::now();
+            reacted |= self.reacted(&frame, step);
+            match &still {
+                Some((first, since)) if !frames_differ(first, &frame) => {
+                    if now - *since >= STILL && (reacted || now - begun >= REACTION) {
+                        break;
+                    }
+                }
+                _ => still = Some((frame, now)),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Step {
@@ -1773,6 +1799,50 @@ log.write("EOF\n")
             .unwrap();
         assert!(!changed);
         assert_eq!(last.rgb[0], 1);
+    }
+
+    /// Sends a frame every 10 ms, with the brightness `shade` gives for the time passed.
+    struct Screen<F>(std::time::Instant, F);
+    impl<F: Fn(u128) -> u8 + Send> FrameSource for Screen<F> {
+        async fn next_frame(&mut self) -> Result<Arc<Frame>> {
+            sleep(Duration::from_millis(10)).await;
+            Ok(Arc::new(Frame {
+                size: (1, 1),
+                rgb: vec![(self.1)(self.0.elapsed().as_millis()); 3],
+                started: std::time::Instant::now(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opened_window_is_captured_only_once_it_stops_changing() {
+        let before = Observation {
+            scene: focused_scene().into(),
+            frame: Arc::new(Frame {
+                size: (1, 1),
+                rgb: vec![0; 3],
+                started: std::time::Instant::now(),
+            }),
+        };
+        let step = Step::parse("launch org.example.App").unwrap();
+        let waited = async |shade: fn(u128) -> u8| {
+            let begun = std::time::Instant::now();
+            let mut screen = Screen(begun, shade);
+            before.wait_until_still(&mut screen, &step).await.unwrap();
+            begun.elapsed().as_millis()
+        };
+        // Focused first, drawn 200 ms later, then a fade too slow to see between two frames.
+        let faded = waited(|ms| (ms.saturating_sub(200) / 2).min(200) as u8).await;
+        assert!((700..1200).contains(&faded), "{faded}");
+        // Nothing to redraw.
+        let same = waited(|_| 0).await;
+        assert!((400..1000).contains(&same), "{same}");
+        // A video never holds still.
+        let video = waited(|ms| if ms / 50 % 2 == 0 { 0 } else { 200 }).await;
+        assert!((1200..1800).contains(&video), "{video}");
+        // No frames at all.
+        let mut stalled = vec![].into_iter();
+        before.wait_until_still(&mut stalled, &step).await.unwrap();
     }
 
     #[test]
