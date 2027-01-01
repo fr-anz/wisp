@@ -179,6 +179,30 @@ impl Snapshot {
     }
 }
 
+/// Task-local metadata notifications. A stream failure wakes the caller for an
+/// immediate snapshot before falling back to the same polling as other desktops.
+pub struct Watcher(Option<niri::NiriCache>);
+
+impl Watcher {
+    pub fn new() -> Self {
+        Self(if Desktop::current() == Desktop::Niri {
+            niri::NiriCache::start().ok()
+        } else {
+            None
+        })
+    }
+
+    pub async fn changed(&mut self) {
+        if let Some(cache) = &mut self.0 {
+            if !cache.changed().await {
+                self.0 = None;
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+}
+
 pub async fn snapshot() -> Result<Snapshot> {
     match Desktop::current() {
         Desktop::Niri => niri::snapshot().await,

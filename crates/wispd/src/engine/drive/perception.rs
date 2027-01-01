@@ -3,10 +3,11 @@ use super::{
     Engine, Observation, Scene, Step, Stream, Window,
     events::{
         PerceptionCommand, PerceptionEvent, ScreenVersion, TaskId, VersionedObservation,
-        VersionedScene, drain_queue,
+        VersionedScene, WatchEvent, drain_queue,
     },
     output_flipped,
 };
+use crate::linux::desktop;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use tokio::{
@@ -15,6 +16,8 @@ use tokio::{
 };
 
 pub(super) trait PerceptionBackend {
+    fn watch_change(&mut self, expected: &Scene)
+    -> impl Future<Output = Result<Arc<Scene>>> + Send;
     fn read_scene(&mut self) -> impl Future<Output = Result<Arc<Scene>>> + Send;
     fn freeze_hud(
         &mut self,
@@ -44,6 +47,7 @@ pub(super) struct DesktopPerception<'a> {
     engine: &'a Engine,
     epoch: u64,
     stream: Option<Stream>,
+    watcher: desktop::Watcher,
 }
 
 impl<'a> DesktopPerception<'a> {
@@ -52,11 +56,41 @@ impl<'a> DesktopPerception<'a> {
             engine,
             epoch,
             stream: None,
+            watcher: desktop::Watcher::new(),
         }
     }
 }
 
+/// Only poll the expensive accessibility read after metadata identifies a new target.
+pub(super) async fn changed_scene(
+    expected: &Scene,
+    snapshot: desktop::Snapshot,
+    read: impl Future<Output = Result<Scene>>,
+) -> Result<Option<Arc<Scene>>> {
+    let snapshot = Scene::guard_snapshot(snapshot)?;
+    if expected.matches_snapshot(&snapshot) {
+        return Ok(None);
+    }
+    let current = read.await?;
+    Ok((!expected.same_target(&current)).then(|| Arc::new(current)))
+}
+
 impl PerceptionBackend for DesktopPerception<'_> {
+    async fn watch_change(&mut self, expected: &Scene) -> Result<Arc<Scene>> {
+        loop {
+            self.watcher.changed().await;
+            if let Some(scene) = changed_scene(
+                expected,
+                desktop::snapshot().await?,
+                Scene::read_with(&self.engine.atspi),
+            )
+            .await?
+            {
+                return Ok(scene);
+            }
+        }
+    }
+
     async fn read_scene(&mut self) -> Result<Arc<Scene>> {
         Scene::read_with(&self.engine.atspi).await.map(Arc::new)
     }
@@ -125,7 +159,8 @@ impl PerceptionBackend for DesktopPerception<'_> {
 impl PerceptionCommand {
     fn task_id(&self) -> TaskId {
         match self {
-            Self::ReadInitial { task_id }
+            Self::Watch { task_id, .. }
+            | Self::ReadInitial { task_id }
             | Self::CaptureInitial { task_id, .. }
             | Self::FreezeHud { task_id, .. }
             | Self::Recheck { task_id, .. }
@@ -179,6 +214,24 @@ pub(super) async fn run_perception<B: PerceptionBackend>(
             version
         };
         let event = match cmd {
+            PerceptionCommand::Watch {
+                expected,
+                disarm,
+                watch_tx,
+                ..
+            } => {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => { drain_queue(&mut cmd_rx); return; }
+                    change = backend.watch_change(&expected) => {
+                        advance();
+                        change.map(|_| WatchEvent::ScreenChanged)
+                    }
+                    _ = disarm => Ok(WatchEvent::Disarmed),
+                };
+                let _ = watch_tx.send(result);
+                continue;
+            }
             PerceptionCommand::ReadInitial { .. } => {
                 let started = Instant::now();
                 let result = cancellable!(backend.read_scene()).map(|scene| VersionedScene {
@@ -302,6 +355,9 @@ mod tests {
     struct Scripted;
 
     impl PerceptionBackend for Scripted {
+        async fn watch_change(&mut self, _: &Scene) -> Result<Arc<Scene>> {
+            unreachable!()
+        }
         async fn read_scene(&mut self) -> Result<Arc<Scene>> {
             std::future::pending().await
         }

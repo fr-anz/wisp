@@ -443,16 +443,9 @@ impl Scene {
     }
 
     async fn read_once(atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
-        let snapshot = desktop::snapshot().await?;
-        ensure!(!snapshot.overview, "Close the workspace overview");
+        let snapshot = Self::guard_snapshot(desktop::snapshot().await?)?;
         let output = snapshot.output;
-        ensure!(
-            snapshot.outputs == 1
-                && (output.transform == "Normal"
-                    || (output.nested && output.transform == "Flipped180")),
-            "Use one unrotated output"
-        );
-        let windows = Self::guard(snapshot.windows)?;
+        let windows = snapshot.windows;
         let query = json!({"windows": windows, "output": output});
         let access = Access::check(atspi, &query).await?;
         Ok(Self {
@@ -461,6 +454,19 @@ impl Scene {
             access,
             output,
         })
+    }
+
+    fn guard_snapshot(mut snapshot: desktop::Snapshot) -> Result<desktop::Snapshot> {
+        ensure!(!snapshot.overview, "Close the workspace overview");
+        let output = &snapshot.output;
+        ensure!(
+            snapshot.outputs == 1
+                && (output.transform == "Normal"
+                    || (output.nested && output.transform == "Flipped180")),
+            "Use one unrotated output"
+        );
+        snapshot.windows = Self::guard(snapshot.windows)?;
+        Ok(snapshot)
     }
     fn focus(&self) -> Option<&Window> {
         self.windows.iter().find(|w| w.is_focused)
@@ -519,14 +525,20 @@ impl Scene {
         Ok(plan)
     }
     fn same_target(&self, other: &Self) -> bool {
-        self.workspace == other.workspace
-            && self.output == other.output
-            && self.id() == other.id()
+        self.matches_target(other.workspace, &other.output, &other.windows)
+    }
+    fn matches_snapshot(&self, snapshot: &desktop::Snapshot) -> bool {
+        self.matches_target(snapshot.workspace, &snapshot.output, &snapshot.windows)
+    }
+    fn matches_target(&self, workspace: u64, output: &Output, windows: &[Window]) -> bool {
+        self.workspace == workspace
+            && &self.output == output
+            && self.id() == windows.iter().find(|w| w.is_focused).map(|w| w.id)
             && self
                 .windows
                 .iter()
                 .map(|w| (w.id, &w.app_id))
-                .eq(other.windows.iter().map(|w| (w.id, &w.app_id)))
+                .eq(windows.iter().map(|w| (w.id, &w.app_id)))
     }
     fn context(
         &self,
