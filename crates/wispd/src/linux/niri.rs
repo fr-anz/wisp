@@ -4,6 +4,7 @@ use super::desktop::{Output, Snapshot};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env,
     path::{Path, PathBuf},
     time::Duration,
@@ -13,7 +14,7 @@ use tokio::{
     net::UnixStream,
     sync::watch,
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 fn socket() -> Result<PathBuf> {
@@ -137,65 +138,106 @@ pub async fn focus_workspace(index: u8) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-#[derive(Default, Clone, Copy, Debug, PartialEq)]
-pub struct Focus {
-    pub window: Option<u64>,
-    pub workspace: Option<u64>,
+#[derive(Default, Debug, PartialEq)]
+struct Focus {
+    window: Option<u64>,
+    workspace: Option<u64>,
+    overview: bool,
+    windows: Vec<(u64, String)>,
 }
 
-#[allow(dead_code)]
-impl Focus {
-    fn update(&mut self, event: &Value) {
-        let focused = |items: &Value| {
-            items.as_array()?.iter().find(|v| v["is_focused"] == true)?["id"].as_u64()
-        };
+#[derive(Default)]
+struct EventState {
+    window: Option<u64>,
+    workspace: Option<u64>,
+    overview: bool,
+    // Keep inactive windows too, so activating their workspace needs no new window event.
+    windows: BTreeMap<u64, (Option<u64>, String)>,
+}
+
+impl EventState {
+    fn update_window(&mut self, w: &Value) {
+        let Some(id) = w["id"].as_u64() else { return };
+        self.windows.insert(
+            id,
+            (
+                w["workspace_id"].as_u64(),
+                w["app_id"].as_str().unwrap_or_default().to_owned(),
+            ),
+        );
+        if w["is_focused"] == true {
+            self.window = Some(id);
+        } else if self.window == Some(id) {
+            self.window = None;
+        }
+    }
+
+    fn update(&mut self, event: &Value, tx: &watch::Sender<Focus>) {
         if let Some(v) = event.get("WorkspacesChanged") {
-            self.workspace = focused(&v["workspaces"]);
-        } else if let Some(v) = event.get("WindowsChanged") {
-            self.window = focused(&v["windows"]);
+            self.workspace = v["workspaces"]
+                .as_array()
+                .and_then(|ws| ws.iter().find(|w| w["is_focused"] == true)?["id"].as_u64());
+        } else if let Some(windows) = event["WindowsChanged"]["windows"].as_array() {
+            self.windows.clear();
+            self.window = None;
+            for w in windows {
+                self.update_window(w);
+            }
         } else if event["WorkspaceActivated"]["focused"] == true {
             self.workspace = event["WorkspaceActivated"]["id"].as_u64();
         } else if let Some(v) = event.get("WindowFocusChanged") {
             self.window = v["id"].as_u64();
         } else if let Some(v) = event.get("WindowOpenedOrChanged") {
-            let w = &v["window"];
-            if w["is_focused"] == true {
-                self.window = w["id"].as_u64();
-            } else if self.window == w["id"].as_u64() {
+            self.update_window(&v["window"]);
+        } else if let Some(id) = event["WindowClosed"]["id"].as_u64() {
+            self.windows.remove(&id);
+            if self.window == Some(id) {
                 self.window = None;
             }
-        } else if let Some(v) = event.get("WindowClosed")
-            && self.window == v["id"].as_u64()
-        {
-            self.window = None;
+        } else if let Some(open) = event["OverviewOpenedOrClosed"]["is_open"].as_bool() {
+            self.overview = open;
+        } else {
+            return;
         }
+        let next = Focus {
+            workspace: self.workspace,
+            window: self.window,
+            overview: self.overview,
+            windows: self
+                .windows
+                .iter()
+                .filter(|(_, (ws, _))| ws.is_some() && *ws == self.workspace)
+                .map(|(&id, (_, app))| (id, app.clone()))
+                .collect(),
+        };
+        tx.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
     }
 }
 
-#[allow(dead_code)]
-pub struct NiriCache {
+pub(super) struct NiriCache {
     state: watch::Receiver<Focus>,
     task: JoinHandle<()>,
 }
 
-#[allow(dead_code)]
 impl NiriCache {
-    pub fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         let path = socket()?;
         let (tx, state) = watch::channel(Focus::default());
         let task = tokio::spawn(async move {
-            loop {
-                let _ = subscribe(&path, &tx).await;
-                tx.send_replace(Focus::default());
-                sleep(Duration::from_secs(1)).await;
-            }
+            // Dropping the sender on disconnect switches this task to polling.
+            let _ = subscribe(&path, &tx).await;
         });
         Ok(Self { state, task })
     }
 
-    pub fn latest(&self) -> Focus {
-        *self.state.borrow()
+    pub(super) async fn changed(&mut self) -> bool {
+        self.state.changed().await.is_ok()
     }
 }
 
@@ -205,13 +247,13 @@ impl Drop for NiriCache {
     }
 }
 
-#[allow(dead_code)]
 async fn subscribe(path: &Path, tx: &watch::Sender<Focus>) -> Result<()> {
     let (reply, mut lines) = request(path, json!("EventStream")).await?;
     ensure!(reply == "Handled", "Niri event stream unavailable");
+    let mut state = EventState::default();
     while let Some(line) = lines.next_line().await? {
         let event = serde_json::from_str(&line)?;
-        tx.send_modify(|focus| focus.update(&event));
+        state.update(&event, tx);
     }
     Ok(())
 }
@@ -244,6 +286,40 @@ mod tests {
         );
         assert!(parse("{}", r#"{"DP-1":{"logical":null}}"#, "[]", workspaces).is_err());
         assert!(parse("{}", &outputs, "[]", "[]").is_err());
+    }
+
+    #[test]
+    fn only_active_target_changes_wake_subscribers() {
+        let (tx, mut rx) = watch::channel(Focus::default());
+        let mut state = EventState::default();
+        let mut send = |event: Value, changed| {
+            state.update(&event, &tx);
+            assert_eq!(rx.has_changed().unwrap(), changed, "{event}");
+            rx.borrow_and_update();
+        };
+        send(json!({"WorkspaceActivated":{"id":1,"focused":true}}), true);
+        let mut window = json!({"id":7,"app_id":"clock","workspace_id":1,"is_focused":true});
+        send(json!({"WindowsChanged":{"windows":[window]}}), true);
+        window["title"] = json!("12:34");
+        window["layout"] = json!({"x":1});
+        send(json!({"WindowOpenedOrChanged":{"window":window}}), false);
+        send(
+            json!({"WindowOpenedOrChanged":{"window":{"id":5,"app_id":"other","workspace_id":2}}}),
+            false,
+        );
+        send(
+            json!({"WindowOpenedOrChanged":{"window":{"id":3,"app_id":"dialog","workspace_id":1}}}),
+            true,
+        );
+        window["app_id"] = json!("editor");
+        send(json!({"WindowOpenedOrChanged":{"window":window}}), true);
+        send(json!({"WindowFocusChanged":{"id":3}}), true);
+        send(json!({"WindowClosed":{"id":7}}), true);
+        send(json!({"OverviewOpenedOrClosed":{"is_open":true}}), true);
+        send(json!({"OverviewOpenedOrClosed":{"is_open":true}}), false);
+        send(json!({"OverviewOpenedOrClosed":{"is_open":false}}), true);
+        send(json!({"WorkspaceActivated":{"id":2,"focused":true}}), true);
+        assert_eq!(rx.borrow().windows, [(5, "other".into())]);
     }
 
     #[tokio::test]
@@ -283,7 +359,8 @@ mod tests {
             *rx.borrow(),
             Focus {
                 workspace: Some(4),
-                window: Some(9)
+                window: Some(9),
+                ..Focus::default()
             }
         );
     }

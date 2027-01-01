@@ -8,7 +8,7 @@ use super::{
     events::{
         EXECUTOR_QUEUE, ExecutorCommand, ExecutorEvent, PERCEPTION_QUEUE, PLANNER_QUEUE,
         PerceptionCommand, PerceptionEvent, PlannedAction, PlannerCommand, PlannerEvent,
-        ScreenVersion, TaskId, VersionedObservation, VersionedScene, drain_queue,
+        ScreenVersion, TaskId, VersionedObservation, VersionedScene, WatchEvent, drain_queue,
     },
     executor::{ExecutorBackend, run_executor},
     find_entry, launch_entry,
@@ -24,7 +24,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, sleep},
 };
 use wisp_protocol::{ControlState, TaskEvent};
@@ -161,6 +161,40 @@ struct RunState {
     progress: Progress,
     executed: Vec<String>,
     had_error: bool,
+}
+
+fn finish_plan(
+    task_id: TaskId,
+    screen_version: ScreenVersion,
+    event: PlannerEvent,
+    watched: WatchEvent,
+    timing: &mut StepTiming,
+) -> Result<Option<Result<Proposal>>> {
+    match event {
+        PlannerEvent::PlanCancelled {
+            task_id: id,
+            screen_version: version,
+            infer_ms,
+        } if id == task_id && version == screen_version => {
+            timing.infer_ms = infer_ms;
+            Ok(None)
+        }
+        PlannerEvent::ProposalReady {
+            task_id: id,
+            screen_version: version,
+            reply,
+            infer_ms,
+            reply_timing,
+        } if id == task_id && version == screen_version => {
+            timing.infer_ms = infer_ms;
+            timing.reply = reply_timing;
+            Ok(match watched {
+                WatchEvent::ScreenChanged => None,
+                WatchEvent::Disarmed => Some(reply),
+            })
+        }
+        _ => bail!("Unexpected planner event"),
+    }
 }
 
 impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
@@ -393,13 +427,29 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
 
     async fn plan_step(
         &mut self,
-        screen_version: ScreenVersion,
+        current: &VersionedObservation,
         context: String,
         jpeg: Vec<u8>,
         profile: bool,
-    ) -> Result<(ScreenVersion, Result<Proposal>, u128, timing::ReplyTiming)> {
+        timing: &mut StepTiming,
+    ) -> Result<Option<Result<Proposal>>> {
         let task_id = self.task_id;
         let epoch = self.epoch;
+        let screen_version = current.version;
+        let (watch_tx, mut watch_rx) = oneshot::channel();
+        let (disarm_tx, disarm) = oneshot::channel();
+        send_cancellable(
+            &self.channels.perception_tx,
+            PerceptionCommand::Watch {
+                task_id,
+                expected: current.observation.scene.clone(),
+                disarm,
+                watch_tx,
+            },
+            &mut self.cancel_rx,
+            epoch,
+        )
+        .await?;
         send_cancellable(
             &self.channels.planner_tx,
             PlannerCommand::Plan {
@@ -413,16 +463,44 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
             epoch,
         )
         .await?;
-        match recv_cancellable(&mut self.channels.planner_rx, &mut self.cancel_rx, epoch).await? {
-            PlannerEvent::ProposalReady {
-                task_id: id,
-                screen_version,
-                reply,
-                infer_ms,
-                reply_timing,
-            } if id == task_id => Ok((screen_version, reply, infer_ms, reply_timing)),
-            _ => bail!("Unexpected planner event"),
-        }
+        // Consume exactly one planner reply and one watch reply. Even if the model
+        // wins, wait for disarm so a concurrent safety failure takes precedence.
+        let (event, watched) = tokio::select! {
+            biased;
+            _ = self.cancel_rx.changed() => bail!("Cancelled"),
+            result = &mut watch_rx => {
+                let watched = match result {
+                    Ok(watched) => watched?,
+                    Err(_) => {
+                        self.check()?;
+                        bail!("Perception stopped");
+                    }
+                };
+                let event = recv_cancellable(&mut self.channels.planner_rx, &mut self.cancel_rx, epoch).await?;
+                (event, watched)
+            }
+            event = self.channels.planner_rx.recv() => {
+                let _ = disarm_tx.send(());
+                let watched = tokio::select! {
+                    biased;
+                    _ = self.cancel_rx.changed() => bail!("Cancelled"),
+                    result = watch_rx => match result {
+                        Ok(watched) => watched?,
+                        Err(_) => {
+                            self.check()?;
+                            bail!("Perception stopped");
+                        }
+                    },
+                };
+                let Some(event) = event else {
+                    self.check()?;
+                    bail!("Planner stopped");
+                };
+                (event, watched)
+            }
+        };
+        self.check()?;
+        finish_plan(task_id, screen_version, event, watched, timing)
     }
 
     async fn execute_action(&mut self, action: PlannedAction) -> Result<Option<Instant>> {
@@ -733,6 +811,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
         self.check()?;
         let model = self.resolve_model().await?;
         let limit = 25;
+        let mut dropped_plans = 0;
         for turn in 0..=limit {
             let mut timing = StepTiming::after_observing(observe_ms);
             observe_ms = 0;
@@ -769,13 +848,10 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
             let profile = timing::enabled();
             let screen_version = session.current.version;
             self.emit(|ms| TaskEvent::model_request(self.task_id.0, number, ms, screen_version.0));
-            let (planned_version, reply, infer_ms, reply_timing) = self
-                .plan_step(screen_version, context, jpeg, profile)
-                .await?;
-            timing.infer_ms = infer_ms;
-            timing.reply = reply_timing;
-            self.check()?;
-            if planned_version != session.current.version {
+            let Some(reply) = self
+                .plan_step(&session.current, context, jpeg, profile, &mut timing)
+                .await?
+            else {
                 self.emit(|ms| {
                     TaskEvent::retry(
                         self.task_id.0,
@@ -785,9 +861,17 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                         "Screen changed during planning",
                     )
                 });
+                dropped_plans += 1;
+                ensure!(
+                    dropped_plans < 4,
+                    "Stopped after four unsuccessful attempts"
+                );
                 ensure!(turn < limit, "Stopped after {limit} attempts");
+                (session.current, observe_ms) = self.observe_fresh(number, None).await?;
                 continue;
-            }
+            };
+            let planned_version = screen_version;
+            dropped_plans = 0;
             let Some(reply) = session.progress.proposal(reply)? else {
                 session.had_error = true;
                 self.emit(|ms| {
@@ -1296,6 +1380,7 @@ where
         backends.planner,
         planner_cmd_rx,
         planner_evt_tx,
+        version_rx.clone(),
         engine.cancel.subscribe(),
     );
     let executor = run_executor(
@@ -1400,6 +1485,7 @@ mod tests {
         Read,
         Settle,
         Infer,
+        Refresh,
         Execute,
         Apps,
         Arrival,
@@ -1417,7 +1503,22 @@ mod tests {
         released: bool,
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum DuringPlan {
+        Target,
+        Sensitive,
+        Manager,
+        Clock,
+        RacingManager,
+        OverviewManager,
+        Transient,
+        Change,
+    }
+
     struct Script {
+        during_plan: Vec<DuringPlan>,
+        inferring: Notify,
+        checked: Notify,
         engine: Engine,
         _dir: tempfile::TempDir,
         replies: Mutex<VecDeque<Proposal>>,
@@ -1445,6 +1546,9 @@ mod tests {
                 _dir: dir,
                 replies: Mutex::new(replies.into_iter().collect()),
                 block: None,
+                during_plan: vec![],
+                inferring: Notify::new(),
+                checked: Notify::new(),
                 entered: Notify::new(),
                 changed_during_capture: false,
                 changed_on_arrival: false,
@@ -1467,6 +1571,14 @@ mod tests {
                 },
             )
             .await
+        }
+
+        fn change_target(&mut self) {
+            self.during_plan = vec![DuringPlan::Target];
+            let mut next = (*scene()).clone();
+            next.windows[0].id += 1;
+            next.windows[0].app_id = "new-target".into();
+            self.refreshed_scene = Some(Arc::new(next));
         }
 
         async fn pause(&self, part: Block) {
@@ -1500,6 +1612,75 @@ mod tests {
     }
 
     impl PerceptionBackend for &Script {
+        async fn watch_change(&mut self, expected: &Scene) -> Result<Arc<Scene>> {
+            self.inferring.notified().await;
+            let event = self.during_plan[self.log.lock().unwrap().contexts.len() - 1];
+            let mut current = expected.clone();
+            match event {
+                DuringPlan::Target => current = (**self.refreshed_scene.as_ref().unwrap()).clone(),
+                DuringPlan::Sensitive | DuringPlan::Change => current.windows[0].id += 1,
+                DuringPlan::Manager | DuringPlan::RacingManager | DuringPlan::OverviewManager => {
+                    current.windows[0].app_id = "KeePassXC".into()
+                }
+                DuringPlan::Transient => (),
+                DuringPlan::Clock => {
+                    current.windows[0].title = "12:01".into();
+                    current.windows[0].layout = json!({"x":42});
+                }
+            }
+            let snapshot = |overview, workspace| {
+                Ok(desktop::Snapshot {
+                    workspace,
+                    output: current.output.clone(),
+                    overview,
+                    outputs: 1,
+                    windows: current.windows.clone(),
+                })
+            };
+            let workspace = current.workspace;
+            let mut samples = if event == DuringPlan::Transient {
+                // Fail each of the two reads in turn, then return to the original target.
+                vec![
+                    Err(anyhow::anyhow!("unavailable")),
+                    snapshot(true, workspace),
+                    snapshot(false, workspace + 1),
+                    Err(anyhow::anyhow!("unavailable")),
+                    snapshot(false, workspace + 1),
+                    snapshot(true, workspace),
+                    snapshot(false, workspace),
+                ]
+            } else {
+                vec![
+                    snapshot(event == DuringPlan::OverviewManager, workspace),
+                    snapshot(false, workspace),
+                ]
+            }
+            .into_iter();
+            while samples.len() > 0 {
+                let changed = super::super::perception::changed_scene(
+                    expected,
+                    || std::future::ready(samples.next().unwrap()),
+                    |_| async {
+                        let mut scene = current.clone();
+                        match event {
+                            DuringPlan::Sensitive => {
+                                scene.access =
+                                    super::super::Access::from_value(json!({"status":"sensitive"}))?
+                            }
+                            DuringPlan::Target | DuringPlan::Change => (),
+                            _ => panic!("unexpected accessibility check"),
+                        }
+                        Ok(scene)
+                    },
+                )
+                .await?;
+                if let Some(scene) = changed {
+                    return Ok(scene);
+                }
+            }
+            self.checked.notify_one();
+            std::future::pending().await
+        }
         async fn read_scene(&mut self) -> Result<Arc<Scene>> {
             self.pause(Block::Read).await;
             Ok(scene())
@@ -1529,6 +1710,7 @@ mod tests {
             panic!("unexpected launch")
         }
         async fn observe_fresh(&mut self) -> Result<Arc<Observation>> {
+            self.pause(Block::Refresh).await;
             self.log.lock().unwrap().fresh += 1;
             Ok(observation(
                 self.refreshed_scene.clone().unwrap_or_else(scene),
@@ -1569,6 +1751,14 @@ mod tests {
             let request: serde_json::Value = serde_json::from_str(context).unwrap();
             self.log.lock().unwrap().tasks.push(request["task"].clone());
             self.log.lock().unwrap().contexts.push(context.into());
+            let index = self.log.lock().unwrap().contexts.len() - 1;
+            if let Some(&event) = self.during_plan.get(index) {
+                self.inferring.notify_one();
+                if event != DuringPlan::RacingManager {
+                    // Only a harmless update allows this request to finish.
+                    self.checked.notified().await;
+                }
+            }
             let reply = self
                 .replies
                 .lock()
@@ -1631,9 +1821,139 @@ mod tests {
         assert_eq!(script.log.lock().unwrap().attempts, 0);
     }
 
+    #[tokio::test]
+    async fn target_change_cancels_inference_and_replans_from_one_fresh_frame() {
+        let mut script = Script::new([answer("new plan")]);
+        script.change_target();
+        let mut events = script.engine.task_events.subscribe();
+        let result = timeout(Duration::from_secs(2), script.run(CLOUD))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.contains("new plan"));
+        let log = script.log.lock().unwrap();
+        assert_eq!((log.fresh, log.contexts.len(), log.attempts), (1, 2, 0));
+        assert!(!log.contexts[0].contains("new-target"));
+        assert!(log.contexts[1].contains("new-target"));
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e.kind, TaskEventKind::Retry {reason, ..} if reason == "Screen changed during planning")));
+    }
+
+    #[test]
+    fn dropped_plans_keep_inference_time() {
+        let task_id = TaskId(1);
+        let screen_version = ScreenVersion::INITIAL;
+        for event in [
+            PlannerEvent::PlanCancelled {
+                task_id,
+                screen_version,
+                infer_ms: 42,
+            },
+            PlannerEvent::ProposalReady {
+                task_id,
+                screen_version,
+                reply: Ok(answer("stale")),
+                infer_ms: 42,
+                reply_timing: timing::ReplyTiming::default(),
+            },
+        ] {
+            let mut timing = StepTiming::default();
+            assert!(
+                finish_plan(
+                    task_id,
+                    screen_version,
+                    event,
+                    WatchEvent::ScreenChanged,
+                    &mut timing
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(timing.infer_ms, 42);
+        }
+    }
+
+    #[tokio::test]
+    async fn four_consecutive_changes_stop_before_another_capture() {
+        let mut script = Script::new([answer("unused")]);
+        script.during_plan = vec![DuringPlan::Change; 4];
+        let err = timeout(Duration::from_secs(2), script.run(CLOUD))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Stopped after four unsuccessful attempts");
+        let log = script.log.lock().unwrap();
+        assert_eq!((log.contexts.len(), log.fresh, log.attempts), (4, 3, 0));
+    }
+
+    #[tokio::test]
+    async fn used_plan_resets_consecutive_changes() {
+        let mut script = Script::new([actions(&["key Return"]), answer("done")]);
+        script.during_plan = vec![DuringPlan::Change; 7];
+        script.during_plan[3] = DuringPlan::Clock;
+        timeout(Duration::from_secs(2), script.run(CLOUD))
+            .await
+            .unwrap()
+            .unwrap();
+        let log = script.log.lock().unwrap();
+        assert_eq!((log.contexts.len(), log.fresh, log.attempts), (8, 6, 1));
+    }
+
+    #[tokio::test]
+    async fn overview_and_snapshot_failures_keep_the_pending_plan() {
+        let mut script = Script::new([answer("done")]);
+        script.during_plan = vec![DuringPlan::Transient];
+        timeout(Duration::from_secs(2), script.run(CLOUD))
+            .await
+            .unwrap()
+            .unwrap();
+        let log = script.log.lock().unwrap();
+        assert_eq!((log.fresh, log.contexts.len()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn password_warning_beats_pending_or_simultaneous_proposal() {
+        use super::super::SafeMessage;
+        for (event, expected) in [
+            (DuringPlan::Sensitive, SafeMessage::SENSITIVE_FIELDS),
+            (DuringPlan::Manager, SafeMessage::PASSWORD_WORKSPACE),
+            (DuringPlan::OverviewManager, SafeMessage::PASSWORD_WORKSPACE),
+            (DuringPlan::RacingManager, SafeMessage::PASSWORD_WORKSPACE),
+        ] {
+            let mut script = Script::new([actions(&["key Return"])]);
+            script.during_plan = vec![event];
+            let err = timeout(Duration::from_secs(2), script.run(CLOUD))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<SafeMessage>(), Some(&expected));
+            let log = script.log.lock().unwrap();
+            assert_eq!((log.fresh, log.contexts.len(), log.attempts), (0, 1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn clock_and_layout_updates_keep_the_pending_plan() {
+        let mut script = Script::new([answer("done")]);
+        script.during_plan = vec![DuringPlan::Clock];
+        timeout(Duration::from_secs(2), script.run(CLOUD))
+            .await
+            .unwrap()
+            .unwrap();
+        let log = script.log.lock().unwrap();
+        assert_eq!((log.fresh, log.contexts.len()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn stop_during_replan_capture() {
+        stop_at(Block::Refresh).await;
+    }
+
     async fn stop_at(part: Block) {
         let mut script = Script::new([actions(&["click 100 200", "key Return"])]);
         script.block = Some(part);
+        if part == Block::Refresh {
+            script.change_target();
+        }
         let mut events = script.engine.task_events.subscribe();
         let _watcher = (part == Block::Arrival).then(|| script.watcher());
         let mut run = Box::pin(script.run(CLOUD));
@@ -1736,6 +2056,9 @@ mod tests {
             scene: Arc<Scene>,
         }
         impl PerceptionBackend for &FallbackScript {
+            async fn watch_change(&mut self, _: &Scene) -> Result<Arc<Scene>> {
+                std::future::pending().await
+            }
             async fn read_scene(&mut self) -> Result<Arc<Scene>> {
                 Ok(self.scene.clone())
             }

@@ -7,7 +7,10 @@ use super::{Observation, Scene, Step, timing::ReplyTiming};
 use crate::{linux::desktop::Window, provider::Proposal};
 use anyhow::Result;
 use std::sync::Arc;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 /// Small, bounded queue capacities between the parts of the desktop control loop.
 pub(super) const PERCEPTION_QUEUE: usize = 4;
@@ -56,8 +59,20 @@ pub(super) struct PlannedAction {
     pub launch_path: Option<String>,
 }
 
+/// Each plan gets a private one-shot reply. A failure also invalidates the plan.
+pub(super) enum WatchEvent {
+    ScreenChanged,
+    Disarmed,
+}
+
 /// Requests sent by the coordinator to the perception worker.
 pub(super) enum PerceptionCommand {
+    Watch {
+        task_id: TaskId,
+        expected: Arc<Scene>,
+        disarm: oneshot::Receiver<()>,
+        watch_tx: oneshot::Sender<Result<WatchEvent>>,
+    },
     /// Read initial windows + AT-SPI metadata (no screenshot yet).
     ReadInitial { task_id: TaskId },
     /// Start capture (if not started) and capture the first screenshot for `scene`.
@@ -145,6 +160,11 @@ pub(super) enum PlannerEvent {
     ModelResolved {
         task_id: TaskId,
         result: Result<String>,
+    },
+    PlanCancelled {
+        infer_ms: u128,
+        task_id: TaskId,
+        screen_version: ScreenVersion,
     },
     ProposalReady {
         task_id: TaskId,

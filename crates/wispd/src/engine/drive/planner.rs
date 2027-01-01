@@ -1,7 +1,7 @@
 //! Model access for one desktop task. Only cloud turns acquire the provider lock.
 use super::{
     Engine,
-    events::{PlannerCommand, PlannerEvent, TaskId, drain_queue},
+    events::{PlannerCommand, PlannerEvent, ScreenVersion, TaskId, drain_queue},
     timing::ReplyTiming,
 };
 use crate::provider::{Input, Proposal, Provider};
@@ -90,6 +90,7 @@ pub(super) async fn run_planner<B: PlannerBackend>(
     mut backend: B,
     mut cmd_rx: mpsc::Receiver<PlannerCommand>,
     event_tx: mpsc::Sender<PlannerEvent>,
+    mut version_rx: watch::Receiver<ScreenVersion>,
     mut cancel_rx: watch::Receiver<u64>,
 ) {
     if *cancel_rx.borrow_and_update() != epoch {
@@ -120,17 +121,14 @@ pub(super) async fn run_planner<B: PlannerBackend>(
                 jpeg,
                 profile,
             } if id == task_id => {
-                let (reply, infer_ms, reply_timing) = tokio::select! {
+                let started = Instant::now();
+                tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => break,
-                    result = backend.infer(&context, &jpeg, profile) => result,
-                };
-                PlannerEvent::ProposalReady {
-                    task_id,
-                    screen_version,
-                    reply,
-                    infer_ms,
-                    reply_timing,
+                    _ = version_rx.wait_for(|v| *v != screen_version) =>
+                        PlannerEvent::PlanCancelled {task_id, screen_version, infer_ms: started.elapsed().as_millis()},
+                    (reply, infer_ms, reply_timing) = backend.infer(&context, &jpeg, profile) =>
+                        PlannerEvent::ProposalReady {task_id, screen_version, reply, infer_ms, reply_timing},
                 }
             }
             _ => continue,
@@ -147,7 +145,6 @@ pub(super) async fn run_planner<B: PlannerBackend>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::events::ScreenVersion;
     use super::*;
     use futures_util::poll;
     use std::{future::pending, pin::pin};
@@ -193,13 +190,14 @@ mod tests {
         let (commands, rx) = mpsc::channel(3);
         let (tx, mut events) = mpsc::channel(3);
         let (_stop, cancel) = watch::channel(1);
+        let (_versions, version_rx) = watch::channel(ScreenVersion(7));
         commands.try_send(plan(TaskId(2), "unexpected")).unwrap();
         commands
             .try_send(PlannerCommand::ResolveModel { task_id: TaskId(2) })
             .unwrap();
         commands.try_send(plan(task_id, "reply")).unwrap();
         drop(commands);
-        run_planner(task_id, task_id.0, Scripted, rx, tx, cancel).await;
+        run_planner(task_id, task_id.0, Scripted, rx, tx, version_rx, cancel).await;
         assert!(matches!(
             events.try_recv(),
             Ok(PlannerEvent::ProposalReady {
@@ -219,13 +217,16 @@ mod tests {
         for context in ["stall", "reply"] {
             let (commands, rx) = mpsc::channel(3);
             let (tx, mut events) = mpsc::channel(1);
+            let (_versions, version_rx) = watch::channel(ScreenVersion(7));
             let (stop, cancel) = watch::channel(1);
             commands
                 .try_send(PlannerCommand::ResolveModel { task_id })
                 .unwrap();
             commands.try_send(plan(task_id, context)).unwrap();
             commands.try_send(plan(task_id, "unexpected")).unwrap();
-            let mut worker = pin!(run_planner(task_id, task_id.0, Scripted, rx, tx, cancel));
+            let mut worker = pin!(run_planner(
+                task_id, task_id.0, Scripted, rx, tx, version_rx, cancel
+            ));
             assert!(poll!(&mut worker).is_pending());
             assert_eq!(commands.capacity(), 2);
             stop.send(2).unwrap();
