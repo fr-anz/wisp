@@ -1414,6 +1414,7 @@ mod tests {
         replies: Mutex<VecDeque<Proposal>>,
         block: Option<Block>,
         entered: Notify,
+        changed_during_capture: bool,
         changed_on_arrival: bool,
         log: Mutex<Log>,
     }
@@ -1435,6 +1436,7 @@ mod tests {
                 replies: Mutex::new(replies.into_iter().collect()),
                 block: None,
                 entered: Notify::new(),
+                changed_during_capture: false,
                 changed_on_arrival: false,
                 log: Mutex::default(),
             }
@@ -1495,7 +1497,17 @@ mod tests {
             Ok(())
         }
         async fn capture_initial(&mut self, scene: Arc<Scene>) -> Result<Arc<Observation>> {
-            Ok(observation(scene))
+            let mut frames = vec![observation(scene.clone()).frame.clone()].into_iter();
+            Observation::capture(&mut frames, &scene, || async {
+                let mut after = (*scene).clone();
+                if self.changed_during_capture {
+                    after.windows[0].id += 1;
+                    after.windows[0].app_id = "other".into();
+                }
+                Ok(after)
+            })
+            .await
+            .map(Arc::new)
         }
         async fn recheck(&mut self, _: &Scene) -> Result<bool> {
             let mut log = self.log.lock().unwrap();
@@ -1580,6 +1592,23 @@ mod tests {
         fn launches_unfocused(&self) -> bool {
             false
         }
+    }
+
+    #[tokio::test]
+    async fn initial_capture_cannot_redirect_a_cached_skill() {
+        let mut script = Script::new([]);
+        script.changed_during_capture = true;
+        let mut cache =
+            crate::skills::SkillCache::open(script._dir.path().join("skills.json")).unwrap();
+        cache
+            .record(CLOUD, Some("zen"), &["move 100 200".into()])
+            .unwrap();
+        assert!(cache.match_goal(CLOUD, Some("zen")).is_some());
+        *script.engine.skills.lock().unwrap() = Some(cache);
+
+        let error = script.run(CLOUD).await.unwrap_err();
+        assert_eq!(error.to_string(), "Desktop changed during capture");
+        assert_eq!(script.log.lock().unwrap().attempts, 0);
     }
 
     async fn stop_at(part: Block) {
