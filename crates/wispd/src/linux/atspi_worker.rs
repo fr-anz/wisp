@@ -7,16 +7,29 @@ use atspi::{
         component::ComponentProxy,
     },
 };
+use futures_util::{
+    StreamExt,
+    future::try_join_all,
+    stream::{self, FuturesUnordered},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::OnceCell,
     time::timeout,
 };
 use zbus::{fdo::DBusProxy, proxy::CacheProperties};
 
 const BUDGET: usize = 2400;
+/// Nodes of one window to ask about at the same time. Waiting for each answer before the next
+/// question takes too long on a busy computer.
+const PARALLEL: usize = 16;
+const CONTROLS: usize = 256;
 const INSPECTION: &str = "AT-SPI window inspection failed";
 const DESKTOP: &str = "AT-SPI desktop unavailable";
 
@@ -310,71 +323,146 @@ fn control_role(role: Role) -> bool {
     )
 }
 
-async fn inspect<T: AccessibilitySource>(
+struct Node {
+    role: Role,
+    focused: bool,
+    editable: bool,
+    /// Worth describing to the model, if it turns out to have a name.
+    listed: bool,
+}
+
+struct Control {
+    node: Node,
+    role_name: String,
+    name: String,
+    outer: Rect,
+    rect: Rect,
+}
+
+/// What one accessible window holds, whichever desktop window it belongs to.
+struct Scan {
+    /// The focused element accepts text.
+    editable: bool,
+    controls: Vec<Control>,
+}
+
+async fn look<T: AccessibilitySource>(
     source: &T,
-    window: &Window,
-    frame: &T::Node,
-    output: &Value,
-    controls: &mut Vec<Value>,
-) -> Result<bool, Failure> {
-    let mut editable = false;
-    let mut budget = BUDGET;
-    let start = controls.len();
-    let mut stack = vec![frame.clone()];
-    let mut outer = None;
-    while let Some(node) = stack.pop() {
-        let (role, states, children) = tokio::join!(
-            source.role(&node),
-            source.states(&node),
-            source.children(&node, budget)
-        );
-        let (role, states) = (role?, states?);
-        if states.contains(State::Showing) {
-            if role == Role::PasswordText {
+    node: &T::Node,
+    budget: usize,
+) -> Result<(Node, Vec<T::Node>), Failure> {
+    let (role, states, children) = tokio::join!(
+        source.role(node),
+        source.states(node),
+        source.children(node, budget)
+    );
+    let (role, states) = (role?, states?);
+    let showing = states.contains(State::Showing);
+    let focused = showing && states.contains(State::Focused);
+    let editable = showing && states.contains(State::Editable);
+    if showing {
+        if role == Role::PasswordText {
+            return Err(Failure::Sensitive);
+        }
+        if editable || role == Role::Entry {
+            let (name, description) = tokio::join!(source.name(node), source.description(node));
+            if credential_label(&name?) || credential_label(&description?) {
                 return Err(Failure::Sensitive);
-            }
-            let focused = window.is_focused && states.contains(State::Focused);
-            let is_editable = states.contains(State::Editable);
-            editable |= focused && is_editable;
-            if (is_editable || role == Role::Entry)
-                && (credential_label(&source.name(&node).await?)
-                    || credential_label(&source.description(&node).await?))
-            {
-                return Err(Failure::Sensitive);
-            }
-            // The output limit never cuts off password checks.
-            if controls.len() - start < 256
-                && (control_role(role)
-                    || (focused
-                        && !is_editable
-                        && !matches!(role, Role::Frame | Role::Text | Role::DocumentWeb)))
-            {
-                let field =
-                    is_editable || matches!(role, Role::Entry | Role::ComboBox | Role::SpinButton);
-                let role_name = source.role_name(&node).await?;
-                let name = if field {
-                    role_name.clone()
-                } else {
-                    source.name(&node).await?
-                };
-                if !name.is_empty() && name.len() <= 512 {
-                    let screen = match outer {
-                        Some(rect) => rect,
-                        None => *outer.insert(source.extents(frame, CoordType::Screen).await?),
-                    };
-                    let rect = source.extents(&node, CoordType::Window).await?;
-                    let bounds = bounds(screen, rect, &window.layout, output);
-                    controls.push(
-                        json!({"role":role_name,"name":name,"focused":focused,"bounds":bounds}),
-                    );
-                }
             }
         }
-        let children = children?;
+    }
+    let listed = showing
+        && (control_role(role)
+            || (focused
+                && !editable
+                && !matches!(role, Role::Frame | Role::Text | Role::DocumentWeb)));
+    let node = Node {
+        role,
+        focused,
+        editable,
+        listed,
+    };
+    Ok((node, children?))
+}
+
+/// Checks every node for passwords before it describes any control.
+async fn scan<T: AccessibilitySource>(source: &T, frame: &T::Node) -> Result<Scan, Failure> {
+    let mut budget = BUDGET;
+    let mut nodes = vec![frame.clone()];
+    let mut found = vec![None];
+    let mut next = 0;
+    let mut pending = FuturesUnordered::new();
+    loop {
+        while next < nodes.len() && pending.len() < PARALLEL {
+            let (i, node) = (next, nodes[next].clone());
+            pending.push(async move { (i, look(source, &node, budget).await) });
+            next += 1;
+        }
+        let Some((i, result)) = pending.next().await else {
+            break;
+        };
+        let (node, children) = result?;
         budget = budget.checked_sub(children.len()).ok_or(Failure::Budget)?;
+        found[i] = Some((node, nodes.len()..nodes.len() + children.len()));
+        nodes.extend(children);
+        found.resize_with(nodes.len(), || None);
+    }
+    // Answers arrive in any order, so list the controls in the order of the tree.
+    let mut editable = false;
+    let mut listed = Vec::new();
+    let mut stack = vec![0];
+    while let Some(i) = stack.pop() {
+        let (node, children) = found[i].take().ok_or(Failure::Probe)?;
+        editable |= node.focused && node.editable;
+        if node.listed {
+            listed.push((i, node));
+        }
         stack.extend(children);
     }
-    Ok(editable)
+    let outer = OnceCell::new();
+    let mut described = stream::iter(listed)
+        .map(|(i, node)| describe(source, frame, &nodes[i], node, &outer))
+        .buffered(PARALLEL);
+    let mut controls = Vec::new();
+    // This limit never cuts off password checks.
+    while controls.len() < CONTROLS
+        && let Some(control) = described.next().await
+    {
+        controls.extend(control?);
+    }
+    drop(described);
+    Ok(Scan { editable, controls })
+}
+
+async fn describe<T: AccessibilitySource>(
+    source: &T,
+    frame: &T::Node,
+    target: &T::Node,
+    node: Node,
+    outer: &OnceCell<Rect>,
+) -> Result<Option<Control>> {
+    let field =
+        node.editable || matches!(node.role, Role::Entry | Role::ComboBox | Role::SpinButton);
+    let role_name = source.role_name(target).await?;
+    let name = if field {
+        role_name.clone()
+    } else {
+        source.name(target).await?
+    };
+    if name.is_empty() || name.len() > 512 {
+        return Ok(None);
+    }
+    let outer = *outer
+        .get_or_try_init(|| source.extents(frame, CoordType::Screen))
+        .await?;
+    let rect = source.extents(target, CoordType::Window).await?;
+    Ok(Some(Control {
+        node,
+        role_name,
+        name,
+        outer,
+        rect,
+    }))
 }
 
 async fn observe<T: AccessibilitySource>(source: &T, scene: &SceneInput) -> Result<Value, Failure> {
@@ -389,31 +477,57 @@ async fn observe<T: AccessibilitySource>(source: &T, scene: &SceneInput) -> Resu
     }
     let mut apps = HashMap::new();
     if !scene.windows.is_empty() {
-        for app in source.apps().await? {
-            let pid = source.pid(&app).await?;
+        let found = source.apps().await?;
+        let pids = try_join_all(found.iter().map(|app| source.pid(app))).await?;
+        for (app, pid) in found.into_iter().zip(pids) {
             if pid == 0 {
                 return Err(Failure::Probe);
             }
             apps.entry(pid).or_insert_with(Vec::new).push(app);
         }
     }
-    let mut accessible = false;
-    let mut editable = false;
-    let mut controls = Vec::new();
-    for window in &scene.windows {
-        for app in apps.get(&window.pid).into_iter().flatten() {
-            if starts[&window.pid].is_none() {
+    let wanted: HashSet<(u32, &str)> = scene
+        .windows
+        .iter()
+        .map(|window| (window.pid, window.title.as_str()))
+        .collect();
+    let mut frames = Vec::new();
+    for (pid, start) in &starts {
+        for app in apps.get(pid).into_iter().flatten() {
+            if start.is_none() {
                 return Err(Failure::Changed);
             }
             for frame in source.children(app, usize::MAX).await? {
                 if matches!(
                     source.role(&frame).await?,
                     Role::Frame | Role::Dialog | Role::Alert
-                ) && source.name(&frame).await? == window.title
-                {
-                    accessible |= window.is_focused;
-                    editable |=
-                        inspect(source, window, &frame, &scene.output, &mut controls).await?;
+                ) {
+                    let title = source.name(&frame).await?;
+                    if wanted.contains(&(*pid, title.as_str())) {
+                        frames.push((*pid, title, frame));
+                    }
+                }
+            }
+        }
+    }
+    // Windows of one app can share a title, so read each once and match them afterwards.
+    let scans = try_join_all(frames.iter().map(|(_, _, frame)| scan(source, frame))).await?;
+    let mut accessible = false;
+    let mut editable = false;
+    let mut controls = Vec::new();
+    for window in &scene.windows {
+        for ((pid, title, _), scan) in frames.iter().zip(&scans) {
+            if *pid != window.pid || *title != window.title {
+                continue;
+            }
+            accessible |= window.is_focused;
+            editable |= window.is_focused && scan.editable;
+            for control in &scan.controls {
+                let focused = window.is_focused && control.node.focused;
+                if focused || control_role(control.node.role) {
+                    let bounds = bounds(control.outer, control.rect, &window.layout, &scene.output);
+                    controls.push(json!({"role":control.role_name,"name":control.name,
+                        "focused":focused,"bounds":bounds}));
                 }
             }
         }
@@ -499,6 +613,9 @@ mod tests {
         editable: bool,
         time: Cell<Option<&'static str>>,
         after: Option<&'static str>,
+        frame_reads: Cell<usize>,
+        busy: Cell<usize>,
+        peak: Cell<usize>,
     }
 
     impl Default for Fixture {
@@ -513,6 +630,9 @@ mod tests {
                 editable: true,
                 time: Cell::new(Some("123")),
                 after: Some("123"),
+                frame_reads: Cell::new(0),
+                busy: Cell::new(0),
+                peak: Cell::new(0),
             }
         }
     }
@@ -546,7 +666,10 @@ mod tests {
             match node {
                 Node::App if self.failure == "children" => Err(Failure::Probe),
                 Node::App => Ok(vec![Node::Frame]),
-                Node::Frame => Ok(self.children.clone()),
+                Node::Frame => {
+                    self.frame_reads.set(self.frame_reads.get() + 1);
+                    Ok(self.children.clone())
+                }
                 _ => Ok(vec![]),
             }
         }
@@ -564,6 +687,13 @@ mod tests {
 
         async fn states(&self, node: &Node) -> Result<StateSet> {
             anyhow::ensure!(self.failure != "states");
+            self.busy.set(self.busy.get() + 1);
+            self.peak.set(self.peak.get().max(self.busy.get()));
+            // Fields and passwords answer after every button that was asked at the same time.
+            for _ in 0..if *node == Node::Button { 1 } else { 50 } {
+                tokio::task::yield_now().await;
+            }
+            self.busy.set(self.busy.get() - 1);
             let mut states = StateSet::from(State::Showing);
             if *node == Node::Field {
                 states.insert(State::Focused);
@@ -746,6 +876,57 @@ mod tests {
         tree.children[0] = Node::Password;
         assert_eq!(
             observe_scene(&tree, &scene()).await,
+            Failure::Sensitive.reply()
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_answers_keep_the_order_and_still_block() {
+        let mut tree = Fixture {
+            children: [Node::Button, Node::Field, Node::Button].repeat(40),
+            ..Fixture::default()
+        };
+        let reply = observe_scene(&tree, &scene()).await;
+        let names: Vec<_> = reply["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|control| control["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Save", "entry", "Save"].repeat(40));
+        assert!((2..=PARALLEL).contains(&tree.peak.get()));
+
+        for place in [0, 1000, 2399] {
+            tree.children = vec![Node::Button; 2400];
+            tree.children[place] = Node::Password;
+            assert_eq!(
+                observe_scene(&tree, &scene()).await,
+                Failure::Sensitive.reply()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_with_the_same_title_are_read_once() {
+        let mut scene = scene();
+        for _ in 0..4 {
+            scene.windows.push(Window {
+                pid: 7,
+                title: "test".into(),
+                is_focused: false,
+                layout: json!({}),
+            });
+        }
+        let mut tree = Fixture::default();
+        let reply = observe_scene(&tree, &scene).await;
+        assert_eq!(tree.frame_reads.get(), 1);
+        assert_eq!(reply["editable"], true);
+        let controls = reply["controls"].as_array().unwrap();
+        assert_eq!(controls.len(), 10);
+        assert_eq!(controls.iter().filter(|c| c["focused"] == true).count(), 1);
+        tree.children.push(Node::Password);
+        assert_eq!(
+            observe_scene(&tree, &scene).await,
             Failure::Sensitive.reply()
         );
     }

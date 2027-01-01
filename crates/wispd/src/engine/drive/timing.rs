@@ -1,10 +1,16 @@
 //! Timings printed to standard error when `WISP_PROFILE=1`. `scripts/measure-tasks.py` reads them.
-//! They hold numbers and kinds of action only: never goals, typed text, window titles or replies.
+//! They hold numbers, kinds of action and fixed reasons only: never goals, typed text, window titles or replies.
 use serde_json::Value;
 use tokio::time::Instant;
 
 pub(super) fn enabled() -> bool {
     std::env::var("WISP_PROFILE").as_deref() == Ok("1")
+}
+
+pub(super) fn note(text: &str) {
+    if enabled() {
+        eprintln!("{text}");
+    }
 }
 
 fn or_dash(ms: Option<u128>) -> String {
@@ -49,9 +55,7 @@ impl StepTiming {
 }
 impl Drop for StepTiming {
     fn drop(&mut self) {
-        if enabled() {
-            eprintln!("{}", self.line());
-        }
+        note(&self.line());
     }
 }
 
@@ -115,9 +119,7 @@ impl TaskTiming {
 }
 impl Drop for TaskTiming {
     fn drop(&mut self) {
-        if enabled() {
-            eprintln!("{}", self.line());
-        }
+        note(&self.line());
     }
 }
 

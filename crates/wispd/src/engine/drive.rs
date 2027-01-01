@@ -286,7 +286,11 @@ impl Access {
         let value = match AtspiOutcome::classify(value) {
             AtspiOutcome::Safe(value) => value,
             AtspiOutcome::Sensitive => bail!(SafeMessage::SENSITIVE_FIELDS),
-            AtspiOutcome::Incomplete(_) => bail!(SafeMessage::PASSWORD_CHECK_INCOMPLETE),
+            AtspiOutcome::Incomplete(reason) => {
+                // One of the worker's fixed texts, so it never names a window or label.
+                timing::note(&format!("password check incomplete: {reason}"));
+                bail!(SafeMessage::PASSWORD_CHECK_INCOMPLETE)
+            }
             AtspiOutcome::Unavailable(_) => bail!(SafeMessage::PASSWORD_CHECK_FAILED),
         };
         // Serde errors can quote untrusted accessibility labels in the IPC reply.
