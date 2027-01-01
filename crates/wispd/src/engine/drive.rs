@@ -245,23 +245,30 @@ impl Step {
     }
 }
 
-/// Repeats `read` from the start while it is incomplete. Any other result ends it at once, and
-/// a check that never completes is still an error, so input never follows a partial one.
+async fn retry_incomplete<T>(result: Result<T>, attempt: usize) -> Result<Option<T>> {
+    match result {
+        Err(error)
+            if attempt < 3
+                && error.downcast_ref::<SafeMessage>()
+                    == Some(&SafeMessage::PASSWORD_CHECK_INCOMPLETE) =>
+        {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 async fn until_complete<T, F: Future<Output = Result<T>>>(
     mut read: impl FnMut() -> F,
 ) -> Result<T> {
-    for _ in 0..3 {
-        match read().await {
-            Err(error)
-                if error.downcast_ref::<SafeMessage>()
-                    == Some(&SafeMessage::PASSWORD_CHECK_INCOMPLETE) =>
-            {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            result => return result,
+    let mut attempt = 0;
+    loop {
+        if let Some(value) = retry_incomplete(read().await, attempt).await? {
+            return Ok(value);
         }
+        attempt += 1;
     }
-    read().await
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -287,7 +294,7 @@ impl Access {
             AtspiOutcome::Safe(value) => value,
             AtspiOutcome::Sensitive => bail!(SafeMessage::SENSITIVE_FIELDS),
             AtspiOutcome::Incomplete(reason) => {
-                // One of the worker's fixed texts, so it never names a window or label.
+                // Classification only returns allowlisted static reasons.
                 timing::note(&format!("password check incomplete: {reason}"));
                 bail!(SafeMessage::PASSWORD_CHECK_INCOMPLETE)
             }
@@ -611,7 +618,7 @@ pub(super) async fn capture_for_live(
 ) -> Result<Arc<Frame>> {
     let scene = Scene::read_with(atspi).await?;
     Ok(
-        Observation::capture(stream, &scene, || Scene::read_with(atspi))
+        Observation::capture(stream, &scene, || Scene::read_once(atspi))
             .await?
             .frame,
     )
@@ -646,17 +653,36 @@ pub(super) struct Observation {
 impl Observation {
     async fn read(stream: &mut Stream, atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
         let scene = Scene::read_with(atspi).await?;
-        Self::capture_after_action(stream, &scene, || Scene::read_with(atspi)).await
+        Self::capture_after_action(stream, &scene, || Scene::read_once(atspi)).await
+    }
+
+    // Retry the entire capture. A later successful check cannot validate earlier pixels.
+    async fn checked_frame<F: Future<Output = Result<Scene>>>(
+        stream: &mut impl FrameSource,
+        mut initial: Option<Arc<Frame>>,
+        mut check: impl FnMut() -> F,
+    ) -> Result<(Arc<Frame>, Scene)> {
+        let mut attempt = 0;
+        loop {
+            let frame = match initial.take() {
+                Some(frame) => frame,
+                None => stream.next_frame().await?,
+            };
+            let result = check().await.map(|scene| (frame, scene));
+            if let Some(pair) = retry_incomplete(result, attempt).await? {
+                return Ok(pair);
+            }
+            attempt += 1;
+        }
     }
 
     /// Recording focus and cached skills were validated against this exact target.
     async fn capture<F: Future<Output = Result<Scene>>>(
         stream: &mut impl FrameSource,
         before: &Scene,
-        check: impl FnOnce() -> F,
+        check: impl FnMut() -> F,
     ) -> Result<Self> {
-        let frame = stream.next_frame().await?;
-        let scene = check().await?;
+        let (frame, scene) = Self::checked_frame(stream, None, check).await?;
         ensure!(before.same_target(&scene), "Desktop changed during capture");
         Self::from_frame(scene, frame)
     }
@@ -673,8 +699,7 @@ impl Observation {
                 // A new window fades in for about this long.
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            let frame = stream.next_frame().await?;
-            let scene = check().await?;
+            let (frame, scene) = Self::checked_frame(stream, None, &mut check).await?;
             // The stream was started for one output and orientation.
             ensure!(
                 before.output == scene.output,
@@ -714,7 +739,7 @@ impl Observation {
         &self,
         source: &mut impl FrameSource,
         step: &Step,
-    ) -> Result<Option<(Arc<Frame>, bool)>> {
+    ) -> Result<Option<Arc<Frame>>> {
         let deadline = Instant::now() + step.settle_budget();
         let mut last = None;
         while Instant::now() < deadline {
@@ -724,11 +749,11 @@ impl Observation {
             let frame = frame?;
             ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
             if self.reacted(&frame, step) {
-                return Ok(Some((frame, true)));
+                return Ok(Some(frame));
             }
             last = Some(frame);
         }
-        Ok(last.map(|frame| (frame, false)))
+        Ok(last)
     }
 
     /// Waits for a window that just got focus to finish opening, so it is not captured mid-fade.
@@ -1514,7 +1539,6 @@ for line in sys.stdin:
         for failure in [
             "password manager",
             "sensitive",
-            "incomplete",
             "unavailable",
             "workspace",
             "focus",
@@ -1550,6 +1574,32 @@ for line in sys.stdin:
             }
             assert!(weak.upgrade().is_none(), "{failure}");
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_check_discards_pixels_before_retrying() {
+        let frame = |shade| {
+            Arc::new(Frame {
+                size: (1, 1),
+                rgb: vec![shade; 3],
+                started: std::time::Instant::now(),
+            })
+        };
+        let stale = frame(1);
+        let weak = Arc::downgrade(&stale);
+        let mut stream = vec![stale, frame(2)].into_iter();
+        let mut first = true;
+        let observation = Observation::capture(&mut stream, &focused_scene(), || {
+            std::future::ready(if std::mem::take(&mut first) {
+                Err(anyhow::anyhow!(SafeMessage::PASSWORD_CHECK_INCOMPLETE))
+            } else {
+                assert!(weak.upgrade().is_none());
+                Ok(focused_scene())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(observation.frame.rgb, [2; 3]);
     }
 
     #[tokio::test]
@@ -1926,22 +1976,22 @@ log.write("EOF\n")
             Step::Text("ok".into()).settle_budget(),
             Duration::from_millis(220)
         );
-        let (seen, changed) = current
+        let seen = current
             .wait_for_visual_settle(&mut frames, &step)
             .await
             .unwrap()
             .unwrap();
-        assert!(changed);
+        assert!(current.reacted(&seen, &step));
         assert_eq!(seen.rgb[0], 40);
         assert_eq!(frames.len(), 1);
 
         let mut stalled = vec![frame(1)].into_iter();
-        let (last, changed) = current
+        let last = current
             .wait_for_visual_settle(&mut stalled, &step)
             .await
             .unwrap()
             .unwrap();
-        assert!(!changed);
+        assert!(!current.reacted(&last, &step));
         assert_eq!(last.rgb[0], 1);
     }
 

@@ -72,7 +72,7 @@ impl PerceptionBackend for DesktopPerception<'_> {
             Some(stream) => stream,
             None => self.stream.insert(Stream::start(output_flipped(&scene))?),
         };
-        Observation::capture(stream, &scene, || Scene::read_with(&self.engine.atspi))
+        Observation::capture(stream, &scene, || Scene::read_once(&self.engine.atspi))
             .await
             .map(Arc::new)
     }
@@ -105,15 +105,18 @@ impl PerceptionBackend for DesktopPerception<'_> {
         let stream = self.stream.as_mut().context("Capture has not started")?;
         let atspi = &self.engine.atspi;
         let next = match previous.wait_for_visual_settle(stream, step).await? {
-            Some((frame, pixels)) => {
-                let scene = Arc::new(Scene::read_with(atspi).await?);
+            Some(frame) => {
+                let (frame, scene) =
+                    Observation::checked_frame(stream, Some(frame), || Scene::read_once(atspi))
+                        .await?;
                 if previous.scene.same_target(&scene) {
-                    return Ok((Arc::new(Observation { scene, frame }), pixels));
+                    Observation::from_frame(scene, frame)?
+                } else {
+                    // Focus or workspace changed while settling. Discard transitional pixels.
+                    drop(frame);
+                    Observation::capture_after_action(stream, &scene, || Scene::read_once(atspi))
+                        .await?
                 }
-                // Focus or workspace changed while settling. Discard transitional pixels.
-                drop(frame);
-                Observation::capture_after_action(stream, &scene, || Scene::read_with(atspi))
-                    .await?
             }
             None => Observation::read(stream, atspi).await?,
         };

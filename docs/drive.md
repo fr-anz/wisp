@@ -41,7 +41,7 @@ On GNOME, `place ID X Y` moves a window through the Shell extension, without the
 
 The loop allows 25 proposals, four unsuccessful attempts and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
 
-Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. The built-in pure-Rust AT-SPI worker uses the desktop accessibility bus (`at-spi2-core`). Run `wisp doctor` to check bus access. If the worker cannot complete the check, Wisp stops desktop control. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
+Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. The built-in pure-Rust AT-SPI worker uses the desktop accessibility bus (`at-spi2-core`). Run `wisp doctor` to check bus access. Wisp discards the screenshot after an incomplete check and captures a fresh one on retry. If the worker still cannot complete the check after three retries, Wisp stops desktop control. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
 
 Use `wisp watch-control --json` for activity events, `wisp watch-control` for on/off state and `wisp watch-mic` for microphone activity.
 
@@ -49,4 +49,4 @@ Use `wisp watch-control --json` for activity events, `wisp watch-control` for on
 
 `python3 scripts/measure-tasks.py` runs four fixed tasks three times and prints where the time went. It uses your own provider and really controls the desktop, so quit Wisp first and leave the mouse and keyboard alone. Model requests may cost money. Saved workflows are set aside during the run and put back afterwards.
 
-The script starts the daemon with `WISP_PROFILE=1`, which prints one line of timings per model request and one per task to standard error. It also prints why a password check did not finish, for example because it timed out. These lines hold numbers, kinds of action and fixed reasons only, never goals, typed text, window titles or replies.
+The script starts the daemon with `WISP_PROFILE=1`, which prints one line of timings per model request and one per task to standard error. It also prints a fixed reason when a password check does not finish. Unrecognized worker reasons appear as `Unknown AT-SPI failure`. These lines hold numbers, kinds of action and fixed reasons only, never goals, typed text, window titles or replies.
