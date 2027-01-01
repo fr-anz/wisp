@@ -72,7 +72,7 @@ impl PerceptionBackend for DesktopPerception<'_> {
             Some(stream) => stream,
             None => self.stream.insert(Stream::start(output_flipped(&scene))?),
         };
-        Observation::capture(stream, scene, &self.engine.atspi)
+        Observation::capture(stream, &scene, || Scene::read_with(&self.engine.atspi))
             .await
             .map(Arc::new)
     }
@@ -112,7 +112,8 @@ impl PerceptionBackend for DesktopPerception<'_> {
                 }
                 // Focus or workspace changed while settling. Discard transitional pixels.
                 drop(frame);
-                Observation::capture(stream, scene, atspi).await?
+                Observation::capture_after_action(stream, &scene, || Scene::read_with(atspi))
+                    .await?
             }
             None => Observation::read(stream, atspi).await?,
         };

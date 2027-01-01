@@ -605,7 +605,12 @@ pub(super) async fn capture_for_live(
     stream: &mut Stream,
     atspi: &AsyncMutex<AtspiWorker>,
 ) -> Result<Arc<Frame>> {
-    Ok(Observation::read(stream, atspi).await?.frame)
+    let scene = Scene::read_with(atspi).await?;
+    Ok(
+        Observation::capture(stream, &scene, || Scene::read_with(atspi))
+            .await?
+            .frame,
+    )
 }
 
 pub(super) fn output_flipped(scene: &Scene) -> bool {
@@ -636,16 +641,12 @@ pub(super) struct Observation {
 }
 impl Observation {
     async fn read(stream: &mut Stream, atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
-        Self::capture(stream, Arc::new(Scene::read_with(atspi).await?), atspi).await
+        let scene = Scene::read_with(atspi).await?;
+        Self::capture_after_action(stream, &scene, || Scene::read_with(atspi)).await
     }
-    async fn capture(
-        stream: &mut Stream,
-        scene: Arc<Scene>,
-        atspi: &AsyncMutex<AtspiWorker>,
-    ) -> Result<Self> {
-        Self::capture_checked(stream, &scene, || Scene::read_with(atspi)).await
-    }
-    async fn capture_checked<F: Future<Output = Result<Scene>>>(
+
+    /// Recording focus and cached skills were validated against this exact target.
+    async fn capture<F: Future<Output = Result<Scene>>>(
         stream: &mut impl FrameSource,
         before: &Scene,
         check: impl FnOnce() -> F,
@@ -653,12 +654,45 @@ impl Observation {
         let frame = stream.next_frame().await?;
         let scene = check().await?;
         ensure!(before.same_target(&scene), "Desktop changed during capture");
+        Self::from_frame(scene, frame)
+    }
+
+    /// An action may open or focus a window. Check privacy again for every new frame.
+    async fn capture_after_action<F: Future<Output = Result<Scene>>>(
+        stream: &mut impl FrameSource,
+        before: &Scene,
+        mut check: impl FnMut() -> F,
+    ) -> Result<Self> {
+        let mut changed = None;
+        for _ in 0..4 {
+            if changed.is_some() {
+                // A new window fades in for about this long.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let frame = stream.next_frame().await?;
+            let scene = check().await?;
+            // The stream was started for one output and orientation.
+            ensure!(
+                before.output == scene.output,
+                "Desktop changed during capture"
+            );
+            if changed.as_ref().unwrap_or(before).same_target(&scene) {
+                return Self::from_frame(scene, frame);
+            }
+            drop(frame);
+            changed = Some(scene);
+        }
+        bail!("Desktop changed during capture")
+    }
+
+    fn from_frame(scene: Scene, frame: Arc<Frame>) -> Result<Self> {
         ensure!(frame.rgb.iter().any(|c| *c > 0), "Blank desktop capture");
         Ok(Self {
             scene: Arc::new(scene),
             frame,
         })
     }
+
     fn reacted(&self, frame: &Frame, step: &Step) -> bool {
         self.frame.size != frame.size
             || pixel_change(
@@ -1489,7 +1523,7 @@ for line in sys.stdin:
             });
             let weak = Arc::downgrade(&frame);
             let mut stream = vec![frame].into_iter();
-            let result = Observation::capture_checked(&mut stream, &focused_scene(), || async {
+            let result = Observation::capture(&mut stream, &focused_scene(), || async {
                 assert!(weak.upgrade().is_some());
                 let mut after = focused_scene();
                 match failure {
@@ -1504,10 +1538,109 @@ for line in sys.stdin:
                 }
                 Ok(after)
             })
-            .await;
-            assert!(result.is_err(), "{failure}");
+            .now_or_never()
+            .expect("strict capture must reject the first frame immediately");
+            let error = result.err().expect("capture should fail");
+            if matches!(failure, "workspace" | "focus" | "output") {
+                assert_eq!(error.to_string(), "Desktop changed during capture");
+            }
             assert!(weak.upgrade().is_none(), "{failure}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_change_during_capture_looks_again() {
+        let frames = |count: u8| {
+            (1..=count)
+                .map(|shade| {
+                    Arc::new(Frame {
+                        size: (1, 1),
+                        rgb: vec![shade; 3],
+                        started: std::time::Instant::now(),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let with_window = |id| {
+            let mut scene = focused_scene();
+            scene.windows[0].is_focused = false;
+            let mut opened = focused_scene().windows.remove(0);
+            opened.id = id;
+            scene.windows.push(opened);
+            scene
+        };
+
+        // The window opens during the first look, so only the second frame shows it.
+        let next = Observation::capture_after_action(&mut frames(4), &focused_scene(), || async {
+            Ok(with_window(9))
+        })
+        .await
+        .unwrap();
+        assert_eq!(next.frame.rgb[0], 2);
+        assert_eq!(next.scene.id(), Some(9));
+
+        // A password box on the second look still ends it, and no pixels are kept.
+        let mut looks = 0;
+        let mut stream = frames(4);
+        let kept: Vec<_> = stream.as_slice().iter().map(Arc::downgrade).collect();
+        let result = Observation::capture_after_action(&mut stream, &focused_scene(), || {
+            looks += 1;
+            let mut scene = with_window(9);
+            let access = Access::from_value(json!({"status":"sensitive"}));
+            let second = looks == 2;
+            async move {
+                if second {
+                    scene.access = access?;
+                }
+                Ok(scene)
+            }
+        })
+        .await;
+        assert_eq!(
+            result.err().unwrap().downcast_ref::<SafeMessage>(),
+            Some(&SafeMessage::SENSITIVE_FIELDS)
+        );
+        assert_eq!(looks, 2);
+        assert!(kept[..2].iter().all(|frame| frame.upgrade().is_none()));
+
+        // A different output invalidates the stream even after an action.
+        let mut stream = frames(4);
+        let result = Observation::capture_after_action(&mut stream, &focused_scene(), || async {
+            let mut scene = focused_scene();
+            scene.output.transform = "Flipped180".into();
+            Ok(scene)
+        })
+        .now_or_never()
+        .expect("output changes must fail immediately");
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Desktop changed during capture"
+        );
+        assert_eq!(stream.len(), 3);
+
+        // A desktop that never settles still ends the task.
+        let mut looks = 0;
+        let fourth_check = tokio::sync::Notify::new();
+        let mut stream = frames(9);
+        let before = focused_scene();
+        let result = tokio::select! {
+            biased;
+            result = Observation::capture_after_action(&mut stream, &before, || {
+                looks += 1;
+                if looks == 4 {
+                    fourth_check.notify_one();
+                }
+                let scene = with_window(looks + 100);
+                async move { Ok(scene) }
+            }) => result,
+            _ = fourth_check.notified() => panic!("capture slept after the final attempt"),
+        };
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Desktop changed during capture"
+        );
+        assert_eq!(looks, 4);
     }
 
     /// Runs a drag the way `handle_delayed` does and stops it after `after`.

@@ -1038,9 +1038,14 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                 }
                 mascot_result?;
                 let (next, obs_ms) = self.observe_fresh(number, None).await?;
+                let target_changed = !session
+                    .current
+                    .observation
+                    .scene
+                    .same_target(&next.observation.scene);
                 session.current = next;
                 timing.observe_ms += obs_ms;
-                if session.progress.failures > 0 {
+                if session.progress.failures > 0 || target_changed {
                     break;
                 }
                 continue;
@@ -1190,20 +1195,21 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                     .await?
             };
             timing.observe_ms += obs_ms;
+            let target_changed = !session
+                .current
+                .observation
+                .scene
+                .same_target(&next.observation.scene);
             let changed = if let Step::Place(id, ..) = step {
                 // Other pixels may change too, so only the window's own position counts.
                 session.current.observation.scene.layout(id) != next.observation.scene.layout(id)
             } else {
                 pixels
-                    || !session
-                        .current
-                        .observation
-                        .scene
-                        .same_target(&next.observation.scene)
+                    || target_changed
                     || session.current.observation.scene.access != next.observation.scene.access
             };
-            let unexpected_focus = target != next.observation.scene.id()
-                && !matches!(step, Step::Focus(_) | Step::Launch(_));
+            let unexpected_target =
+                target_changed && !matches!(step, Step::Focus(_) | Step::Launch(_));
             let (status, note) = if !verified(next.observation.scene.focus()) {
                 session.had_error = true;
                 (
@@ -1237,7 +1243,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
             });
             recorded?;
             session.current = next;
-            if session.progress.failures > 0 || unexpected_focus {
+            if session.progress.failures > 0 || unexpected_target {
                 break;
             }
         }
@@ -1404,6 +1410,7 @@ mod tests {
     struct Log {
         rechecks: usize,
         fresh: usize,
+        tasks: Vec<serde_json::Value>,
         attempts: usize,
         contexts: Vec<String>,
         executed: Vec<PlannedAction>,
@@ -1416,7 +1423,9 @@ mod tests {
         replies: Mutex<VecDeque<Proposal>>,
         block: Option<Block>,
         entered: Notify,
+        changed_during_capture: bool,
         changed_on_arrival: bool,
+        refreshed_scene: Option<Arc<Scene>>,
         log: Mutex<Log>,
     }
 
@@ -1437,7 +1446,9 @@ mod tests {
                 replies: Mutex::new(replies.into_iter().collect()),
                 block: None,
                 entered: Notify::new(),
+                changed_during_capture: false,
                 changed_on_arrival: false,
+                refreshed_scene: None,
                 log: Mutex::default(),
             }
         }
@@ -1497,7 +1508,17 @@ mod tests {
             Ok(())
         }
         async fn capture_initial(&mut self, scene: Arc<Scene>) -> Result<Arc<Observation>> {
-            Ok(observation(scene))
+            let mut frames = vec![observation(scene.clone()).frame.clone()].into_iter();
+            Observation::capture(&mut frames, &scene, || async {
+                let mut after = (*scene).clone();
+                if self.changed_during_capture {
+                    after.windows[0].id += 1;
+                    after.windows[0].app_id = "other".into();
+                }
+                Ok(after)
+            })
+            .await
+            .map(Arc::new)
         }
         async fn recheck(&mut self, _: &Scene) -> Result<bool> {
             let mut log = self.log.lock().unwrap();
@@ -1509,7 +1530,9 @@ mod tests {
         }
         async fn observe_fresh(&mut self) -> Result<Arc<Observation>> {
             self.log.lock().unwrap().fresh += 1;
-            Ok(observation(scene()))
+            Ok(observation(
+                self.refreshed_scene.clone().unwrap_or_else(scene),
+            ))
         }
         async fn active_windows(&mut self) -> Result<Vec<Window>> {
             panic!("unexpected launch")
@@ -1520,7 +1543,11 @@ mod tests {
             _: &Step,
         ) -> Result<(Arc<Observation>, bool)> {
             self.pause(Block::Settle).await;
-            Ok((observation(previous.scene.clone()), true))
+            let next = self
+                .refreshed_scene
+                .clone()
+                .unwrap_or_else(|| previous.scene.clone());
+            Ok((observation(next), true))
         }
     }
 
@@ -1539,6 +1566,8 @@ mod tests {
             _: bool,
         ) -> (Result<Proposal>, u128, timing::ReplyTiming) {
             self.pause(Block::Infer).await;
+            let request: serde_json::Value = serde_json::from_str(context).unwrap();
+            self.log.lock().unwrap().tasks.push(request["task"].clone());
             self.log.lock().unwrap().contexts.push(context.into());
             let reply = self
                 .replies
@@ -1578,11 +1607,28 @@ mod tests {
         }
         async fn installed_apps(&self) -> Result<String> {
             self.pause(Block::Apps).await;
-            Ok(String::new())
+            Ok("[]".into())
         }
         fn launches_unfocused(&self) -> bool {
             false
         }
+    }
+
+    #[tokio::test]
+    async fn initial_capture_cannot_redirect_a_cached_skill() {
+        let mut script = Script::new([]);
+        script.changed_during_capture = true;
+        let mut cache =
+            crate::skills::SkillCache::open(script._dir.path().join("skills.json")).unwrap();
+        cache
+            .record(CLOUD, Some("zen"), &["move 100 200".into()])
+            .unwrap();
+        assert!(cache.match_goal(CLOUD, Some("zen")).is_some());
+        *script.engine.skills.lock().unwrap() = Some(cache);
+
+        let error = script.run(CLOUD).await.unwrap_err();
+        assert_eq!(error.to_string(), "Desktop changed during capture");
+        assert_eq!(script.log.lock().unwrap().attempts, 0);
     }
 
     async fn stop_at(part: Block) {
@@ -1879,6 +1925,50 @@ mod tests {
             .unwrap();
         assert_eq!(end.step, 1);
         assert!(matches!(end.kind, TaskEventKind::End { actions: 0, .. }));
+    }
+
+    #[tokio::test]
+    async fn mascot_batch_stops_when_refresh_changes_target() {
+        let mut script = Script::new([actions(&["mascot 100 200", "type hello"]), answer("Done")]);
+        let mut next = scene();
+        Arc::make_mut(&mut next).windows[0].id = 9;
+        script.refreshed_scene = Some(next);
+        let _watcher = script.watcher();
+        let mut run = Box::pin(script.run(CLOUD));
+        let seq = tokio::select! {
+            result = &mut run => panic!("finished before arrival: {result:?}"),
+            seq = script.arrival() => seq,
+        };
+        script
+            .engine
+            .handle(Command::HudFrozen { epoch: seq, seq })
+            .await
+            .unwrap();
+        run.await.unwrap();
+
+        let log = script.log.lock().unwrap();
+        assert_eq!(log.attempts, 0);
+        let task = &log.tasks[1];
+        assert_eq!(task["windows"][0]["id"], 9);
+        assert_eq!(task["windows"][0]["focused"], true);
+        assert_eq!(task["history"][0]["step"], "mascot 100 200");
+        assert_eq!(task["history"][0]["status"], "changed");
+    }
+
+    #[tokio::test]
+    async fn batch_stops_when_refresh_changes_workspace_with_same_focus() {
+        for first in ["wait", "click 100 200"] {
+            let mut script = Script::new([actions(&[first, "type hello"]), answer("Done")]);
+            let mut next = scene();
+            let changed = Arc::make_mut(&mut next);
+            changed.workspace = 2;
+            changed.windows[0].workspace_id = 2;
+            script.refreshed_scene = Some(next);
+            script.run(CLOUD).await.unwrap();
+            let log = script.log.lock().unwrap();
+            assert_eq!(log.attempts, 1, "{first}");
+            assert_eq!(log.executed[0].step, Step::parse(first).unwrap());
+        }
     }
 
     #[tokio::test]
