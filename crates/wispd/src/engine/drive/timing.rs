@@ -1,10 +1,16 @@
 //! Timings printed to standard error when `WISP_PROFILE=1`. `scripts/measure-tasks.py` reads them.
-//! They hold numbers and kinds of action only: never goals, typed text, window titles or replies.
+//! They hold numbers, kinds of action and fixed reasons only: never goals, typed text, window titles or replies.
 use serde_json::Value;
 use tokio::time::Instant;
 
 pub(super) fn enabled() -> bool {
     std::env::var("WISP_PROFILE").as_deref() == Ok("1")
+}
+
+pub(super) fn note(text: &str) {
+    if enabled() {
+        eprintln!("{text}");
+    }
 }
 
 fn or_dash(ms: Option<u128>) -> String {
@@ -49,9 +55,7 @@ impl StepTiming {
 }
 impl Drop for StepTiming {
     fn drop(&mut self) {
-        if enabled() {
-            eprintln!("{}", self.line());
-        }
+        note(&self.line());
     }
 }
 
@@ -68,6 +72,12 @@ impl ReplyTiming {
         if self.first_action_ms.is_some() {
             return;
         }
+        // A remark before the reply is not part of it.
+        let delta = match delta.find('{') {
+            Some(start) if self.text.is_empty() => &delta[start..],
+            None if self.text.is_empty() => return,
+            _ => delta,
+        };
         let from = self.text.len();
         self.text.push_str(delta);
         // A command is complete at its closing quote. An action's `text` is only a note.
@@ -115,9 +125,7 @@ impl TaskTiming {
 }
 impl Drop for TaskTiming {
     fn drop(&mut self) {
-        if enabled() {
-            eprintln!("{}", self.line());
-        }
+        note(&self.line());
     }
 }
 
@@ -152,6 +160,9 @@ mod tests {
         assert_eq!(actions_first.first_action_ms, Some(2));
         assert_eq!(reply.first_text_ms, Some(0));
         assert_eq!(reply.first_action_ms, Some(4));
+        let after_a_remark = feed(&["It shows ", "408. ", "{\"actions\":[\"wait\"]}"]);
+        assert_eq!(after_a_remark.first_text_ms, Some(0));
+        assert_eq!(after_a_remark.first_action_ms, Some(2));
         // The whole reply can also arrive at once.
         let whole =
             feed(&["{ \"kind\": \"action\", \"text\": \"wait\", \"actions\": [\"wait\"] }"]);

@@ -72,14 +72,15 @@ pub enum Kind {
 
 #[derive(Debug)]
 pub(crate) enum InferenceError {
-    InvalidReply,
+    /// A fixed reason for profiling. It never holds any of the reply.
+    InvalidReply(&'static str),
     Transient(String),
 }
 
 impl std::fmt::Display for InferenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidReply => f.write_str("Invalid provider reply"),
+            Self::InvalidReply(_) => f.write_str("Invalid provider reply"),
             Self::Transient(message) => f.write_str(message),
         }
     }
@@ -169,9 +170,34 @@ impl Proposal {
             .filter(|first| !self.text.is_empty() && **first != self.text)
             .map(|_| self.text.as_str())
     }
+    /// Some models go on after an action as if it had already run. Only that first action is
+    /// used: what follows, such as an early answer, was written without seeing the result.
     pub fn parse(raw: &str) -> Result<Self> {
-        let mut step: Self = serde_json::from_str(raw).map_err(|_| InferenceError::InvalidReply)?;
-        ensure!(step.actions.len() <= 6, "Too many provider actions");
+        let mut replies = serde_json::Deserializer::from_str(raw)
+            .into_iter::<Self>()
+            .map(|reply| {
+                reply
+                    .map_err(|_| InferenceError::InvalidReply("not the requested JSON"))?
+                    .validated()
+            });
+        let first = replies
+            .next()
+            .context(InferenceError::InvalidReply("empty"))??;
+        for extra in replies {
+            extra?;
+            ensure!(
+                matches!(first.kind, Kind::Action),
+                InferenceError::InvalidReply("more text after an answer")
+            );
+        }
+        Ok(first)
+    }
+    fn validated(self) -> Result<Self> {
+        let mut step = self;
+        ensure!(
+            step.actions.len() <= 6,
+            InferenceError::InvalidReply("too many actions")
+        );
         // Keep display replies and notes on one line and bound the original bytes before
         // normalization. Without `actions`, an action's text is a command and stays exact.
         let command = matches!(step.kind, Kind::Action) && step.actions.is_empty();
@@ -179,16 +205,19 @@ impl Proposal {
             step.text = step.text.replace("\r\n", " ").replace('\n', " ");
         }
         if !step.text.is_empty() || step.actions.is_empty() {
-            ensure!(safe(&step.text, 4096), "Unsafe or oversized provider text");
+            ensure!(
+                safe(&step.text, 4096),
+                InferenceError::InvalidReply("unsafe or oversized text")
+            );
         }
         if !step.actions.is_empty() {
             ensure!(
                 matches!(step.kind, Kind::Action),
-                "Unexpected provider actions"
+                InferenceError::InvalidReply("actions in an answer")
             );
             ensure!(
                 step.actions.iter().all(|action| safe(action, 4096)),
-                "Unsafe or oversized provider action"
+                InferenceError::InvalidReply("unsafe or oversized action")
             );
         }
         Ok(step)
@@ -346,19 +375,23 @@ impl Compatible {
         {
             ensure!(
                 body.len() + chunk.len() <= 2_097_152,
-                InferenceError::InvalidReply
+                InferenceError::InvalidReply("too long")
             );
             body.extend_from_slice(&chunk);
         }
-        parse_completion(&body).map_err(|_| InferenceError::InvalidReply.into())
+        parse_completion(&body)
     }
 }
 fn parse_completion(body: &[u8]) -> Result<Proposal> {
-    let data: Value = serde_json::from_slice(body)?;
-    let choices = data["choices"].as_array().context("Missing choices")?;
+    let invalid = InferenceError::InvalidReply;
+    let data: Value =
+        serde_json::from_slice(body).map_err(|_| invalid("unreadable provider response"))?;
+    let choices = data["choices"]
+        .as_array()
+        .context(invalid("unreadable provider response"))?;
     ensure!(
         choices.len() == 1 && choices[0]["finish_reason"] == "stop",
-        "Incomplete or ambiguous completion"
+        invalid("incomplete or several choices")
     );
     let msg = &choices[0]["message"];
     ensure!(
@@ -366,9 +399,9 @@ fn parse_completion(body: &[u8]) -> Result<Proposal> {
             && msg["tool_calls"].is_null()
             && msg["function_call"].is_null()
             && msg["refusal"].is_null(),
-        "Unexpected tool or refusal"
+        invalid("tool call or refusal")
     );
-    Proposal::parse(msg["content"].as_str().context("Missing assistant text")?)
+    Proposal::parse(msg["content"].as_str().context(invalid("empty"))?)
 }
 
 pub enum Provider {
@@ -671,6 +704,39 @@ mod tests {
         }
         assert!(Proposal::parse(r#"{"kind":"answer","text":"done","actions":["wait"]}"#).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn only_the_first_action_of_a_run_on_reply_is_used() {
+        let action = r#"{"kind":"action","text":"It shows 408","actions":["click 1 2"]}"#;
+        let next = r#"{"kind":"action","text":"","actions":["key Return"]}"#;
+        let answer = r#"{"kind":"answer","text":"408","actions":[]}"#;
+        for raw in [
+            format!("{action}\n{answer}"),
+            format!("{action}{next} {answer}\n"),
+        ] {
+            let reply = Proposal::parse(&raw).unwrap();
+            assert_eq!(reply.steps(), ["click 1 2"]);
+            assert_eq!(reply.note(), Some("It shows 408"));
+        }
+        let bad_step = r#"{"kind":"action","actions":["type \u001b"]}"#;
+        for (raw, reason) in [
+            (String::new(), "empty"),
+            (format!("{answer}\n{action}"), "more text after an answer"),
+            (format!("{answer}\n{answer}"), "more text after an answer"),
+            (format!("{action} private"), "not the requested JSON"),
+            (format!("private {action}"), "not the requested JSON"),
+            (format!("{action}{{\"kind\":"), "not the requested JSON"),
+            (format!("[{action}]"), "not the requested JSON"),
+            (format!("{action}{bad_step}"), "unsafe or oversized action"),
+        ] {
+            let error = Proposal::parse(&raw).err().unwrap();
+            let Some(InferenceError::InvalidReply(found)) = error.downcast_ref() else {
+                panic!("{error}");
+            };
+            assert_eq!(*found, reason, "{raw}");
+            assert_eq!(error.to_string(), "Invalid provider reply");
+        }
     }
 
     #[test]

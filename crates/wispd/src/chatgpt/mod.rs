@@ -297,7 +297,10 @@ struct ResponseStream {
 impl ResponseStream {
     fn push(&mut self, chunk: &[u8], on_delta: &mut impl FnMut(&str)) -> Result<()> {
         self.received += chunk.len();
-        ensure!(self.received <= 2_097_152, InferenceError::InvalidReply);
+        ensure!(
+            self.received <= 2_097_152,
+            InferenceError::InvalidReply("too long")
+        );
         for part in chunk.split_inclusive(|b| *b == b'\n') {
             if self.done {
                 break;
@@ -321,7 +324,8 @@ impl ResponseStream {
     }
 
     fn parse_line(&mut self, on_delta: &mut impl FnMut(&str)) -> Result<()> {
-        let line = std::str::from_utf8(&self.line).map_err(|_| InferenceError::InvalidReply)?;
+        let unreadable = || InferenceError::InvalidReply("unreadable provider response");
+        let line = std::str::from_utf8(&self.line).map_err(|_| unreadable())?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             return Ok(());
         };
@@ -329,56 +333,58 @@ impl ResponseStream {
             self.done = true;
             return Ok(());
         }
-        let event: Value = serde_json::from_str(data).map_err(|_| InferenceError::InvalidReply)?;
+        let event: Value = serde_json::from_str(data).map_err(|_| unreadable())?;
         match event["type"].as_str() {
             Some("error" | "response.failed") => {
                 bail!("ChatGPT did not complete the response")
             }
-            Some("response.incomplete") => bail!(InferenceError::InvalidReply),
+            Some("response.incomplete") => {
+                bail!(InferenceError::InvalidReply("incomplete"))
+            }
             Some("response.output_text.delta") => {
-                ensure!(self.output.is_none(), InferenceError::InvalidReply);
-                on_delta(
-                    event["delta"]
-                        .as_str()
-                        .context(InferenceError::InvalidReply)?,
-                );
+                ensure!(self.output.is_none(), unreadable());
+                on_delta(event["delta"].as_str().context(unreadable())?);
             }
             Some("response.completed") => {
-                self.output = Some(
-                    self.completion(&event)
-                        .map_err(|_| InferenceError::InvalidReply)?,
-                );
+                self.output = Some(self.completion(&event)?);
             }
             _ => (),
         }
         Ok(())
     }
     fn completion(&self, event: &Value) -> Result<(Proposal, Option<String>)> {
+        let invalid = InferenceError::InvalidReply;
         let response = &event["response"];
         ensure!(
             self.output.is_none() && response["status"] == "completed",
-            "Unexpected completion"
+            invalid("unexpected completion")
         );
-        let items = response["output"]
-            .as_array()
-            .context("Missing response output")?;
-        let mut messages = items.iter().filter(|i| i["type"] != "reasoning");
-        let msg = messages.next().context("Missing assistant message")?;
-        ensure!(
-            messages.next().is_none() && msg["type"] == "message" && msg["role"] == "assistant",
-            "Unexpected tool or multiple messages"
-        );
-        let content = msg["content"].as_array().context("Missing response text")?;
-        ensure!(
-            content.len() == 1 && content[0]["type"] == "output_text",
-            "ChatGPT declined or returned multiple outputs"
-        );
-        let raw = content[0]["text"].as_str().context("Missing text")?;
+        let items = response["output"].as_array().context(invalid("empty"))?;
+        let mut raw = String::new();
+        for msg in items.iter().filter(|i| i["type"] != "reasoning") {
+            ensure!(
+                msg["type"] == "message" && msg["role"] == "assistant",
+                invalid("tool call")
+            );
+            let content = msg["content"].as_array().context(invalid("empty"))?;
+            ensure!(
+                content.len() == 1 && content[0]["type"] == "output_text",
+                invalid("refusal or several outputs")
+            );
+            let text = content[0]["text"].as_str().context(invalid("empty"))?;
+            // The model may say what it is doing before its reply. Anything that looks like a
+            // reply is kept, because an action there makes a later answer too early.
+            if msg["phase"] == "commentary" && !text.trim_start().starts_with('{') {
+                continue;
+            }
+            raw.push_str(text);
+            raw.push('\n');
+        }
         let id = response["id"]
             .as_str()
             .filter(|id| safe(id, 256))
             .map(str::to_owned);
-        Ok((Proposal::parse(raw)?, id))
+        Ok((Proposal::parse(&raw)?, id))
     }
 }
 
@@ -458,7 +464,7 @@ mod tests {
             let error = completed(data.as_bytes()).err().unwrap();
             assert!(matches!(
                 error.downcast_ref(),
-                Some(InferenceError::InvalidReply)
+                Some(InferenceError::InvalidReply(_))
             ));
             assert!(!error.to_string().contains("private"));
         }
@@ -538,6 +544,49 @@ mod tests {
             assert!(completed(event(raw).as_bytes()).is_err());
         }
     }
+    #[test]
+    fn a_remark_before_the_reply_is_skipped() {
+        let reply = |messages: &[(&str, &str)]| {
+            let output: Vec<_> = messages
+                .iter()
+                .map(|(phase, text)| {
+                    json!({"type":"message","role":"assistant","phase":phase,
+                        "content":[{"type":"output_text","text":text}]})
+                })
+                .collect();
+            let event = json!({"type":"response.completed",
+                "response":{"status":"completed","output":output}});
+            completed(format!("data: {event}\n\n").as_bytes())
+        };
+        let action = r#"{"kind":"action","text":"","actions":["click 1 2"]}"#;
+        let answer = r#"{"kind":"answer","text":"408","actions":[]}"#;
+        let (remark, last) = ("commentary", "final_answer");
+        for messages in [
+            &[(remark, "It shows 408."), (last, action)][..],
+            // The action must run before any answer is believed.
+            &[(remark, action), (last, answer)],
+            &[(last, action), (last, answer)],
+        ] {
+            assert_eq!(reply(messages).unwrap().steps(), ["click 1 2"]);
+        }
+        let done = reply(&[(remark, "Closing."), (last, answer)]).unwrap();
+        assert_eq!(done.text, "408");
+        for messages in [
+            &[(remark, "It shows 408.")][..],
+            &[(last, "It shows 408."), (last, action)],
+            &[(remark, "{private"), (last, action)],
+            &[(last, answer), (last, action)],
+        ] {
+            let error = reply(messages).err().unwrap();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(InferenceError::InvalidReply(_))
+            ));
+        }
+        let call = r#"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call"}]}}"#;
+        assert!(completed(call.as_bytes()).is_err());
+    }
+
     #[test]
     fn stateless_desktop_payload() {
         let body = Account::default()

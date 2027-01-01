@@ -50,6 +50,12 @@ Provider billing, retention and usage limits depend on your endpoint. Wisp does 
 
 Wisp's fixed safety and setup errors include recovery advice in the app and mascot. When Wisp synthesizes a task error, it speaks the same text shown in the mascot bubble. Other failures may play a cue or stay silent. Other error text passes through the privacy filter. If Wisp hides a message, it explains that the message may contain private information. Error details are not saved in session memory.
 
+## Unusable replies
+
+A model sometimes goes on after an action as if it had already run. Wisp runs only that first action and looks at the screen again. It never shows an answer that was written before the action ran. A short remark that ChatGPT sends before its reply is skipped. Anything else that does not match the schema is rejected and asked for again, and counts as an unsuccessful attempt.
+
+With `WISP_PROFILE=1` the daemon prints a fixed reason for each rejected reply to standard error, never its content.
+
 ## Live settings
 
 Run `wisp` or `wisp app` to open settings. Choose a preset or custom URL. Signing in with ChatGPT removes the endpoint file and reloads the daemon before opening the browser for plan consent. Cancelling in the browser leaves ChatGPT selected. The microphone, local recognizer and spoken feedback controls use the same settings as the CLI.
