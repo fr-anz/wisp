@@ -323,7 +323,11 @@ impl Progress {
     fn proposal(&mut self, reply: Result<Proposal>) -> Result<Option<Proposal>> {
         match reply {
             Ok(proposal) => Ok(Some(proposal)),
-            Err(error) if matches!(error.downcast_ref(), Some(InferenceError::InvalidReply)) => {
+            Err(error) => {
+                let Some(InferenceError::InvalidReply(reason)) = error.downcast_ref() else {
+                    return Err(error);
+                };
+                timing::note(&format!("reply rejected: {reason}"));
                 self.record(
                     "",
                     "rejected",
@@ -331,7 +335,6 @@ impl Progress {
                 )?;
                 Ok(None)
             }
-            Err(error) => Err(error),
         }
     }
     /// Each result since `from` as `Kind:status`, without what was typed, opened or pointed at.
