@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use tokio::{
@@ -28,6 +29,8 @@ use zbus::{fdo::DBusProxy, proxy::CacheProperties};
 const BUDGET: usize = 2400;
 /// Maximum simultaneous accessibility requests across the entire scene.
 const PARALLEL: usize = 192;
+// Leave room for safety probes even if every child lookup stalls.
+const CHILD_SLOTS: usize = PARALLEL - 8;
 const CONTROLS: usize = 256;
 
 #[derive(Deserialize)]
@@ -72,7 +75,11 @@ trait AccessibilitySource: ProcClock {
     async fn desktop(&self) -> Result<()>;
     async fn apps(&self) -> Result<Vec<Self::Node>>;
     async fn pid(&self, app: &Self::Node) -> Result<u32>;
-    async fn children(&self, node: &Self::Node, budget: usize) -> Result<Vec<Self::Node>, Failure>;
+    async fn children(
+        &self,
+        node: &Self::Node,
+        budget: &AtomicUsize,
+    ) -> Result<Vec<Self::Node>, Failure>;
     async fn role(&self, node: &Self::Node) -> Result<Role>;
     async fn states(&self, node: &Self::Node) -> Result<StateSet>;
     async fn name(&self, node: &Self::Node) -> Result<String>;
@@ -89,15 +96,24 @@ impl ProcClock for ZbusAtspiSource {
     }
 }
 
+// Charge the advertised count before requesting any references. Never refund
+// a failed request since the service may already have sent its reply.
+fn reserve_children(budget: &AtomicUsize, count: usize) -> Result<(), Failure> {
+    budget
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(count)
+        })
+        .map(|_| ())
+        .map_err(|_| Failure::Budget)
+}
+
 async fn checked_children(
     proxy: AccessibleProxy<'_>,
-    budget: usize,
+    budget: &AtomicUsize,
 ) -> Result<Vec<ObjectRefOwned>, Failure> {
     let count = proxy.child_count().await.map_err(|_| Failure::Probe)?;
-    let count = usize::try_from(count).map_err(|_| Failure::Probe)?;
-    if count > budget {
-        return Err(Failure::Budget);
-    }
+    let count = usize::try_from(count).map_err(|_| Failure::Budget)?;
+    reserve_children(budget, count)?;
     let children = proxy.get_children().await.map_err(|_| Failure::Probe)?;
     if count != children.len() || children.iter().any(ObjectRefOwned::is_null) {
         return Err(Failure::Probe);
@@ -119,7 +135,7 @@ impl AccessibilitySource for ZbusAtspiSource {
 
     async fn apps(&self) -> Result<Vec<Self::Node>> {
         let root = self.0.root_accessible_on_registry().await?;
-        checked_children(root, usize::MAX)
+        checked_children(root, &AtomicUsize::new(usize::MAX))
             .await
             .map_err(|_| anyhow::anyhow!(INSPECTION))
     }
@@ -146,7 +162,11 @@ impl AccessibilitySource for ZbusAtspiSource {
             .await?)
     }
 
-    async fn children(&self, node: &Self::Node, budget: usize) -> Result<Vec<Self::Node>, Failure> {
+    async fn children(
+        &self,
+        node: &Self::Node,
+        budget: &AtomicUsize,
+    ) -> Result<Vec<Self::Node>, Failure> {
         let proxy = node
             .as_accessible_proxy(self.0.connection())
             .await
@@ -391,11 +411,12 @@ async fn scan<T: AccessibilitySource>(
     source: &T,
     frame: &T::Node,
     slots: &Semaphore,
+    child_slots: &Semaphore,
     focused_window: bool,
     background_window: bool,
 ) -> Result<Scan, Failure> {
     let mut failure = None;
-    let mut budget = BUDGET;
+    let budget = &AtomicUsize::new(BUDGET);
     let mut nodes = vec![frame.clone()];
     let mut found = vec![None];
     let mut next = 0;
@@ -405,9 +426,10 @@ async fn scan<T: AccessibilitySource>(
             let (i, node) = (next, nodes[next].clone());
             pending.push(async move {
                 // A failed or stalled child lookup must never mask a sensitive parent.
+                let children = limited(slots, source.children(&node, budget));
                 let result =
                     tokio::try_join!(inspect(source, &node, slots, focused_window), async {
-                        Ok(limited(slots, source.children(&node, budget)).await)
+                        Ok(limited(child_slots, children).await)
                     },);
                 (i, result)
             });
@@ -424,12 +446,6 @@ async fn scan<T: AccessibilitySource>(
             }
             Ok((node, Ok(children))) => (node, children),
         };
-        // Siblings may have started with the same remaining budget.
-        let Some(remaining) = budget.checked_sub(children.len()) else {
-            failure = Some(Failure::Budget);
-            continue;
-        };
-        budget = remaining;
         found[i] = Some((node, nodes.len()..nodes.len() + children.len()));
         nodes.extend(children);
         found.resize_with(nodes.len(), || None);
@@ -450,22 +466,35 @@ async fn scan<T: AccessibilitySource>(
         stack.extend(children);
     }
     let outer = OnceCell::new();
-    let mut described = stream::iter(listed)
-        .map(|(i, node)| limited(slots, describe(source, frame, &nodes[i], node, &outer)))
-        .buffered(PARALLEL);
     let mut controls = Vec::new();
-    // Same-title matches can include both focused and background windows.
     let mut background_count = 0;
-    while let Some(control) = described.next().await {
-        if let Some(control) = control? {
-            background_count += usize::from(control_role(control.node.role));
-            controls.push(control);
-            if controls.len() >= CONTROLS && (!background_window || background_count >= CONTROLS) {
+    let mut listed = listed.into_iter().peekable();
+    while listed.peek().is_some() {
+        // Limit speculative descriptions to the remaining quota. Once the
+        // focused list fills, only ordinary controls can still be included.
+        let focused_full = controls.len() >= CONTROLS;
+        let remaining = if focused_full {
+            if !background_window || background_count >= CONTROLS {
                 break;
+            }
+            CONTROLS - background_count
+        } else {
+            CONTROLS - controls.len()
+        };
+        let candidates = listed
+            .by_ref()
+            .filter(|(_, node)| !focused_full || control_role(node.role))
+            .take(remaining);
+        let mut described = stream::iter(candidates)
+            .map(|(i, node)| limited(slots, describe(source, frame, &nodes[i], node, &outer)))
+            .buffered(PARALLEL);
+        while let Some(control) = described.next().await {
+            if let Some(control) = control? {
+                background_count += usize::from(control_role(control.node.role));
+                controls.push(control);
             }
         }
     }
-    drop(described);
     Ok(Scan { editable, controls })
 }
 
@@ -531,19 +560,33 @@ async fn observe<T: AccessibilitySource>(source: &T, scene: &SceneInput) -> Resu
         .map(|window| (window.pid, window.title.as_str()))
         .collect();
     let mut frames = Vec::new();
+    let mut failure = None;
     for (pid, start) in &starts {
         for app in apps.get(pid).into_iter().flatten() {
             if start.is_none() {
-                return Err(Failure::Changed);
+                failure.get_or_insert(Failure::Changed);
+                continue;
             }
-            for frame in source.children(app, usize::MAX).await? {
-                if matches!(
-                    source.role(&frame).await?,
-                    Role::Frame | Role::Dialog | Role::Alert
-                ) {
-                    let title = source.name(&frame).await?;
-                    if wanted.contains(&(*pid, title.as_str())) {
+            let children = match source.children(app, &AtomicUsize::new(usize::MAX)).await {
+                Ok(children) => children,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            for frame in children {
+                let title = match source.role(&frame).await {
+                    Ok(Role::Frame | Role::Dialog | Role::Alert) => source.name(&frame).await,
+                    Ok(_) => continue,
+                    Err(error) => Err(error),
+                };
+                match title {
+                    Ok(title) if wanted.contains(&(*pid, title.as_str())) => {
                         frames.push((*pid, title, frame));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        failure.get_or_insert(Failure::Probe);
                     }
                 }
             }
@@ -551,6 +594,7 @@ async fn observe<T: AccessibilitySource>(source: &T, scene: &SceneInput) -> Resu
     }
     // Windows of one app can share a title, so read each once and match them afterwards.
     let slots = Semaphore::new(PARALLEL);
+    let child_slots = Semaphore::new(CHILD_SLOTS);
     let mut pending = stream::iter(frames.iter().enumerate())
         .map(|(index, (pid, title, frame))| {
             let mut matches = scene
@@ -559,12 +603,11 @@ async fn observe<T: AccessibilitySource>(source: &T, scene: &SceneInput) -> Resu
                 .filter(|w| w.pid == *pid && w.title == *title);
             let focused = matches.clone().any(|w| w.is_focused);
             let background = matches.any(|w| !w.is_focused);
-            let scan = scan(source, frame, &slots, focused, background);
+            let scan = scan(source, frame, &slots, &child_slots, focused, background);
             async move { (index, scan.await) }
         })
         .buffer_unordered(PARALLEL);
     let mut scans = Vec::new();
-    let mut failure = None;
     while let Some((index, result)) = pending.next().await {
         match result {
             Ok(scan) => scans.push((index, scan)),
@@ -696,6 +739,8 @@ mod tests {
         frames: Vec<Node>,
         second: Vec<Node>,
         branch_size: usize,
+        requested: Cell<usize>,
+        field_extents: Cell<usize>,
         failure: &'static str,
         children: Vec<Node>,
         field: Role,
@@ -718,6 +763,8 @@ mod tests {
                 frames: vec![Node::Frame],
                 second: vec![],
                 branch_size: 0,
+                requested: Cell::new(0),
+                field_extents: Cell::new(0),
                 failure: "",
                 children: vec![Node::Field, Node::Button],
                 field: Role::Entry,
@@ -762,7 +809,23 @@ mod tests {
             Ok(7)
         }
 
-        async fn children(&self, node: &Node, _: usize) -> Result<Vec<Node>, Failure> {
+        async fn children(&self, node: &Node, budget: &AtomicUsize) -> Result<Vec<Node>, Failure> {
+            if self.failure == "stall children" && matches!(node, Node::Button | Node::Field) {
+                let _active = self.enter();
+                self.stalled.set(self.stalled.get() + 1);
+                std::future::pending::<()>().await;
+            }
+            let count = match node {
+                Node::App => self.frames.len(),
+                Node::Frame => self.children.len(),
+                Node::SecondFrame => self.second.len(),
+                Node::Branch => self.branch_size,
+                _ => 0,
+            };
+            reserve_children(budget, count)?;
+            if *node != Node::App {
+                self.requested.set(self.requested.get() + count);
+            }
             match node {
                 Node::App if self.failure == "children" => Err(Failure::Probe),
                 Node::App => Ok(self.frames.clone()),
@@ -781,6 +844,7 @@ mod tests {
 
         async fn role(&self, node: &Node) -> Result<Role> {
             anyhow::ensure!(self.failure != "frame");
+            anyhow::ensure!(self.failure != "second role" || *node != Node::SecondFrame);
             Ok(match node {
                 Node::Frame | Node::SecondFrame => Role::Frame,
                 Node::Branch => Role::Panel,
@@ -815,6 +879,7 @@ mod tests {
         }
 
         async fn name(&self, node: &Node) -> Result<String> {
+            anyhow::ensure!(self.failure != "second name" || *node != Node::SecondFrame);
             Ok(match node {
                 Node::Frame | Node::SecondFrame => "test",
                 Node::Button => &self.button,
@@ -842,6 +907,10 @@ mod tests {
         }
 
         async fn extents(&self, node: &Node, coord: CoordType) -> Result<Rect> {
+            if *node == Node::Field {
+                self.field_extents.set(self.field_extents.get() + 1);
+                anyhow::ensure!(self.failure != "second extents" || self.field_extents.get() == 1);
+            }
             anyhow::ensure!(self.failure != "field extents" || *node != Node::Field);
             assert_eq!(
                 coord,
@@ -1105,6 +1174,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broken_frame_discovery_does_not_mask_a_password() {
+        for failure in ["second role", "second name"] {
+            let mut tree = Fixture {
+                failure,
+                frames: vec![Node::Frame, Node::SecondFrame],
+                children: vec![Node::Password],
+                ..Fixture::default()
+            };
+            assert_eq!(
+                observe_scene(&tree, &scene()).await,
+                Failure::Sensitive.reply()
+            );
+            tree.children.clear();
+            assert_eq!(observe_scene(&tree, &scene()).await, Failure::Probe.reply());
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_child_requests_leave_room_for_credential_names() {
+        let mut tree = Fixture {
+            failure: "stall children",
+            children: vec![Node::Button; PARALLEL],
+            name: "Password",
+            ..Fixture::default()
+        };
+        tree.children[PARALLEL - 1] = Node::Field;
+        assert_eq!(
+            timeout(Duration::from_secs(1), observe_scene(&tree, &scene()))
+                .await
+                .unwrap(),
+            Failure::Sensitive.reply()
+        );
+        assert_eq!(tree.stalled.get(), CHILD_SLOTS);
+        assert!(tree.peak.get() <= PARALLEL);
+        assert_eq!(tree.busy.get(), 0);
+    }
+
+    #[tokio::test]
     async fn concurrent_branches_share_the_descendant_budget() {
         let mut tree = Fixture {
             children: vec![Node::Branch; 2],
@@ -1112,11 +1219,23 @@ mod tests {
             ..Fixture::default()
         };
         assert_eq!(observe_scene(&tree, &scene()).await["status"], "safe");
+        assert_eq!(tree.requested.replace(0), BUDGET);
         tree.branch_size += 1;
         assert_eq!(
             observe_scene(&tree, &scene()).await,
             Failure::Budget.reply()
         );
+        assert_eq!(tree.requested.get(), 2 + tree.branch_size);
+        assert!(tree.requested.get() <= BUDGET);
+
+        tree.requested.set(0);
+        tree.children = vec![Node::Branch; PARALLEL];
+        tree.branch_size = BUDGET - PARALLEL;
+        assert_eq!(
+            observe_scene(&tree, &scene()).await,
+            Failure::Budget.reply()
+        );
+        assert_eq!(tree.requested.get(), BUDGET);
     }
 
     #[tokio::test]
@@ -1139,6 +1258,32 @@ mod tests {
         assert_eq!(controls.len(), 2 * CONTROLS);
         assert!(controls[..CONTROLS].iter().all(|c| c["name"] == "Save"));
         assert!(controls[CONTROLS..].iter().all(|c| c["focused"] == true));
+    }
+
+    #[tokio::test]
+    async fn mixed_focus_skips_excess_focus_only_controls() {
+        let mut desktop = scene();
+        let mut background = scene().windows.pop().unwrap();
+        background.is_focused = false;
+        desktop.windows.push(background);
+        // Traversal pops children in reverse order.
+        let tree = Fixture {
+            editable: false,
+            field: Role::Panel,
+            failure: "second extents",
+            children: [
+                vec![Node::Button, Node::Field, Node::Field],
+                vec![Node::Button; CONTROLS - 1],
+            ]
+            .concat(),
+            ..Fixture::default()
+        };
+        let reply = observe_scene(&tree, &desktop).await;
+        assert_eq!(tree.field_extents.get(), 1);
+        let controls = reply["controls"].as_array().unwrap();
+        assert_eq!(controls.len(), 2 * CONTROLS);
+        assert_eq!(controls[CONTROLS - 1]["name"], "private");
+        assert!(controls[CONTROLS..].iter().all(|c| c["name"] == "Save"));
     }
 
     #[tokio::test]
