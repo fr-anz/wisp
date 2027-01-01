@@ -47,10 +47,38 @@ fn sensitive_marker(text: &str) -> bool {
             .any(|(i, _)| !text[..i].ends_with(char::is_alphanumeric))
 }
 
-pub fn plain(text: &str, limit: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+const MATH: [char; 5] = ['×', '÷', '*', '+', '='];
+
+/// Writes out math signs that stand between two plain numbers, so that `12 × 34 = 408` is three
+/// numbers and not one long code. Dashes, dots, slashes and spaces still join digits, because
+/// real codes and card numbers use them.
+fn spell_out_math(text: &str) -> String {
+    let end = |c: char| c.is_whitespace() || MATH.contains(&c);
+    let number = |word: Option<&str>| {
+        word.is_some_and(|word| {
+            word.contains(|c: char| c.is_ascii_digit())
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        if MATH.contains(&c)
+            && number(text[..i].trim_end().rsplit(end).next())
+            && number(text[i + c.len_utf8()..].trim_start().split(end).next())
+        {
+            out.push_str(" and ");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
-    if [
+    [
         "password",
         "passwd",
         "passcode",
@@ -92,11 +120,69 @@ pub fn plain(text: &str, limit: usize) -> String {
                     && w.contains(|c: char| c.is_ascii_digit())
                     && w.contains(|c: char| c.is_ascii_alphabetic()))
         })
-    {
-        return "[redacted]".into();
-    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip(text: &str, limit: usize) -> String {
     text.chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(limit)
         .collect()
+}
+
+pub fn plain(text: &str, limit: usize) -> String {
+    let text = one_line(text);
+    if sensitive(&text) {
+        return "[redacted]".into();
+    }
+    clip(&text, limit)
+}
+
+/// Like `plain`, for a note that goes back only to the model that wrote it. A calculation stays
+/// readable. Everything else is hidden as usual, including each number of six or more digits.
+pub fn plain_note(text: &str, limit: usize) -> String {
+    let text = one_line(text);
+    if sensitive(&spell_out_math(&text)) {
+        return "[redacted]".into();
+    }
+    clip(&text, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_keep_calculations_but_no_codes() {
+        for note in [
+            "The calculator shows 12 × 34 = 408.",
+            "12*34=408",
+            "1,200 + 3,450.5 = 4,650.5",
+            "99 ÷ 3 = 33 is visible",
+        ] {
+            assert_eq!(plain_note(note, 200), note);
+            // Everything shown, spoken or remembered keeps the stricter rule.
+            assert_eq!(plain(note, 200), "[redacted]");
+        }
+        for note in [
+            "123456",
+            "123 456",
+            "123-456",
+            "4111 1111 1111 1111",
+            "1 + 1 = 123456",
+            "1 + 4111 1111 1111 1111",
+            "password is 12 + 34",
+            "pin=1234",
+            "pin = 12 = 34",
+            "key1=2345",
+            "a=1+2",
+            "token 12*34=408",
+            "sk-12*34",
+        ] {
+            assert_eq!(plain_note(note, 200), "[redacted]", "{note}");
+        }
+    }
 }
