@@ -1,4 +1,5 @@
 //! Isolated AT-SPI observation. Never query Text or Value interfaces.
+use super::{CHANGED, DESKTOP, INSPECTION, OVER_BUDGET, TIMED_OUT};
 use anyhow::{Context, Result};
 use atspi::{
     AccessibilityConnection, CoordType, ObjectRefOwned, Role, State, StateSet,
@@ -7,18 +8,30 @@ use atspi::{
         component::ComponentProxy,
     },
 };
+use futures_util::{
+    StreamExt, TryStreamExt,
+    stream::{self, FuturesUnordered},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::{OnceCell, Semaphore},
     time::timeout,
 };
 use zbus::{fdo::DBusProxy, proxy::CacheProperties};
 
 const BUDGET: usize = 2400;
-const INSPECTION: &str = "AT-SPI window inspection failed";
-const DESKTOP: &str = "AT-SPI desktop unavailable";
+/// Maximum simultaneous accessibility requests across the entire scene.
+const PARALLEL: usize = 192;
+// Leave room for safety probes even if every child lookup stalls.
+const CHILD_SLOTS: usize = PARALLEL - 8;
+const CONTROLS: usize = 256;
 
 #[derive(Deserialize)]
 struct SceneInput {
@@ -62,7 +75,11 @@ trait AccessibilitySource: ProcClock {
     async fn desktop(&self) -> Result<()>;
     async fn apps(&self) -> Result<Vec<Self::Node>>;
     async fn pid(&self, app: &Self::Node) -> Result<u32>;
-    async fn children(&self, node: &Self::Node, budget: usize) -> Result<Vec<Self::Node>, Failure>;
+    async fn children(
+        &self,
+        node: &Self::Node,
+        budget: &AtomicUsize,
+    ) -> Result<Vec<Self::Node>, Failure>;
     async fn role(&self, node: &Self::Node) -> Result<Role>;
     async fn states(&self, node: &Self::Node) -> Result<StateSet>;
     async fn name(&self, node: &Self::Node) -> Result<String>;
@@ -79,15 +96,24 @@ impl ProcClock for ZbusAtspiSource {
     }
 }
 
+// Charge the advertised count before requesting any references. Never refund
+// a failed request since the service may already have sent its reply.
+fn reserve_children(budget: &AtomicUsize, count: usize) -> Result<(), Failure> {
+    budget
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(count)
+        })
+        .map(|_| ())
+        .map_err(|_| Failure::Budget)
+}
+
 async fn checked_children(
     proxy: AccessibleProxy<'_>,
-    budget: usize,
+    budget: &AtomicUsize,
 ) -> Result<Vec<ObjectRefOwned>, Failure> {
     let count = proxy.child_count().await.map_err(|_| Failure::Probe)?;
-    let count = usize::try_from(count).map_err(|_| Failure::Probe)?;
-    if count > budget {
-        return Err(Failure::Budget);
-    }
+    let count = usize::try_from(count).map_err(|_| Failure::Budget)?;
+    reserve_children(budget, count)?;
     let children = proxy.get_children().await.map_err(|_| Failure::Probe)?;
     if count != children.len() || children.iter().any(ObjectRefOwned::is_null) {
         return Err(Failure::Probe);
@@ -109,7 +135,7 @@ impl AccessibilitySource for ZbusAtspiSource {
 
     async fn apps(&self) -> Result<Vec<Self::Node>> {
         let root = self.0.root_accessible_on_registry().await?;
-        checked_children(root, usize::MAX)
+        checked_children(root, &AtomicUsize::new(usize::MAX))
             .await
             .map_err(|_| anyhow::anyhow!(INSPECTION))
     }
@@ -136,7 +162,11 @@ impl AccessibilitySource for ZbusAtspiSource {
             .await?)
     }
 
-    async fn children(&self, node: &Self::Node, budget: usize) -> Result<Vec<Self::Node>, Failure> {
+    async fn children(
+        &self,
+        node: &Self::Node,
+        budget: &AtomicUsize,
+    ) -> Result<Vec<Self::Node>, Failure> {
         let proxy = node
             .as_accessible_proxy(self.0.connection())
             .await
@@ -217,9 +247,9 @@ impl Failure {
             Self::Sensitive => return json!({"status":"sensitive","sensitive":true}),
             Self::Unavailable => return json!({"status":"unavailable","reason":DESKTOP}),
             Self::Probe => INSPECTION,
-            Self::Changed => "AT-SPI process changed during inspection",
-            Self::Budget => "AT-SPI traversal budget exceeded",
-            Self::Timeout => "AT-SPI query timed out",
+            Self::Changed => CHANGED,
+            Self::Budget => OVER_BUDGET,
+            Self::Timeout => TIMED_OUT,
         };
         json!({"status":"incomplete","reason":reason})
     }
@@ -310,71 +340,193 @@ fn control_role(role: Role) -> bool {
     )
 }
 
+struct Node {
+    role: Role,
+    focused: bool,
+    editable: bool,
+    /// Worth describing to the model, if it turns out to have a name.
+    listed: bool,
+}
+
+struct Control {
+    node: Node,
+    role_name: String,
+    name: String,
+    outer: Rect,
+    rect: Rect,
+}
+
+/// What one accessible window holds, whichever desktop window it belongs to.
+struct Scan {
+    /// The focused element accepts text.
+    editable: bool,
+    controls: Vec<Control>,
+}
+
+async fn limited<T>(slots: &Semaphore, request: impl Future<Output = T>) -> T {
+    let _permit = slots.acquire().await.expect("scan semaphore stays open");
+    request.await
+}
+
 async fn inspect<T: AccessibilitySource>(
     source: &T,
-    window: &Window,
-    frame: &T::Node,
-    output: &Value,
-    controls: &mut Vec<Value>,
-) -> Result<bool, Failure> {
-    let mut editable = false;
-    let mut budget = BUDGET;
-    let start = controls.len();
-    let mut stack = vec![frame.clone()];
-    let mut outer = None;
-    while let Some(node) = stack.pop() {
-        let (role, states, children) = tokio::join!(
-            source.role(&node),
-            source.states(&node),
-            source.children(&node, budget)
-        );
-        let (role, states) = (role?, states?);
-        if states.contains(State::Showing) {
-            if role == Role::PasswordText {
-                return Err(Failure::Sensitive);
-            }
-            let focused = window.is_focused && states.contains(State::Focused);
-            let is_editable = states.contains(State::Editable);
-            editable |= focused && is_editable;
-            if (is_editable || role == Role::Entry)
-                && (credential_label(&source.name(&node).await?)
-                    || credential_label(&source.description(&node).await?))
-            {
-                return Err(Failure::Sensitive);
-            }
-            // The output limit never cuts off password checks.
-            if controls.len() - start < 256
-                && (control_role(role)
-                    || (focused
-                        && !is_editable
-                        && !matches!(role, Role::Frame | Role::Text | Role::DocumentWeb)))
-            {
-                let field =
-                    is_editable || matches!(role, Role::Entry | Role::ComboBox | Role::SpinButton);
-                let role_name = source.role_name(&node).await?;
-                let name = if field {
-                    role_name.clone()
-                } else {
-                    source.name(&node).await?
-                };
-                if !name.is_empty() && name.len() <= 512 {
-                    let screen = match outer {
-                        Some(rect) => rect,
-                        None => *outer.insert(source.extents(frame, CoordType::Screen).await?),
-                    };
-                    let rect = source.extents(&node, CoordType::Window).await?;
-                    let bounds = bounds(screen, rect, &window.layout, output);
-                    controls.push(
-                        json!({"role":role_name,"name":name,"focused":focused,"bounds":bounds}),
-                    );
-                }
-            }
+    node: &T::Node,
+    slots: &Semaphore,
+    focused_window: bool,
+) -> Result<Node, Failure> {
+    let (role, states) = tokio::try_join!(
+        limited(slots, source.role(node)),
+        limited(slots, source.states(node)),
+    )?;
+    let showing = states.contains(State::Showing);
+    let focused = showing && states.contains(State::Focused);
+    let editable = showing && states.contains(State::Editable);
+    if showing {
+        if role == Role::PasswordText {
+            return Err(Failure::Sensitive);
         }
-        let children = children?;
-        budget = budget.checked_sub(children.len()).ok_or(Failure::Budget)?;
+        if (editable || role == Role::Entry)
+            && (credential_label(&limited(slots, source.name(node)).await?)
+                || credential_label(&limited(slots, source.description(node)).await?))
+        {
+            return Err(Failure::Sensitive);
+        }
+    }
+    let listed = showing
+        && (control_role(role)
+            || (focused_window
+                && focused
+                && !editable
+                && !matches!(role, Role::Frame | Role::Text | Role::DocumentWeb)));
+    Ok(Node {
+        role,
+        focused,
+        editable,
+        listed,
+    })
+}
+
+/// Checks every node for passwords before it describes any control.
+async fn scan<T: AccessibilitySource>(
+    source: &T,
+    frame: &T::Node,
+    slots: &Semaphore,
+    child_slots: &Semaphore,
+    focused_window: bool,
+    background_window: bool,
+) -> Result<Scan, Failure> {
+    let mut failure = None;
+    let budget = &AtomicUsize::new(BUDGET);
+    let mut nodes = vec![frame.clone()];
+    let mut found = vec![None];
+    let mut next = 0;
+    let mut pending = FuturesUnordered::new();
+    loop {
+        while next < nodes.len() && pending.len() < PARALLEL {
+            let (i, node) = (next, nodes[next].clone());
+            pending.push(async move {
+                // A failed or stalled child lookup must never mask a sensitive parent.
+                let children = limited(slots, source.children(&node, budget));
+                let result =
+                    tokio::try_join!(inspect(source, &node, slots, focused_window), async {
+                        Ok(limited(child_slots, children).await)
+                    },);
+                (i, result)
+            });
+            next += 1;
+        }
+        let Some((i, result)) = pending.next().await else {
+            break;
+        };
+        let (node, children) = match result {
+            Err(Failure::Sensitive) => return Err(Failure::Sensitive),
+            Err(error) | Ok((_, Err(error))) => {
+                failure.get_or_insert(error);
+                continue;
+            }
+            Ok((node, Ok(children))) => (node, children),
+        };
+        found[i] = Some((node, nodes.len()..nodes.len() + children.len()));
+        nodes.extend(children);
+        found.resize_with(nodes.len(), || None);
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    // Answers arrive in any order, so list the controls in the order of the tree.
+    let mut editable = false;
+    let mut listed = Vec::new();
+    let mut stack = vec![0];
+    while let Some(i) = stack.pop() {
+        let (node, children) = found[i].take().ok_or(Failure::Probe)?;
+        editable |= node.focused && node.editable;
+        if node.listed {
+            listed.push((i, node));
+        }
         stack.extend(children);
     }
-    Ok(editable)
+    let outer = OnceCell::new();
+    let mut controls = Vec::new();
+    let mut background_count = 0;
+    let mut listed = listed.into_iter().peekable();
+    while listed.peek().is_some() {
+        // Limit speculative descriptions to the remaining quota. Once the
+        // focused list fills, only ordinary controls can still be included.
+        let focused_full = controls.len() >= CONTROLS;
+        let remaining = if focused_full {
+            if !background_window || background_count >= CONTROLS {
+                break;
+            }
+            CONTROLS - background_count
+        } else {
+            CONTROLS - controls.len()
+        };
+        let candidates = listed
+            .by_ref()
+            .filter(|(_, node)| !focused_full || control_role(node.role))
+            .take(remaining);
+        let mut described = stream::iter(candidates)
+            .map(|(i, node)| limited(slots, describe(source, frame, &nodes[i], node, &outer)))
+            .buffered(PARALLEL);
+        while let Some(control) = described.next().await {
+            if let Some(control) = control? {
+                background_count += usize::from(control_role(control.node.role));
+                controls.push(control);
+            }
+        }
+    }
+    Ok(Scan { editable, controls })
+}
+
+async fn describe<T: AccessibilitySource>(
+    source: &T,
+    frame: &T::Node,
+    target: &T::Node,
+    node: Node,
+    outer: &OnceCell<Rect>,
+) -> Result<Option<Control>> {
+    let field =
+        node.editable || matches!(node.role, Role::Entry | Role::ComboBox | Role::SpinButton);
+    let role_name = source.role_name(target).await?;
+    let name = if field {
+        role_name.clone()
+    } else {
+        source.name(target).await?
+    };
+    if name.is_empty() || name.len() > 512 {
+        return Ok(None);
+    }
+    let outer = *outer
+        .get_or_try_init(|| source.extents(frame, CoordType::Screen))
+        .await?;
+    let rect = source.extents(target, CoordType::Window).await?;
+    Ok(Some(Control {
+        node,
+        role_name,
+        name,
+        outer,
+        rect,
+    }))
 }
 
 async fn observe<T: AccessibilitySource>(source: &T, scene: &SceneInput) -> Result<Value, Failure> {
@@ -389,32 +541,107 @@ async fn observe<T: AccessibilitySource>(source: &T, scene: &SceneInput) -> Resu
     }
     let mut apps = HashMap::new();
     if !scene.windows.is_empty() {
-        for app in source.apps().await? {
-            let pid = source.pid(&app).await?;
+        let found = source.apps().await?;
+        let pids: Vec<_> = stream::iter(&found)
+            .map(|app| source.pid(app))
+            .buffered(PARALLEL)
+            .try_collect()
+            .await?;
+        for (app, pid) in found.into_iter().zip(pids) {
             if pid == 0 {
                 return Err(Failure::Probe);
             }
             apps.entry(pid).or_insert_with(Vec::new).push(app);
         }
     }
+    let wanted: HashSet<(u32, &str)> = scene
+        .windows
+        .iter()
+        .map(|window| (window.pid, window.title.as_str()))
+        .collect();
+    let mut frames = Vec::new();
+    let mut failure = None;
+    for (pid, start) in &starts {
+        for app in apps.get(pid).into_iter().flatten() {
+            if start.is_none() {
+                failure.get_or_insert(Failure::Changed);
+                continue;
+            }
+            let children = match source.children(app, &AtomicUsize::new(usize::MAX)).await {
+                Ok(children) => children,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            for frame in children {
+                let title = match source.role(&frame).await {
+                    Ok(Role::Frame | Role::Dialog | Role::Alert) => source.name(&frame).await,
+                    Ok(_) => continue,
+                    Err(error) => Err(error),
+                };
+                match title {
+                    Ok(title) if wanted.contains(&(*pid, title.as_str())) => {
+                        frames.push((*pid, title, frame));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        failure.get_or_insert(Failure::Probe);
+                    }
+                }
+            }
+        }
+    }
+    // Windows of one app can share a title, so read each once and match them afterwards.
+    let slots = Semaphore::new(PARALLEL);
+    let child_slots = Semaphore::new(CHILD_SLOTS);
+    let mut pending = stream::iter(frames.iter().enumerate())
+        .map(|(index, (pid, title, frame))| {
+            let mut matches = scene
+                .windows
+                .iter()
+                .filter(|w| w.pid == *pid && w.title == *title);
+            let focused = matches.clone().any(|w| w.is_focused);
+            let background = matches.any(|w| !w.is_focused);
+            let scan = scan(source, frame, &slots, &child_slots, focused, background);
+            async move { (index, scan.await) }
+        })
+        .buffer_unordered(PARALLEL);
+    let mut scans = Vec::new();
+    while let Some((index, result)) = pending.next().await {
+        match result {
+            Ok(scan) => scans.push((index, scan)),
+            Err(Failure::Sensitive) => return Err(Failure::Sensitive),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    scans.sort_unstable_by_key(|(index, _)| *index);
     let mut accessible = false;
     let mut editable = false;
     let mut controls = Vec::new();
     for window in &scene.windows {
-        for app in apps.get(&window.pid).into_iter().flatten() {
-            if starts[&window.pid].is_none() {
-                return Err(Failure::Changed);
+        for (index, scan) in &scans {
+            let (pid, title, _) = &frames[*index];
+            if *pid != window.pid || *title != window.title {
+                continue;
             }
-            for frame in source.children(app, usize::MAX).await? {
-                if matches!(
-                    source.role(&frame).await?,
-                    Role::Frame | Role::Dialog | Role::Alert
-                ) && source.name(&frame).await? == window.title
-                {
-                    accessible |= window.is_focused;
-                    editable |=
-                        inspect(source, window, &frame, &scene.output, &mut controls).await?;
-                }
+            accessible |= window.is_focused;
+            editable |= window.is_focused && scan.editable;
+            for control in scan
+                .controls
+                .iter()
+                .filter(|c| window.is_focused || control_role(c.node.role))
+                .take(CONTROLS)
+            {
+                let focused = window.is_focused && control.node.focused;
+                let bounds = bounds(control.outer, control.rect, &window.layout, &scene.output);
+                controls.push(json!({"role":control.role_name,"name":control.name,
+                        "focused":focused,"bounds":bounds}));
             }
         }
     }
@@ -484,12 +711,36 @@ mod tests {
     enum Node {
         App,
         Frame,
+        SecondFrame,
+        Branch,
         Field,
         Button,
         Password,
     }
 
+    struct Active<'a>(&'a Cell<usize>);
+
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    impl Fixture {
+        fn enter(&self) -> Active<'_> {
+            self.busy.set(self.busy.get() + 1);
+            self.peak.set(self.peak.get().max(self.busy.get()));
+            Active(&self.busy)
+        }
+    }
+
     struct Fixture {
+        apps: usize,
+        frames: Vec<Node>,
+        second: Vec<Node>,
+        branch_size: usize,
+        requested: Cell<usize>,
+        field_extents: Cell<usize>,
         failure: &'static str,
         children: Vec<Node>,
         field: Role,
@@ -499,11 +750,21 @@ mod tests {
         editable: bool,
         time: Cell<Option<&'static str>>,
         after: Option<&'static str>,
+        frame_reads: Cell<usize>,
+        stalled: Cell<usize>,
+        busy: Cell<usize>,
+        peak: Cell<usize>,
     }
 
     impl Default for Fixture {
         fn default() -> Self {
             Self {
+                apps: 1,
+                frames: vec![Node::Frame],
+                second: vec![],
+                branch_size: 0,
+                requested: Cell::new(0),
+                field_extents: Cell::new(0),
                 failure: "",
                 children: vec![Node::Field, Node::Button],
                 field: Role::Entry,
@@ -513,6 +774,10 @@ mod tests {
                 editable: true,
                 time: Cell::new(Some("123")),
                 after: Some("123"),
+                frame_reads: Cell::new(0),
+                stalled: Cell::new(0),
+                busy: Cell::new(0),
+                peak: Cell::new(0),
             }
         }
     }
@@ -534,27 +799,55 @@ mod tests {
 
         async fn apps(&self) -> Result<Vec<Node>> {
             anyhow::ensure!(self.failure != "apps");
-            Ok(vec![Node::App])
+            Ok(vec![Node::App; self.apps])
         }
 
         async fn pid(&self, _: &Node) -> Result<u32> {
+            let _active = self.enter();
+            tokio::task::yield_now().await;
             anyhow::ensure!(self.failure != "pid");
             Ok(7)
         }
 
-        async fn children(&self, node: &Node, _: usize) -> Result<Vec<Node>, Failure> {
+        async fn children(&self, node: &Node, budget: &AtomicUsize) -> Result<Vec<Node>, Failure> {
+            if self.failure == "stall children" && matches!(node, Node::Button | Node::Field) {
+                let _active = self.enter();
+                self.stalled.set(self.stalled.get() + 1);
+                std::future::pending::<()>().await;
+            }
+            let count = match node {
+                Node::App => self.frames.len(),
+                Node::Frame => self.children.len(),
+                Node::SecondFrame => self.second.len(),
+                Node::Branch => self.branch_size,
+                _ => 0,
+            };
+            reserve_children(budget, count)?;
+            if *node != Node::App {
+                self.requested.set(self.requested.get() + count);
+            }
             match node {
                 Node::App if self.failure == "children" => Err(Failure::Probe),
-                Node::App => Ok(vec![Node::Frame]),
-                Node::Frame => Ok(self.children.clone()),
+                Node::App => Ok(self.frames.clone()),
+                Node::SecondFrame => Ok(self.second.clone()),
+                Node::Branch => {
+                    tokio::task::yield_now().await;
+                    Ok(vec![Node::Button; self.branch_size])
+                }
+                Node::Frame => {
+                    self.frame_reads.set(self.frame_reads.get() + 1);
+                    Ok(self.children.clone())
+                }
                 _ => Ok(vec![]),
             }
         }
 
         async fn role(&self, node: &Node) -> Result<Role> {
             anyhow::ensure!(self.failure != "frame");
+            anyhow::ensure!(self.failure != "second role" || *node != Node::SecondFrame);
             Ok(match node {
-                Node::Frame => Role::Frame,
+                Node::Frame | Node::SecondFrame => Role::Frame,
+                Node::Branch => Role::Panel,
                 Node::Button => Role::Button,
                 Node::Field => self.field,
                 Node::Password => Role::PasswordText,
@@ -564,6 +857,17 @@ mod tests {
 
         async fn states(&self, node: &Node) -> Result<StateSet> {
             anyhow::ensure!(self.failure != "states");
+            let _active = self.enter();
+            if self.failure == "stall buttons" && *node == Node::Button {
+                self.stalled.set(self.stalled.get() + 1);
+                std::future::pending::<()>().await;
+            }
+            anyhow::ensure!(self.failure != "broken button" || *node != Node::Button);
+            // Fields and passwords answer after every button that was asked at the same time.
+            for _ in 0..if *node == Node::Button { 1 } else { 50 } {
+                tokio::task::yield_now().await;
+            }
+
             let mut states = StateSet::from(State::Showing);
             if *node == Node::Field {
                 states.insert(State::Focused);
@@ -575,8 +879,9 @@ mod tests {
         }
 
         async fn name(&self, node: &Node) -> Result<String> {
+            anyhow::ensure!(self.failure != "second name" || *node != Node::SecondFrame);
             Ok(match node {
-                Node::Frame => "test",
+                Node::Frame | Node::SecondFrame => "test",
                 Node::Button => &self.button,
                 Node::Field => self.name,
                 _ => unreachable!(),
@@ -585,6 +890,9 @@ mod tests {
         }
 
         async fn description(&self, _: &Node) -> Result<String> {
+            if self.failure == "stall description" {
+                std::future::pending::<()>().await;
+            }
             anyhow::ensure!(self.failure != "description");
             Ok(self.description.into())
         }
@@ -599,9 +907,14 @@ mod tests {
         }
 
         async fn extents(&self, node: &Node, coord: CoordType) -> Result<Rect> {
+            if *node == Node::Field {
+                self.field_extents.set(self.field_extents.get() + 1);
+                anyhow::ensure!(self.failure != "second extents" || self.field_extents.get() == 1);
+            }
+            anyhow::ensure!(self.failure != "field extents" || *node != Node::Field);
             assert_eq!(
                 coord,
-                if *node == Node::Frame {
+                if matches!(node, Node::Frame | Node::SecondFrame) {
                     CoordType::Screen
                 } else {
                     CoordType::Window
@@ -746,6 +1059,254 @@ mod tests {
         tree.children[0] = Node::Password;
         assert_eq!(
             observe_scene(&tree, &scene()).await,
+            Failure::Sensitive.reply()
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_answers_keep_the_order_and_still_block() {
+        let mut tree = Fixture {
+            children: [Node::Button, Node::Field, Node::Button].repeat(40),
+            ..Fixture::default()
+        };
+        let reply = observe_scene(&tree, &scene()).await;
+        let names: Vec<_> = reply["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|control| control["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Save", "entry", "Save"].repeat(40));
+        assert!((2..=PARALLEL).contains(&tree.peak.get()));
+
+        for place in [0, 1000, 2399] {
+            tree.children = vec![Node::Button; 2400];
+            tree.children[place] = Node::Password;
+            assert_eq!(
+                observe_scene(&tree, &scene()).await,
+                Failure::Sensitive.reply()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_name_does_not_wait_for_description() {
+        let tree = Fixture {
+            name: "Password",
+            failure: "stall description",
+            ..Fixture::default()
+        };
+        assert_eq!(
+            timeout(Duration::from_secs(1), observe_scene(&tree, &scene()))
+                .await
+                .unwrap(),
+            Failure::Sensitive.reply()
+        );
+    }
+
+    #[tokio::test]
+    async fn sensitive_beats_probe_errors_in_siblings_and_distinct_same_title_frames() {
+        let mut tree = Fixture {
+            failure: "broken button",
+            children: vec![Node::Button, Node::Password],
+            ..Fixture::default()
+        };
+        assert_eq!(
+            observe_scene(&tree, &scene()).await,
+            Failure::Sensitive.reply()
+        );
+        tree.children.pop();
+        tree.frames.push(Node::SecondFrame);
+        tree.second.push(Node::Password);
+        assert_eq!(
+            observe_scene(&tree, &scene()).await,
+            Failure::Sensitive.reply()
+        );
+        tree.failure = "";
+        assert_eq!(
+            observe_scene(&tree, &scene()).await,
+            Failure::Sensitive.reply()
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_are_bounded_across_apps_and_windows_and_cancel_together() {
+        let mut tree = Fixture {
+            apps: PARALLEL * 2,
+            children: vec![Node::Button; PARALLEL * 2],
+            ..Fixture::default()
+        };
+        assert_eq!(observe_scene(&tree, &scene()).await["status"], "safe");
+        assert_eq!(tree.peak.get(), PARALLEL);
+        assert_eq!(tree.busy.get(), 0);
+        tree.apps = 1;
+        tree.frames = vec![Node::Frame, Node::SecondFrame];
+        tree.second = vec![Node::Password];
+        tree.failure = "stall buttons";
+        // Leave capacity for the password probe while its sibling window stalls.
+        tree.children.truncate(3);
+        assert_eq!(
+            timeout(Duration::from_secs(1), observe_scene(&tree, &scene()))
+                .await
+                .unwrap(),
+            Failure::Sensitive.reply()
+        );
+        assert!(tree.stalled.get() > 0);
+        assert_eq!(tree.busy.get(), 0);
+
+        // Cancelling the entire scene must also drop requests from both windows.
+        tree.stalled.set(0);
+        tree.children = vec![Node::Button];
+        tree.second = vec![Node::Button];
+        let desktop = scene();
+        let mut scan = Box::pin(observe_scene(&tree, &desktop));
+        timeout(Duration::from_secs(1), async {
+            while tree.stalled.get() < 2 {
+                assert!(futures_util::poll!(&mut scan).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tree.busy.get(), 2);
+        drop(scan);
+        assert_eq!(tree.busy.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn broken_frame_discovery_does_not_mask_a_password() {
+        for failure in ["second role", "second name"] {
+            let mut tree = Fixture {
+                failure,
+                frames: vec![Node::Frame, Node::SecondFrame],
+                children: vec![Node::Password],
+                ..Fixture::default()
+            };
+            assert_eq!(
+                observe_scene(&tree, &scene()).await,
+                Failure::Sensitive.reply()
+            );
+            tree.children.clear();
+            assert_eq!(observe_scene(&tree, &scene()).await, Failure::Probe.reply());
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_child_requests_leave_room_for_credential_names() {
+        let mut tree = Fixture {
+            failure: "stall children",
+            children: vec![Node::Button; PARALLEL],
+            name: "Password",
+            ..Fixture::default()
+        };
+        tree.children[PARALLEL - 1] = Node::Field;
+        assert_eq!(
+            timeout(Duration::from_secs(1), observe_scene(&tree, &scene()))
+                .await
+                .unwrap(),
+            Failure::Sensitive.reply()
+        );
+        assert_eq!(tree.stalled.get(), CHILD_SLOTS);
+        assert!(tree.peak.get() <= PARALLEL);
+        assert_eq!(tree.busy.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_branches_share_the_descendant_budget() {
+        let mut tree = Fixture {
+            children: vec![Node::Branch; 2],
+            branch_size: BUDGET / 2 - 1,
+            ..Fixture::default()
+        };
+        assert_eq!(observe_scene(&tree, &scene()).await["status"], "safe");
+        assert_eq!(tree.requested.replace(0), BUDGET);
+        tree.branch_size += 1;
+        assert_eq!(
+            observe_scene(&tree, &scene()).await,
+            Failure::Budget.reply()
+        );
+        assert_eq!(tree.requested.get(), 2 + tree.branch_size);
+        assert!(tree.requested.get() <= BUDGET);
+
+        tree.requested.set(0);
+        tree.children = vec![Node::Branch; PARALLEL];
+        tree.branch_size = BUDGET - PARALLEL;
+        assert_eq!(
+            observe_scene(&tree, &scene()).await,
+            Failure::Budget.reply()
+        );
+        assert_eq!(tree.requested.get(), BUDGET);
+    }
+
+    #[tokio::test]
+    async fn background_focus_only_nodes_need_no_extents_or_control_slots() {
+        let mut desktop = scene();
+        desktop.windows[0].is_focused = false;
+        let mut tree = Fixture {
+            editable: false,
+            field: Role::Panel,
+            failure: "field extents",
+            children: [vec![Node::Button; CONTROLS], vec![Node::Field; CONTROLS]].concat(),
+            ..Fixture::default()
+        };
+        let reply = observe_scene(&tree, &desktop).await;
+        assert_eq!(reply["controls"].as_array().unwrap().len(), CONTROLS);
+        tree.failure = "";
+        desktop.windows.push(scene().windows.pop().unwrap());
+        let reply = observe_scene(&tree, &desktop).await;
+        let controls = reply["controls"].as_array().unwrap();
+        assert_eq!(controls.len(), 2 * CONTROLS);
+        assert!(controls[..CONTROLS].iter().all(|c| c["name"] == "Save"));
+        assert!(controls[CONTROLS..].iter().all(|c| c["focused"] == true));
+    }
+
+    #[tokio::test]
+    async fn mixed_focus_skips_excess_focus_only_controls() {
+        let mut desktop = scene();
+        let mut background = scene().windows.pop().unwrap();
+        background.is_focused = false;
+        desktop.windows.push(background);
+        // Traversal pops children in reverse order.
+        let tree = Fixture {
+            editable: false,
+            field: Role::Panel,
+            failure: "second extents",
+            children: [
+                vec![Node::Button, Node::Field, Node::Field],
+                vec![Node::Button; CONTROLS - 1],
+            ]
+            .concat(),
+            ..Fixture::default()
+        };
+        let reply = observe_scene(&tree, &desktop).await;
+        assert_eq!(tree.field_extents.get(), 1);
+        let controls = reply["controls"].as_array().unwrap();
+        assert_eq!(controls.len(), 2 * CONTROLS);
+        assert_eq!(controls[CONTROLS - 1]["name"], "private");
+        assert!(controls[CONTROLS..].iter().all(|c| c["name"] == "Save"));
+    }
+
+    #[tokio::test]
+    async fn windows_with_the_same_title_are_read_once() {
+        let mut scene = scene();
+        for _ in 0..4 {
+            scene.windows.push(Window {
+                pid: 7,
+                title: "test".into(),
+                is_focused: false,
+                layout: json!({}),
+            });
+        }
+        let mut tree = Fixture::default();
+        let reply = observe_scene(&tree, &scene).await;
+        assert_eq!(tree.frame_reads.get(), 1);
+        assert_eq!(reply["editable"], true);
+        let controls = reply["controls"].as_array().unwrap();
+        assert_eq!(controls.len(), 10);
+        assert_eq!(controls.iter().filter(|c| c["focused"] == true).count(), 1);
+        tree.children.push(Node::Password);
+        assert_eq!(
+            observe_scene(&tree, &scene).await,
             Failure::Sensitive.reply()
         );
     }

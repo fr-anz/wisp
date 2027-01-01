@@ -8,12 +8,18 @@ use tokio::{
     time::timeout,
 };
 
+const INSPECTION: &str = "AT-SPI window inspection failed";
+const CHANGED: &str = "AT-SPI process changed during inspection";
+const OVER_BUDGET: &str = "AT-SPI traversal budget exceeded";
+const TIMED_OUT: &str = "AT-SPI query timed out";
+const DESKTOP: &str = "AT-SPI desktop unavailable";
+
 #[derive(Debug, PartialEq)]
 pub enum AtspiOutcome {
     Safe(Value),
     Sensitive,
-    Incomplete(String),
-    Unavailable(String),
+    Incomplete(&'static str),
+    Unavailable(&'static str),
 }
 
 #[path = "atspi_worker.rs"]
@@ -30,7 +36,12 @@ fn safe_payload(value: &Value) -> bool {
 
 impl AtspiOutcome {
     pub fn classify(value: Value) -> Self {
-        let reason = || value["reason"].as_str().unwrap_or_default().to_owned();
+        let reason = || {
+            [INSPECTION, CHANGED, OVER_BUDGET, TIMED_OUT, DESKTOP]
+                .into_iter()
+                .find(|reason| value["reason"] == *reason)
+                .unwrap_or("Unknown AT-SPI failure")
+        };
         if value["sensitive"] == true || value["status"] == "sensitive" {
             return Self::Sensitive;
         }
@@ -40,7 +51,7 @@ impl AtspiOutcome {
             status if status.is_none_or(|s| s == "safe") && safe_payload(&value) => {
                 Self::Safe(value)
             }
-            _ => Self::Unavailable("Invalid AT-SPI observation".into()),
+            _ => Self::Unavailable("Invalid AT-SPI observation"),
         }
     }
 }
@@ -152,6 +163,20 @@ impl AtspiWorker {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn profiling_reasons_are_static_even_for_untrusted_worker_replies() {
+        for reason in ["private label", "AT-SPI query timed out\nprivate label", ""] {
+            assert_eq!(
+                AtspiOutcome::classify(json!({"status":"incomplete", "reason":reason})),
+                AtspiOutcome::Incomplete("Unknown AT-SPI failure")
+            );
+        }
+        assert_eq!(
+            AtspiOutcome::classify(json!({"status":"incomplete", "reason":TIMED_OUT})),
+            AtspiOutcome::Incomplete(TIMED_OUT)
+        );
+    }
 
     #[tokio::test]
     async fn invalid_replies_force_a_clean_session() {
