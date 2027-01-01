@@ -346,6 +346,13 @@ impl Progress {
             })
             .collect()
     }
+    /// Keeps the model's own note with the first result since `from`, so that what it saw is
+    /// still there once the screen has changed.
+    fn keep_note(&mut self, from: usize, note: Option<&str>) {
+        if let (Some(entry), Some(note)) = (self.history.get_mut(from), note) {
+            entry["seen"] = super::plain(note, 200).into();
+        }
+    }
     fn attempt(&mut self, step: &Step) -> Result<()> {
         self.waits = if *step == Step::Wait {
             self.waits + 1

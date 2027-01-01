@@ -886,6 +886,7 @@ impl<'a, H: CoordinatorHooks> Coordinator<'a, H> {
                     }
                     task.input_at(timing.first_input);
                     executed?;
+                    session.progress.keep_note(before, reply.note());
                 }
             }
         }
@@ -1411,6 +1412,7 @@ mod tests {
         fresh: usize,
         tasks: Vec<serde_json::Value>,
         attempts: usize,
+        contexts: Vec<String>,
         executed: Vec<PlannedAction>,
         released: bool,
     }
@@ -1566,6 +1568,7 @@ mod tests {
             self.pause(Block::Infer).await;
             let request: serde_json::Value = serde_json::from_str(context).unwrap();
             self.log.lock().unwrap().tasks.push(request["task"].clone());
+            self.log.lock().unwrap().contexts.push(context.into());
             let reply = self
                 .replies
                 .lock()
@@ -2006,6 +2009,54 @@ mod tests {
             }
         }
         assert!(rejected);
+    }
+
+    #[tokio::test]
+    async fn notes_reach_later_requests_but_never_events() {
+        let noted = |text: &str, steps: &[&str]| Proposal {
+            text: text.into(),
+            ..actions(steps)
+        };
+        let long = "é ".repeat(200);
+        let script = Script::new([
+            noted("The result is 408", &["key Ctrl+w", "key Tab"]),
+            noted("The password is hunter2", &["key Down"]),
+            noted(&long, &["click 1000 1"]),
+            actions(&["key Up"]),
+            answer("Done"),
+        ]);
+        let mut events = script.engine.task_events.subscribe();
+        script.run(CLOUD).await.unwrap();
+        let log = script.log.lock().unwrap();
+        assert!(!log.contexts[0].contains("408"));
+        // Both the next request and the last one still have it.
+        for context in &log.contexts[1..] {
+            assert_eq!(context.matches("The result is 408").count(), 1);
+            assert!(!context.contains("hunter2"));
+        }
+        let last = log.contexts.last().unwrap();
+        let task: serde_json::Value = serde_json::from_str(
+            last.split_once("\"task\":")
+                .unwrap()
+                .1
+                .strip_suffix('}')
+                .unwrap(),
+        )
+        .unwrap();
+        let seen = |i: usize| task["history"][i]["seen"].as_str();
+        assert_eq!(seen(0), Some("The result is 408"));
+        assert_eq!(seen(1), None);
+        assert_eq!(seen(2), Some("[redacted]"));
+        // A rejected step keeps its note too.
+        assert_eq!(task["history"][3]["status"], "rejected");
+        assert_eq!(seen(3).unwrap(), "é ".repeat(100));
+        assert_eq!(seen(4), None);
+        while let Ok(event) = events.try_recv() {
+            let event = serde_json::to_string(&event).unwrap();
+            for private in ["408", "hunter2", "é é"] {
+                assert!(!event.contains(private), "{event}");
+            }
+        }
     }
 
     #[tokio::test]
