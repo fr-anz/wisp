@@ -1927,7 +1927,7 @@ mod tests {
             text: text.into(),
             ..actions(steps)
         };
-        let long = "é".repeat(5000);
+        let long = "é ".repeat(200);
         let script = Script::new([
             noted("The result is 408", &["key Ctrl+w", "key Tab"]),
             noted("The password is hunter2", &["key Down"]),
@@ -1959,11 +1959,11 @@ mod tests {
         assert_eq!(seen(2), Some("[redacted]"));
         // A rejected step keeps its note too.
         assert_eq!(task["history"][3]["status"], "rejected");
-        assert!((1..=200).contains(&seen(3).unwrap().chars().count()));
+        assert_eq!(seen(3).unwrap(), "é ".repeat(100));
         assert_eq!(seen(4), None);
         while let Ok(event) = events.try_recv() {
             let event = serde_json::to_string(&event).unwrap();
-            for private in ["408", "hunter2", "éé"] {
+            for private in ["408", "hunter2", "é é"] {
                 assert!(!event.contains(private), "{event}");
             }
         }
