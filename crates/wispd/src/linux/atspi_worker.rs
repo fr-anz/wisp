@@ -27,7 +27,7 @@ use zbus::{fdo::DBusProxy, proxy::CacheProperties};
 
 const BUDGET: usize = 2400;
 /// Maximum simultaneous accessibility requests across the entire scene.
-const PARALLEL: usize = 16;
+const PARALLEL: usize = 192;
 const CONTROLS: usize = 256;
 
 #[derive(Deserialize)]
