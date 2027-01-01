@@ -2019,7 +2019,7 @@ mod tests {
         };
         let long = "é ".repeat(200);
         let script = Script::new([
-            noted("The result is 408", &["key Ctrl+w", "key Tab"]),
+            noted("12 × 34 = 408 is visible", &["key Ctrl+w", "key Tab"]),
             noted("The password is hunter2", &["key Down"]),
             noted(&long, &["click 1000 1"]),
             actions(&["key Up"]),
@@ -2031,7 +2031,7 @@ mod tests {
         assert!(!log.contexts[0].contains("408"));
         // Both the next request and the last one still have it.
         for context in &log.contexts[1..] {
-            assert_eq!(context.matches("The result is 408").count(), 1);
+            assert_eq!(context.matches("12 × 34 = 408 is visible").count(), 1);
             assert!(!context.contains("hunter2"));
         }
         let last = log.contexts.last().unwrap();
@@ -2044,7 +2044,7 @@ mod tests {
         )
         .unwrap();
         let seen = |i: usize| task["history"][i]["seen"].as_str();
-        assert_eq!(seen(0), Some("The result is 408"));
+        assert_eq!(seen(0), Some("12 × 34 = 408 is visible"));
         assert_eq!(seen(1), None);
         assert_eq!(seen(2), Some("[redacted]"));
         // A rejected step keeps its note too.
