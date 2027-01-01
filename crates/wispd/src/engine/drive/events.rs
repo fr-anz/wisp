@@ -162,6 +162,7 @@ pub(super) enum PlannerEvent {
         result: Result<String>,
     },
     PlanCancelled {
+        infer_ms: u128,
         task_id: TaskId,
         screen_version: ScreenVersion,
     },

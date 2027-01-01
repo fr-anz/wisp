@@ -61,17 +61,50 @@ impl<'a> DesktopPerception<'a> {
     }
 }
 
-/// Only poll the expensive accessibility read after metadata identifies a new target.
-pub(super) async fn changed_scene(
-    expected: &Scene,
-    snapshot: desktop::Snapshot,
-    read: impl Future<Output = Result<Scene>>,
-) -> Result<Option<Arc<Scene>>> {
-    let snapshot = Scene::guard_snapshot(snapshot)?;
-    if expected.matches_snapshot(&snapshot) {
+// Only a planning watch can defer an unavailable snapshot. Check blocked apps
+// even in the overview, where the focused target is otherwise ambiguous.
+fn watch_snapshot(snapshot: Result<desktop::Snapshot>) -> Result<Option<desktop::Snapshot>> {
+    let Ok(snapshot) = snapshot else {
+        return Ok(None);
+    };
+    if snapshot.overview {
+        Scene::guard(snapshot.windows)?;
         return Ok(None);
     }
-    let current = read.await?;
+    Scene::guard_snapshot(snapshot).map(Some)
+}
+
+/// Only poll the expensive accessibility read after metadata identifies a new target.
+pub(super) async fn changed_scene<S, R>(
+    expected: &Scene,
+    mut snapshot: impl FnMut() -> S,
+    read: impl Fn(desktop::Snapshot) -> R,
+) -> Result<Option<Arc<Scene>>>
+where
+    S: Future<Output = Result<desktop::Snapshot>>,
+    R: Future<Output = Result<Scene>>,
+{
+    let Some(metadata) = watch_snapshot(snapshot().await)? else {
+        return Ok(None);
+    };
+    if expected.matches_snapshot(&metadata) {
+        return Ok(None);
+    }
+    // Reapply the watch policy on every accessibility attempt, including retries.
+    let current = super::until_complete(|| {
+        let next = snapshot();
+        let read = &read;
+        async move {
+            let Some(snapshot) = watch_snapshot(next.await)? else {
+                return Ok(None);
+            };
+            read(snapshot).await.map(Some)
+        }
+    })
+    .await?;
+    let Some(current) = current else {
+        return Ok(None);
+    };
     Ok((!expected.same_target(&current)).then(|| Arc::new(current)))
 }
 
@@ -79,11 +112,9 @@ impl PerceptionBackend for DesktopPerception<'_> {
     async fn watch_change(&mut self, expected: &Scene) -> Result<Arc<Scene>> {
         loop {
             self.watcher.changed().await;
-            if let Some(scene) = changed_scene(
-                expected,
-                desktop::snapshot().await?,
-                Scene::read_with(&self.engine.atspi),
-            )
+            if let Some(scene) = changed_scene(expected, desktop::snapshot, |snapshot| {
+                Scene::from_snapshot(&self.engine.atspi, snapshot)
+            })
             .await?
             {
                 return Ok(scene);

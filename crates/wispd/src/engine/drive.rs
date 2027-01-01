@@ -444,6 +444,13 @@ impl Scene {
 
     async fn read_once(atspi: &AsyncMutex<AtspiWorker>) -> Result<Self> {
         let snapshot = Self::guard_snapshot(desktop::snapshot().await?)?;
+        Self::from_snapshot(atspi, snapshot).await
+    }
+
+    async fn from_snapshot(
+        atspi: &AsyncMutex<AtspiWorker>,
+        snapshot: desktop::Snapshot,
+    ) -> Result<Self> {
         let output = snapshot.output;
         let windows = snapshot.windows;
         let query = json!({"windows": windows, "output": output});

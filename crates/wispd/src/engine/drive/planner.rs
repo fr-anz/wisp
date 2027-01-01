@@ -121,11 +121,12 @@ pub(super) async fn run_planner<B: PlannerBackend>(
                 jpeg,
                 profile,
             } if id == task_id => {
+                let started = Instant::now();
                 tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => break,
                     _ = version_rx.wait_for(|v| *v != screen_version) =>
-                        PlannerEvent::PlanCancelled {task_id, screen_version},
+                        PlannerEvent::PlanCancelled {task_id, screen_version, infer_ms: started.elapsed().as_millis()},
                     (reply, infer_ms, reply_timing) = backend.infer(&context, &jpeg, profile) =>
                         PlannerEvent::ProposalReady {task_id, screen_version, reply, infer_ms, reply_timing},
                 }
