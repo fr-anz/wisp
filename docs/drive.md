@@ -39,7 +39,7 @@ When you ask Wisp himself to move, `mascot X Y` sets his remembered resting plac
 
 On GNOME, `place ID X Y` moves a window through the Shell extension, without the mouse. A maximized window is restored first, and the window is kept fully on screen. After updating Wisp, run `wisp gnome install`, then log out and back in to get it. Until then, and on other desktops, the model is told to drag the window's top bar instead.
 
-The loop allows 25 proposals, four unsuccessful attempts and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
+The loop allows 25 proposals, four unsuccessful attempts, four plans in a row dropped because the screen changed, and three consecutive waits. The CLI reports the model’s answer or clarification. Verify the result yourself.
 
 Wisp checks for known password managers on the active workspace and visible password fields reported by AT-SPI. The built-in pure-Rust AT-SPI worker uses the desktop accessibility bus (`at-spi2-core`). Run `wisp doctor` to check bus access. Wisp discards the screenshot after an incomplete check and captures a fresh one on retry. If the worker still cannot complete the check after three retries, Wisp stops desktop control. Detection is best effort and can miss secrets. Stop cancels pending input and releases a held drag button. Sent images and delivered input cannot be recalled.
 
