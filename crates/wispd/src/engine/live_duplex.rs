@@ -84,6 +84,15 @@ impl Engine {
         audio
     }
 
+    fn resume_live_listening(&self) {
+        self.control.send_modify(|s| {
+            s.seq += 1;
+            s.phase = "listening".into();
+            s.action.clear();
+            s.points.clear();
+        });
+    }
+
     pub(super) async fn live_duplex(
         &self,
         epoch: u64,
@@ -174,10 +183,7 @@ impl Engine {
                         LiveEvent::Interrupted => {
                             player.stop();
                             reply_buf.clear();
-                            self.control.send_modify(|s| {
-                                s.seq += 1;
-                                s.phase = "listening".into();
-                            });
+                            self.resume_live_listening();
                         }
                         LiveEvent::TextDelta(delta) => {
                             reply_buf.push_str(&delta);
@@ -194,22 +200,22 @@ impl Engine {
                         }
                         LiveEvent::TurnComplete => {
                             reply_buf.clear();
-                            self.control.send_modify(|s| {
-                                s.seq += 1;
-                                s.phase = "listening".into();
-                            });
+                            self.resume_live_listening();
                         }
                         LiveEvent::ToolCall(call) => {
                             actions += 1;
-                            self.control.send_modify(|s| {
-                                s.seq += 1;
-                                s.phase = "acting".into();
-                                s.step = actions as u32;
-                                s.action = call.name.clone();
-                            });
-                            let scene = match drive::read_scene_for_live(&self.atspi).await {
-                                Ok(scene) => scene,
-                                Err(error) => break Err(error),
+                            let scene = tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => break Ok(format!("Live duplex ended · {actions} actions")),
+                                result = self.prepare_live_tool(
+                                    epoch,
+                                    actions as u32,
+                                    &call,
+                                    drive::read_scene_for_live(&self.atspi),
+                                ) => match result {
+                                    Ok(scene) => scene,
+                                    Err(error) => break Err(error),
+                                },
                             };
                             let result = self
                                 .execute_live_tool_step(
@@ -231,10 +237,7 @@ impl Engine {
                             {
                                 break Ok(format!("Live duplex disconnected · {actions} actions"));
                             }
-                            self.control.send_modify(|s| {
-                                s.seq += 1;
-                                s.phase = "listening".into();
-                            });
+                            self.resume_live_listening();
                         }
                         LiveEvent::Error(err) => {
                             break Err(anyhow::anyhow!("Live session error: {err}"));
