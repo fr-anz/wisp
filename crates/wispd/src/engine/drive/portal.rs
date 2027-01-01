@@ -146,11 +146,25 @@ fn instant(ns: u64) -> Instant {
 }
 
 static CURRENT: Mutex<Weak<Session>> = Mutex::new(Weak::new());
-static STOPPED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+type Ended = watch::Sender<Option<Failure>>;
+static ENDED: LazyLock<Ended> = LazyLock::new(|| watch::channel(None).0);
 
-/// Changes when the user ends a held session with GNOME's stop button.
-pub fn stopped() -> watch::Receiver<u64> {
-    STOPPED.subscribe()
+/// Resolves when a session still in use ends after this call, whether the user
+/// pressed GNOME's stop button or the session broke. A later lease would silently
+/// open a new session with the saved permission, so the task must end here.
+pub fn ended() -> impl Future<Output = anyhow::Error> {
+    next_end(ENDED.subscribe())
+}
+
+async fn next_end(mut ended: watch::Receiver<Option<Failure>>) -> anyhow::Error {
+    loop {
+        if ended.changed().await.is_err() {
+            return anyhow::anyhow!(EXITED);
+        }
+        if let Some(reason) = &*ended.borrow_and_update() {
+            return reason.error();
+        }
+    }
 }
 
 static ASKING: LazyLock<watch::Sender<Option<bool>>> = LazyLock::new(|| watch::channel(None).0);
@@ -192,6 +206,7 @@ struct Shared {
     child: Mutex<Child>,
     unicode_text: AtomicBool,
     released: AtomicBool,
+    ended: Ended,
     token: Option<PathBuf>,
 }
 
@@ -201,6 +216,11 @@ impl Shared {
         self.phase.send_if_modified(|phase| {
             let first = !matches!(phase, Phase::Failed(_));
             if first {
+                // Setup failures already reach whoever waits for the session.
+                // Announce a lost session before any reader can see the failure.
+                if matches!(phase, Phase::Ready) && !self.released.load(Ordering::SeqCst) {
+                    self.ended.send_replace(Some(reason.clone()));
+                }
                 *phase = Phase::Failed(reason.clone());
             }
             first
@@ -310,12 +330,7 @@ impl Shared {
                     let _ = waiter.send(result);
                 }
             }
-            Message::Closed => {
-                if !self.released.load(Ordering::SeqCst) {
-                    STOPPED.send_modify(|n| *n += 1);
-                }
-                self.fail(Failure::new(anyhow::anyhow!(CLOSED)));
-            }
+            Message::Closed => self.fail(Failure::new(anyhow::anyhow!(CLOSED))),
         }
         Ok(())
     }
@@ -356,7 +371,7 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(command: &mut Command, token: Option<PathBuf>) -> Result<Arc<Self>> {
+    fn spawn(command: &mut Command, token: Option<PathBuf>, ended: Ended) -> Result<Arc<Self>> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -375,6 +390,7 @@ impl Session {
             child: Mutex::new(child),
             unicode_text: AtomicBool::new(false),
             released: AtomicBool::new(false),
+            ended,
             token,
         });
         let (commands, queue) = mpsc::unbounded_channel();
@@ -434,6 +450,7 @@ impl Lease {
         let session = Session::spawn(
             Command::new(std::env::current_exe()?).arg("--internal-capture-worker"),
             token_path(),
+            ENDED.clone(),
         )?;
         *current = Arc::downgrade(&session);
         Ok(Self(session))
@@ -559,10 +576,10 @@ pub(super) mod tests {
 
     /// A Python stand-in for the helper. It records every command it receives.
     pub(in super::super) fn fake(body: &str, log: &std::path::Path) -> Lease {
-        fake_with_token(body, log, None)
+        fake_with(body, log, None, watch::channel(None).0)
     }
 
-    fn fake_with_token(body: &str, log: &std::path::Path, token: Option<PathBuf>) -> Lease {
+    fn fake_with(body: &str, log: &std::path::Path, token: Option<PathBuf>, ended: Ended) -> Lease {
         let script = format!(
             r#"
 import json, struct, sys, time
@@ -577,6 +594,7 @@ log = open({log:?}, "a", buffering=1)
             Session::spawn(
                 Command::new("/usr/bin/python3").args(["-I", "-c", &script]),
                 token,
+                ended,
             )
             .unwrap(),
         )
@@ -597,7 +615,12 @@ log = open({log:?}, "a", buffering=1)
             ),
         ] {
             // The log is a regular file, so it cannot contain a token file.
-            let lease = fake_with_token(body, &log, Some(log.join("permission")));
+            let lease = fake_with(
+                body,
+                &log,
+                Some(log.join("permission")),
+                watch::channel(None).0,
+            );
             let error = lease.ready().await.unwrap_err();
             assert!(error.chain().count() >= 2);
             if body.contains("missing") {
@@ -620,6 +643,62 @@ log = open({log:?}, "a", buffering=1)
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn losing_a_session_in_use_ends_the_task_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let started =
+            r#"send({"started":{"token":""}}); sys.stdin.readline(); sys.stdin.readline()"#;
+        for (end, message) in [
+            (r#"send({"closed":None})"#, CLOSED),
+            (
+                r#"send({"failed":{"code":"capture","detail":"portal video node removed"}})"#,
+                "GNOME remote desktop failed (capture portal video node removed)",
+            ),
+            ("sys.exit(0)", EXITED),
+        ] {
+            let (tx, rx) = watch::channel(None);
+            let lease = fake_with(
+                &format!("{started}\n{end}\nsys.stdin.read()"),
+                &log,
+                None,
+                tx,
+            );
+            lease.ready().await.unwrap();
+            let waiting = next_end(rx);
+            lease.send(json!({"op": "end"}));
+            let error = timeout(Duration::from_secs(5), waiting).await.unwrap();
+            assert_eq!(error.to_string(), message);
+        }
+
+        // A setup failure and a session Wisp let go of must not end anything.
+        let (tx, rx) = watch::channel(None);
+        let denied = fake_with(
+            r#"send({"failed":{"code":"denied"}})"#,
+            &log,
+            None,
+            tx.clone(),
+        );
+        assert_eq!(denied.ready().await.unwrap_err().to_string(), DENIED);
+        let released = fake_with(
+            r#"send({"started":{"token":""}}); sys.stdin.read(); send({"closed":None})"#,
+            &log,
+            None,
+            tx,
+        );
+        released.ready().await.unwrap();
+        let mut phase = released.0.shared.phase.subscribe();
+        drop(released);
+        timeout(
+            Duration::from_secs(5),
+            phase.wait_for(|p| matches!(p, Phase::Failed(_))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(rx.borrow().is_none());
     }
 
     #[tokio::test]

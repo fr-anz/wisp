@@ -13,7 +13,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -79,6 +82,16 @@ fn portal_failure(error: PortalError) -> Result<()> {
         PortalError::Unavailable(_) | PortalError::Other(_) => "error",
     };
     failed(code, error)
+}
+
+/// GNOME ends the session and removes its video and input at nearly the same time.
+/// When one of those fails first, give the session's own signal a moment to arrive,
+/// so a stop from the top bar is never reported as a broken stream.
+async fn closed_soon(mut closed: watch::Receiver<bool>) -> bool {
+    matches!(
+        timeout(Duration::from_millis(500), closed.wait_for(|v| *v)).await,
+        Ok(Ok(_))
+    )
 }
 
 fn forward(slot: &FrameSlot, now: u64, out: impl Write) -> Result<()> {
@@ -192,7 +205,10 @@ async fn input(
                 Some(client)=>client.dispatch().await,
                 None=>std::future::pending().await,
             }}=>{
-                if let Err(e)=result{return portal_failure(e)}
+                if let Err(e)=result{
+                    let e=if closed_soon(session.closed()).await {PortalError::Closed} else {e};
+                    return portal_failure(e)
+                }
                 continue
             }
             cmd=rx.recv()=>match cmd { Some(cmd) if !rx.is_closed()=>cmd,_=>break }
@@ -287,6 +303,7 @@ pub async fn run_capture_worker() -> Result<()> {
     let slot = Arc::new(FrameSlot::new());
     let (failure, failed_stream) = oneshot::channel();
     let mut closed = session.closed();
+    let late = closed.clone();
     let stream = match PipeWireVideoStream::start(grant.fd, grant.stream, slot.clone(), failure) {
         Ok(stream) => stream,
         Err(e) => {
@@ -303,7 +320,11 @@ pub async fn run_capture_worker() -> Result<()> {
             biased;
             _ = &mut eof => Ok(()),
             _ = closed.wait_for(|v| *v) => send(json!({"closed":null})),
-            reason = failed_stream => failed("capture",reason.unwrap_or_else(|_|"video loop ended".into())),
+            reason = failed_stream => if closed_soon(late).await {
+                portal_failure(PortalError::Closed)
+            } else {
+                failed("capture",reason.unwrap_or_else(|_|"video loop ended".into()))
+            },
             result = frames(&slot) => result,
             result = input(&mut session,&mut eis,&mut rx) => result,
         }
@@ -318,6 +339,22 @@ pub async fn run_capture_worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_late_session_close_is_still_noticed() {
+        let (tx, closed) = watch::channel(false);
+        let (noticed, ()) = tokio::join!(closed_soon(closed), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_replace(true);
+        });
+        assert!(noticed);
+
+        let (_open, closed) = watch::channel(false);
+        assert!(!closed_soon(closed).await);
+        let (tx, closed) = watch::channel(false);
+        drop(tx);
+        assert!(!closed_soon(closed).await);
+    }
 
     #[tokio::test]
     async fn only_eis_failure_replaces_the_grant() {

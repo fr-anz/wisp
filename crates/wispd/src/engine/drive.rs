@@ -650,9 +650,9 @@ pub(super) fn output_flipped(scene: &Scene) -> bool {
     scene.output.transform == "Flipped180"
 }
 
-/// Changes when the user stops GNOME's screen sharing from the top bar.
-pub(super) fn sharing_stopped() -> tokio::sync::watch::Receiver<u64> {
-    portal::stopped()
+/// Resolves when GNOME's screen sharing ends while Wisp still uses it.
+pub(super) fn sharing_ended() -> impl Future<Output = anyhow::Error> {
+    portal::ended()
 }
 
 /// Whether GNOME's permission dialog is open, and if so whether it had to be opened again.
