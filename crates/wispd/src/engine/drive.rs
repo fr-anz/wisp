@@ -800,7 +800,7 @@ impl Engine {
         recheck: impl FnOnce() -> F,
     ) -> Result<()> {
         ensure!(self.state.lock().unwrap().epoch == epoch, "Cancelled");
-        if self.hud_watchers.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        if !self.hud_connected() {
             return progress.record(raw, "rejected", "Mascot is not on screen");
         }
         let unchanged = self
@@ -820,6 +820,36 @@ impl Engine {
         } else {
             progress.record(raw, "changed", "Mascot moved to its new resting place")
         }
+    }
+
+    pub(super) async fn prepare_live_tool<T>(
+        &self,
+        epoch: u64,
+        number: u32,
+        call: &crate::live::LiveToolCall,
+        read_scene: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let step = Step::parse(&call.step_command).ok();
+        self.wait_for_pointer_arrival(
+            epoch,
+            || {
+                self.control.send_modify(|s| {
+                    s.seq += 1;
+                    s.freeze_epoch = 0;
+                    s.phase = "acting".into();
+                    s.step = number;
+                    s.action = step
+                        .as_ref()
+                        .map(Step::label)
+                        .unwrap_or_else(|| call.name.clone());
+                    s.points = step.as_ref().map(Step::points).unwrap_or_default();
+                })
+            },
+            || async { Ok(true) },
+        )
+        .await?;
+        // Both pointer and keyboard tools need a fresh scene for executor validation.
+        read_scene.await
     }
 
     pub(super) async fn execute_live_tool_step(

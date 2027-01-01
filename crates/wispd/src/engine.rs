@@ -15,7 +15,7 @@ use std::{
         Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
@@ -113,18 +113,30 @@ pub struct Engine {
     next_task_id: AtomicU64,
     hud_frozen: watch::Sender<(u64, u64)>,
     hud_watchers: AtomicUsize,
+    hud_reconnect_until: Mutex<Option<Instant>>,
     busy: tokio::sync::Mutex<()>,
 }
 
 const HUD_FREEZE_TIMEOUT: Duration = Duration::from_millis(80);
-/// The mascot's longest flight takes 700 ms. The rest covers presenting its last frame.
-const HUD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(800);
+/// Allow 500 ms after a 700 ms flight for IPC, rendering, Wayland sync and acknowledgement.
+const HUD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(1200);
+const HUD_RECONNECT_GRACE: Duration = Duration::from_secs(2);
 
-struct HudWatcher<'a>(&'a AtomicUsize);
+struct HudWatcher<'a> {
+    engine: &'a Engine,
+    completed: bool,
+}
 
 impl Drop for HudWatcher<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        // Readers seeing zero polls must also see the deadline for this reply.
+        let mut until = self.engine.hud_reconnect_until.lock().unwrap();
+        let previous = self.engine.hud_watchers.fetch_sub(1, Ordering::Relaxed);
+        if self.completed {
+            *until = Some(Instant::now() + HUD_RECONNECT_GRACE);
+        } else if previous == 1 {
+            *until = None;
+        }
     }
 }
 
@@ -251,6 +263,7 @@ impl Engine {
             next_task_id: AtomicU64::new(1),
             hud_frozen: watch::channel((0, 0)).0,
             hud_watchers: AtomicUsize::new(0),
+            hud_reconnect_until: Mutex::new(None),
             busy: tokio::sync::Mutex::new(()),
         })
     }
@@ -310,6 +323,16 @@ impl Engine {
         state.epoch += 1;
         self.cancel.send_replace(state.epoch);
     }
+
+    fn hud_connected(&self) -> bool {
+        self.hud_watchers.load(Ordering::Relaxed) != 0
+            || self
+                .hud_reconnect_until
+                .lock()
+                .unwrap()
+                .is_some_and(|until| Instant::now() < until)
+    }
+
     pub(super) async fn freeze_hud_for_capture(&self, epoch: u64, step: u32) -> Result<()> {
         let cancel = self.cancel.subscribe();
         let mut request = None;
@@ -325,7 +348,7 @@ impl Engine {
                 s.action.clear();
                 s.points.clear();
                 // Snapshot before waking long polls, which drop their guards on reply.
-                if self.hud_watchers.load(Ordering::Relaxed) != 0 {
+                if self.hud_connected() {
                     request = Some((s.freeze_epoch, s.seq));
                 }
             });
@@ -345,7 +368,7 @@ impl Engine {
         let request = {
             let state = self.state.lock().unwrap();
             ensure!(state.epoch == epoch, "Cancelled");
-            let connected = self.hud_watchers.load(Ordering::Relaxed) != 0;
+            let connected = self.hud_connected();
             announce();
             let control = self.control.borrow();
             if control.phase != "acting" || control.points.is_empty() {
@@ -366,24 +389,34 @@ impl Engine {
         let Some((freeze_epoch, seq)) = request else {
             return Ok(());
         };
-        let limit = {
+        let arrival = {
             let control = self.control.borrow();
-            if control.seq == seq
+            control.seq == seq
                 && control.freeze_epoch == 0
                 && control.phase == "acting"
                 && !control.points.is_empty()
-            {
-                HUD_ARRIVAL_TIMEOUT
-            } else {
-                HUD_FREEZE_TIMEOUT
-            }
+        };
+        let limit = if arrival {
+            HUD_ARRIVAL_TIMEOUT
+        } else {
+            HUD_FREEZE_TIMEOUT
         };
         let mut frozen = self.hud_frozen.subscribe();
         tokio::select! {
             biased;
             _ = cancel.changed() => bail!("Cancelled"),
-            _ = tokio::time::timeout(limit,
-                frozen.wait_for(|&(e, s)| e >= freeze_epoch && s >= seq)) => Ok(()),
+            result = tokio::time::timeout(limit,
+                frozen.wait_for(|&(e, s)| e >= freeze_epoch && s >= seq)) => {
+                // Only a full arrival timeout clears reconnect grace; a slow 80 ms
+                // capture frame must not make the next pointer action skip waiting.
+                if arrival && result.is_err() {
+                    let mut until = self.hud_reconnect_until.lock().unwrap();
+                    if self.hud_watchers.load(Ordering::Relaxed) == 0 {
+                        *until = None;
+                    }
+                }
+                Ok(())
+            },
         }
     }
 
@@ -397,6 +430,7 @@ impl Engine {
             "Invalid command delay"
         );
         if let HudFrozen { epoch, seq } = command {
+            *self.hud_reconnect_until.lock().unwrap() = Some(Instant::now() + HUD_RECONNECT_GRACE);
             self.hud_frozen.send_modify(|cur| {
                 if (epoch, seq) > *cur {
                     *cur = (epoch, seq);
@@ -406,14 +440,19 @@ impl Engine {
         }
         if let WatchControlJson { after_seq } = command {
             self.hud_watchers.fetch_add(1, Ordering::Relaxed);
-            let _watcher = HudWatcher(&self.hud_watchers);
+            let mut watcher = HudWatcher {
+                engine: self,
+                completed: false,
+            };
             let mut rx = self.control.subscribe();
             let _ = tokio::time::timeout(
                 Duration::from_secs(8),
                 rx.wait_for(|s| Some(s.seq) != after_seq),
             )
             .await;
-            return Ok(serde_json::to_string(&*rx.borrow())?);
+            let reply = serde_json::to_string(&*rx.borrow())?;
+            watcher.completed = true;
+            return Ok(reply);
         }
         if let WatchControl { after } = command {
             let mut control = self.control.subscribe();
@@ -976,7 +1015,6 @@ mod tests;
 mod hud_tests {
     use super::*;
     use futures_util::FutureExt;
-    use std::time::Instant;
 
     fn setup() -> Result<(tempfile::TempDir, Engine)> {
         let dir = tempfile::tempdir()?;
@@ -1114,9 +1152,131 @@ mod hud_tests {
         Ok(())
     }
 
+    fn complete_poll(engine: &Engine, phase: &str) -> Result<()> {
+        let poll = watch(engine);
+        engine.control.send_modify(|s| {
+            s.seq += 1;
+            s.phase = phase.into();
+        });
+        let state: ControlState = serde_json::from_str(&poll.now_or_never().unwrap()?)?;
+        assert_eq!(state.phase, phase);
+        assert_eq!(engine.hud_watchers.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arrival_waits_between_control_polls_before_rechecking() -> Result<()> {
+        for phase in ["observing", "thinking"] {
+            let (_dir, engine) = setup()?;
+            complete_poll(&engine, phase)?;
+            let checked = std::cell::Cell::new(false);
+            let mut pending = Box::pin(engine.wait_for_pointer_arrival(
+                0,
+                || pointer(&engine, "Click"),
+                || async {
+                    checked.set(true);
+                    Ok(true)
+                },
+            ));
+            assert!(pending.as_mut().now_or_never().is_none());
+            assert!(!checked.get());
+            let seq = engine.control.borrow().seq;
+            engine
+                .handle(Command::HudFrozen { epoch: seq, seq })
+                .await?;
+            assert!(pending.now_or_never().unwrap()?);
+            assert!(checked.get());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_freeze_timeout_preserves_reconnect_grace_for_next_arrival() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        complete_poll(&engine, "thinking")?;
+        engine.freeze_hud_for_capture(0, 1).await?;
+        assert!(engine.hud_connected());
+        let mut pending = Box::pin(engine.wait_for_pointer_arrival(
+            0,
+            || pointer(&engine, "Click"),
+            || async { Ok(true) },
+        ));
+        assert!(pending.as_mut().now_or_never().is_none());
+        let seq = engine.control.borrow().seq;
+        engine
+            .handle(Command::HudFrozen { epoch: seq, seq })
+            .await?;
+        assert!(pending.now_or_never().unwrap()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn killed_hud_after_reply_only_delays_one_arrival() -> Result<()> {
+        let (_dir, engine) = setup()?;
+        complete_poll(&engine, "thinking")?;
+        let arrival = || {
+            engine.wait_for_pointer_arrival(0, || pointer(&engine, "Click"), || async { Ok(true) })
+        };
+        let start = Instant::now();
+        assert!(
+            tokio::time::timeout(HUD_ARRIVAL_TIMEOUT + Duration::from_millis(250), arrival())
+                .await??
+        );
+        assert!(start.elapsed() >= HUD_ARRIVAL_TIMEOUT);
+        assert!(!engine.hud_connected());
+        assert!(arrival().now_or_never().unwrap()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_tools_read_scene_after_pointer_arrival_or_immediately_for_text() -> Result<()> {
+        use crate::live::LiveToolCall;
+        let (_dir, engine) = setup()?;
+        let _watcher = watch(&engine);
+        let mut call = LiveToolCall {
+            id: "1".into(),
+            name: "click".into(),
+            step_command: "click 123 456".into(),
+        };
+        let reads = std::cell::Cell::new(0);
+        let read = || async {
+            reads.set(reads.get() + 1);
+            Ok(())
+        };
+        let mut pending = Box::pin(engine.prepare_live_tool(0, 1, &call, read()));
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_eq!(reads.get(), 0);
+        let state = engine.control.borrow().clone();
+        assert_eq!((state.phase.as_str(), state.step), ("acting", 1));
+        assert_eq!(state.action, "Click");
+        assert_eq!(state.points, [[123, 456]]);
+        engine
+            .handle(Command::HudFrozen {
+                epoch: state.seq,
+                seq: state.seq,
+            })
+            .await?;
+        pending.now_or_never().unwrap()?;
+        assert_eq!(reads.get(), 1);
+        call.step_command = "type hello".into();
+        engine
+            .prepare_live_tool(0, 2, &call, read())
+            .now_or_never()
+            .unwrap()?;
+        assert_eq!(reads.get(), 2);
+        let state = engine.control.borrow();
+        assert_eq!(state.action, "Type");
+        assert!(state.points.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn headless_pointer_arrival_rechecks_without_yielding() -> Result<()> {
         let (_dir, engine) = setup()?;
+        engine
+            .handle(Command::HudFrozen { epoch: 3, seq: 3 })
+            .await?;
+        assert!(engine.hud_connected());
         drop(watch(&engine));
         pointer(&engine, "Click");
         assert!(
@@ -1141,7 +1301,10 @@ mod hud_tests {
             if killed {
                 drop(watcher.take());
             }
-            assert!(tokio::time::timeout(Duration::from_secs(1), pending).await??);
+            assert!(
+                tokio::time::timeout(HUD_ARRIVAL_TIMEOUT + Duration::from_millis(250), pending)
+                    .await??
+            );
             drop(watcher);
             assert!(start.elapsed() >= HUD_ARRIVAL_TIMEOUT);
         }
@@ -1151,9 +1314,14 @@ mod hud_tests {
     #[tokio::test]
     async fn stop_during_arrival_prevents_input_even_when_ack_is_ready() -> Result<()> {
         use std::cell::Cell;
-        for acknowledge in [false, true] {
+        for (gap, acknowledge) in [(false, false), (false, true), (true, false), (true, true)] {
             let (_dir, engine) = setup()?;
-            let _watcher = watch(&engine);
+            let _watcher = if gap {
+                complete_poll(&engine, "observing")?;
+                None
+            } else {
+                Some(watch(&engine))
+            };
             pointer(&engine, "Click");
             let seq = engine.control.borrow().seq;
             let inputs = Cell::new(0);

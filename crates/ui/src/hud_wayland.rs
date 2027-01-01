@@ -443,6 +443,31 @@ impl Window {
         }
     }
 
+    fn pending_frame(&self) -> Option<(u64, u64)> {
+        self.hud
+            .frame_requested()
+            .filter(|&key| self.synced != Some(key))
+    }
+
+    fn tick(&mut self, dt: f32, timer: bool) {
+        let (animated, menu, heard) = (
+            self.hud.needs_redraw(),
+            self.hud.menu_open(),
+            self.hud.heard().is_some(),
+        );
+        self.hud.tick(dt);
+        self.dirty |= timer
+            || self.pending_frame().is_some()
+            || (animated && !self.hud.needs_redraw())
+            || menu != self.hud.menu_open()
+            || heard != self.hud.heard().is_some();
+    }
+
+    fn set_regions(&mut self, regions: InputRegions) {
+        self.regions = Some(regions);
+        self.hud.stop_hover = self.over(|r| r.stop);
+    }
+
     fn delay(&self) -> Option<Duration> {
         if !self.configured || self.dirty {
             // Await configure or wl_buffer.release before drawing again.
@@ -573,6 +598,9 @@ impl Surface {
             "HUD renderer returned invalid frame"
         );
         slot.file.write_all_at(&pixels, 0)?;
+        self.surface.set_buffer_scale(win.scale);
+        self.surface.attach(Some(&slot.buffer), 0, 0);
+        slot.busy = true;
         if win.regions != Some(regions) {
             let region = self.compositor.create_region(qh, ());
             for hit in [regions.stop, regions.grip].into_iter().flatten() {
@@ -587,18 +615,13 @@ impl Surface {
             }
             self.surface.set_input_region(Some(&region));
             region.destroy();
-            win.regions = Some(regions);
+            win.set_regions(regions);
         }
-        self.surface.set_buffer_scale(win.scale);
-        self.surface.attach(Some(&slot.buffer), 0, 0);
         self.surface.damage(0, 0, w / win.scale, h / win.scale);
         self.surface.commit();
-        slot.busy = true;
         win.dirty = false;
-        if let Some(key) = win.hud.frame_requested()
-            && win.synced != Some(key)
-        {
-            // Asynchronous roundtrip ordered after the capture or transcript commit.
+        if let Some(key) = win.pending_frame() {
+            // Asynchronous roundtrip ordered after the frame and input region commit.
             conn.display().sync(qh, key);
             win.synced = Some(key);
         }
@@ -722,17 +745,8 @@ async fn display(renderer: HudCompositor, gnome: bool) -> Result<()> {
             _ = sleep(delay.unwrap_or_default().saturating_sub(last.elapsed())), if delay.is_some() => timer = true,
         }
         let now = Instant::now();
-        let (animated, menu, heard) = (
-            win.hud.needs_redraw(),
-            win.hud.menu_open(),
-            win.hud.heard().is_some(),
-        );
-        win.hud.tick((now - last).as_secs_f32());
+        win.tick((now - last).as_secs_f32(), timer);
         last = now;
-        win.dirty |= timer
-            || (animated && !win.hud.needs_redraw())
-            || menu != win.hud.menu_open()
-            || heard != win.hud.heard().is_some();
         if let Some(event) = update {
             win.update(event, &dir)
         }
@@ -998,6 +1012,49 @@ mod tests {
         assert!(Instance::acquire(&dir)?.is_some());
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn non_timer_arrival_moves_stop_away_from_stationary_cursor() {
+        let mut win = Window::new(false);
+        win.resize(1366, 768);
+        win.hud.reduced_motion = false;
+        win.hud.settle([363. * 1000. / 1366., 284. * 1000. / 768.]);
+        win.hud.update(ControlState {
+            phase: "thinking".into(),
+            active: true,
+            ..ControlState::idle(1)
+        });
+        win.set_regions(win.hud.input_regions(win.hud.pill(160.)));
+        win.motion(Some([489., 229.]));
+        assert!(win.over(|r| r.stop) && win.hud.stop_hover);
+        win.hud.update(ControlState {
+            phase: "acting".into(),
+            active: true,
+            action: "Click".into(),
+            points: vec![[358, 298]],
+            ..ControlState::idle(2)
+        });
+        win.dirty = false;
+        assert_eq!(win.pending_frame(), None);
+        for _ in 0..70 {
+            win.tick(0.01, false);
+            if win.pending_frame().is_some() {
+                break;
+            }
+            assert!(!win.dirty);
+        }
+        assert_eq!(win.pending_frame(), Some((2, 2)));
+        assert!(win.dirty && win.hud.needs_redraw());
+        win.set_regions(win.hud.input_regions(win.hud.pill(160.)));
+        assert!(!win.over(|r| r.stop) && !win.hud.stop_hover);
+        let stop = win.regions.unwrap().stop.unwrap().0;
+        win.motion(Some([stop.x + 18., stop.y + 18.]));
+        assert!(win.over(|r| r.stop) && win.hud.stop_hover);
+        win.synced = Some((2, 2));
+        win.dirty = false;
+        win.tick(0., false);
+        assert!(!win.dirty);
     }
 
     #[test]

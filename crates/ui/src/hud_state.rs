@@ -23,6 +23,10 @@ impl HitRect {
             && self.y + self.height > other.y
     }
 
+    fn contains(self, [x, y]: Point) -> bool {
+        (self.x..=self.x + self.width).contains(&x) && (self.y..=self.y + self.height).contains(&y)
+    }
+
     fn padded(self, gap: f32) -> Self {
         Self {
             x: self.x - gap,
@@ -734,8 +738,7 @@ impl HudState {
             + (pill.x + pill.width - (self.width - 6.)).max(0.)
             + (8. - pill.y).max(0.)
             + (pill.y + pill.height - (self.height - 8.)).max(0.);
-        let covers_target = (pill.x - 4. ..=pill.x + pill.width + 4.).contains(&target_px[0])
-            && (pill.y - 4. ..=pill.y + pill.height + 4.).contains(&target_px[1]);
+        let covers_target = pill.padded(4.).contains(target_px);
         let overlaps_body = pill.x < body_right
             && pill.x + pill.width > body_left
             && pill.y < body_bottom
@@ -751,7 +754,15 @@ impl HudState {
         let overflow = |side: Side| {
             self.side_overflow(side, target_px) + end_px.map_or(0., |p| self.side_overflow(side, p))
         };
-        if self.position != self.rest && overflow(self.side) == 0. {
+        // Prefer clearance at both ends of a drag without sacrificing screen fit.
+        let crosses_endpoint = |side: Side| {
+            end_px.is_some_and(|end| {
+                let pill = |at| self.pill_for(at, side.tip(), 160.).padded(4.);
+                pill(target_px).contains(end) || pill(end).contains(target_px)
+            })
+        };
+        let fits = |side| overflow(side) == 0. && !crosses_endpoint(side);
+        if self.position != self.rest && fits(self.side) {
             return self.side;
         }
         const ORDER: [Side; 4] = [
@@ -760,12 +771,16 @@ impl HudState {
             Side::TopRight,
             Side::TopLeft,
         ];
-        if let Some(&side) = ORDER.iter().find(|&&s| overflow(s) == 0.) {
+        if let Some(&side) = ORDER.iter().find(|&&s| fits(s)) {
             return side;
         }
         ORDER
             .into_iter()
-            .min_by(|&a, &b| overflow(a).total_cmp(&overflow(b)))
+            .min_by(|&a, &b| {
+                overflow(a)
+                    .total_cmp(&overflow(b))
+                    .then_with(|| crosses_endpoint(a).cmp(&crosses_endpoint(b)))
+            })
             .unwrap_or(Side::BottomRight)
     }
     fn fly(&mut self, target: Point, end: Option<Point>, press: bool, to_side: Side) {
@@ -1086,6 +1101,15 @@ impl HudState {
         }
     }
     fn pill_for(&self, [x, y]: Point, [u, v]: Point, label_width: f32) -> HitRect {
+        self.pill_for_avoiding([x, y], [u, v], label_width, &[])
+    }
+    fn pill_for_avoiding(
+        &self,
+        [x, y]: Point,
+        [u, v]: Point,
+        label_width: f32,
+        avoid: &[Point],
+    ) -> HitRect {
         let width = (label_width
             + if self.busy() { 72. } else { 32. }
             + if self.recording() { 37. } else { 0. })
@@ -1096,19 +1120,114 @@ impl HudState {
         let center_x = box_x + SIZE * 0.5;
         let above_y = box_y - 58.;
         let below_y = box_y + SIZE + 6.;
+        let clamped_x = (center_x - width / 2.)
+            .min(self.width - width - 6.)
+            .max(6.)
+            .round();
         let pill_y = if above_y >= 8. { above_y } else { below_y };
-        HitRect {
-            x: (center_x - width / 2.)
-                .min(self.width - width - 6.)
-                .max(6.)
-                .round(),
+        let default = HitRect {
+            x: clamped_x,
             y: pill_y.min(self.height - 54.).max(8.).round(),
             width,
             height: 46.,
+        };
+        if avoid.is_empty() || !avoid.iter().any(|&p| default.padded(4.).contains(p)) {
+            return default;
         }
+        let sprite = HitRect {
+            x: box_x,
+            y: box_y,
+            width: SIZE,
+            height: SIZE,
+        };
+        let side_y = (box_y + (SIZE - 46.) / 2.)
+            .min(self.height - 54.)
+            .max(8.)
+            .round();
+        let fits_screen = |r: HitRect| {
+            r.x >= 6.
+                && r.x + r.width <= self.width - 6.
+                && r.y >= 8.
+                && r.y + r.height <= self.height - 8.
+        };
+        let clears_points = |r: HitRect| !avoid.iter().any(|&p| r.padded(4.).contains(p));
+        let (min_avoid_y, max_avoid_y) = avoid
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &[_, py]| {
+                (lo.min(py), hi.max(py))
+            });
+        let candidates = [
+            HitRect {
+                x: clamped_x,
+                y: above_y.round(),
+                width,
+                height: 46.,
+            },
+            HitRect {
+                x: clamped_x,
+                y: below_y.round(),
+                width,
+                height: 46.,
+            },
+            HitRect {
+                x: (box_x - width - 6.).round(),
+                y: side_y,
+                width,
+                height: 46.,
+            },
+            HitRect {
+                x: (box_x + SIZE + 6.).round(),
+                y: side_y,
+                width,
+                height: 46.,
+            },
+            HitRect {
+                x: clamped_x,
+                y: (max_avoid_y + 5.).ceil(),
+                width,
+                height: 46.,
+            },
+            HitRect {
+                x: clamped_x,
+                y: (min_avoid_y - 51.).floor(),
+                width,
+                height: 46.,
+            },
+            HitRect {
+                x: clamped_x,
+                y: 8.,
+                width,
+                height: 46.,
+            },
+            HitRect {
+                x: clamped_x,
+                y: (self.height - 54.).floor(),
+                width,
+                height: 46.,
+            },
+        ];
+        candidates
+            .into_iter()
+            .find(|&r| fits_screen(r) && !r.overlaps(sprite) && clears_points(r))
+            .or_else(|| {
+                candidates
+                    .into_iter()
+                    .find(|&r| fits_screen(r) && clears_points(r))
+            })
+            .unwrap_or(default)
     }
     pub fn pill(&self, label_width: f32) -> HitRect {
-        self.pill_for(self.tip(), self.tip_uv(), label_width)
+        let mut avoid = [[0.; 2]; 2];
+        let count = if self.control.phase == "acting" && self.action() != "Mascot" {
+            let n = self.control.points.len().min(avoid.len());
+            for (slot, point) in avoid.iter_mut().zip(&self.control.points) {
+                *slot = self.pixels(point.map(|v| v as f32));
+            }
+            n
+        } else {
+            0
+        };
+        self.pill_for_avoiding(self.tip(), self.tip_uv(), label_width, &avoid[..count])
     }
     pub fn input_regions(&self, pill: HitRect) -> InputRegions {
         let sprite = self.sprite();
@@ -1508,6 +1627,178 @@ mod tests {
             h.settle([500., 500.]);
             assert_eq!(h.tip(), [500., 500.]);
             assert!(h.flight.is_none());
+        }
+    }
+
+    fn visible_stop(h: &HudState, pill: HitRect) -> HitRegion {
+        let stop = h
+            .input_regions(pill)
+            .stop
+            .expect("Stop must remain clickable");
+        let r = stop.0;
+        assert!(r.x >= 0. && r.x + r.width <= h.width);
+        assert!(r.y >= 0. && r.y + r.height <= h.height);
+        stop
+    }
+
+    #[test]
+    fn pointer_arrival_clears_the_previous_stop_center() {
+        for reduced in [false, true] {
+            for action in [
+                "Click",
+                "Double-click",
+                "Right-click",
+                "Middle-click",
+                "Drag",
+                "Scroll",
+            ] {
+                let mut h = HudState::new(1366, 768);
+                h.gnome = false;
+                h.reduced_motion = reduced;
+                h.settle(h.normalized([363., 284.]));
+                h.update(event(1, "thinking", ""));
+                let stop = visible_stop(&h, h.pill(160.));
+                assert_eq!([stop.0.x + 18., stop.0.y + 18.], [489., 229.]);
+                // Protocol points are rounded to thousandths of the output.
+                let target = h.normalized([489., 229.]).map(|v| v.round() as u32);
+                let [tx, ty] = h.pixels(target.map(|v| v as f32));
+                assert!(stop.contains(tx, ty));
+                let mut points = vec![target];
+                if action == "Drag" {
+                    points.push([600, 500]);
+                }
+                h.update(ControlState {
+                    points,
+                    ..event(2, "acting", action)
+                });
+                if !reduced {
+                    let half = h.flight.unwrap().duration / 2.;
+                    h.tick(half);
+                    assert_eq!(h.frame_requested(), None);
+                    visible_stop(&h, h.pill(160.));
+                    h.tick(half);
+                }
+                assert_eq!(h.frame_requested(), Some((2, 2)));
+                let pill = h.pill(160.);
+                let stop = visible_stop(&h, pill);
+                for [x, y] in [[tx, ty], [489., 229.]] {
+                    assert!(!stop.contains(x, y) && !pill.contains([x, y]), "{action}");
+                }
+                h.update(event(3, "observing", ""));
+                visible_stop(&h, h.pill(160.));
+            }
+        }
+    }
+
+    #[test]
+    fn drag_pill_clears_both_endpoints_and_stop_stays_on_screen() {
+        for (start, end) in [
+            ([500, 300], [500, 240]),
+            ([500, 240], [500, 300]),
+            ([500, 0], [700, 0]),
+            ([500, 1000], [700, 1000]),
+            ([0, 500], [0, 440]),
+            ([1000, 500], [1000, 440]),
+        ] {
+            let mut h = hud();
+            h.update(ControlState {
+                points: vec![start, end],
+                ..event(1, "acting", "Drag")
+            });
+            h.tick(h.flight.unwrap().duration);
+            let start = start.map(|v| v as f32);
+            let end = end.map(|v| v as f32);
+            assert_eq!(h.tip(), start);
+            for at in [start, end] {
+                let pill = h.pill_for(at, h.side.tip(), 160.);
+                let stop = visible_stop(&h, pill);
+                assert!(pill.x >= 0. && pill.x + pill.width <= h.width);
+                assert!(pill.y >= 0. && pill.y + pill.height <= h.height);
+                for point in [start, end] {
+                    assert!(!pill.padded(4.).contains(point), "{at:?} {point:?}");
+                    assert!(!stop.contains(point[0], point[1]));
+                }
+                if start[0] == 500. && end[0] == 500. {
+                    assert_eq!(h.side, Side::TopRight);
+                    assert_eq!(h.side_overflow(h.side, at), 0.);
+                    let [u, v] = h.side.tip();
+                    let [left, top, right, bottom] = h.side.bounds();
+                    let body = HitRect {
+                        x: at[0] + (left - u) * SIZE,
+                        y: at[1] + (top - v) * SIZE,
+                        width: (right - left) * SIZE,
+                        height: (bottom - top) * SIZE,
+                    };
+                    // The pointing fingertip touches the silhouette boundary.
+                    for point in [start, end] {
+                        assert!(!body.padded(-0.01).contains(point));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_drag_keeps_stop_clear_of_both_endpoints_throughout_delayed_dispatch() {
+        for (width, height, cases) in [
+            (
+                1000,
+                1000,
+                vec![
+                    ([970, 100], [970, 155]),
+                    ([30, 100], [30, 155]),
+                    ([970, 900], [970, 845]),
+                    ([970, 40], [970, 150]),
+                    ([500, 300], [500, 240]),
+                ],
+            ),
+            (
+                240,
+                1000,
+                vec![([875, 150], [875, 40]), ([875, 850], [875, 960])],
+            ),
+        ] {
+            for reduced in [false, true] {
+                for &(start, end) in &cases {
+                    let mut h = HudState::new(width, height);
+                    h.reduced_motion = reduced;
+                    h.gnome = false;
+                    h.update(ControlState::idle(0));
+                    h.update(ControlState {
+                        points: vec![start, end],
+                        ..event(1, "acting", "Drag")
+                    });
+                    if let Some(f) = h.flight {
+                        h.tick(f.duration);
+                    }
+                    assert_eq!(h.frame_requested(), Some((1, 1)));
+                    let start_px = h.pixels(start.map(|v| v as f32));
+                    let end_px = h.pixels(end.map(|v| v as f32));
+                    // Check arrival, every frame of the 130 ms drag animation, and post-drag
+                    // (e.g. when scene recheck or pointer open finishes after the HUD animation).
+                    for step in 0..=20 {
+                        if step > 0 {
+                            h.tick(0.010);
+                        }
+                        for label_w in [55., 115., 160.] {
+                            let pill = h.pill(label_w);
+                            let stop = visible_stop(&h, pill);
+                            assert!(pill.x >= 0. && pill.x + pill.width <= h.width);
+                            assert!(pill.y >= 0. && pill.y + pill.height <= h.height);
+                            for point in [start_px, end_px] {
+                                assert!(
+                                    !pill.padded(4.).contains(point),
+                                    "{width}x{height} reduced={reduced} step={step} {start:?}->{end:?} pill={pill:?} point={point:?}"
+                                );
+                                assert!(
+                                    !stop.contains(point[0], point[1]),
+                                    "{width}x{height} reduced={reduced} step={step} {start:?}->{end:?} stop={stop:?} point={point:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
