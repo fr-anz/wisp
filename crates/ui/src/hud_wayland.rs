@@ -435,6 +435,9 @@ impl Window {
                 Ok(changed) => self.dirty |= changed && self.hud.shown(),
                 Err(e) => eprintln!("Wisp HUD color: {e}"),
             }
+            if let Err(e) = self.hud.reload_motion(dir) {
+                eprintln!("Wisp HUD movement setting: {e}");
+            }
             let before = self.hud.show_heard;
             if let Err(e) = self.hud.reload_show_heard(dir) {
                 eprintln!("Wisp HUD transcript setting: {e}");

@@ -150,6 +150,8 @@ struct Flight {
     target: Point,
     end: Option<Point>,
     duration: f32,
+    /// Jump between places instead of sliding.
+    instant: bool,
     /// Clock slope at departure. Shortening P1 while increasing this preserves velocity
     /// when a retarget close to an edge needs a tighter control polygon. Zero from rest.
     rate: f32,
@@ -182,6 +184,9 @@ impl Flight {
         self.press && (0. ..0.400).contains(&(self.elapsed - self.duration))
     }
     fn drag(self) -> f32 {
+        if self.instant {
+            return f32::from(self.elapsed - self.duration >= 0.030);
+        }
         ((self.elapsed - self.duration - 0.030) / 0.100).clamp(0., 1.)
     }
     fn strike(self) -> f32 {
@@ -217,6 +222,10 @@ pub struct HudState {
     pub listening: bool,
     pub gnome: bool,
     pub reduced_motion: bool,
+    /// Fly between places. Off jumps straight there; other gestures keep playing.
+    animate: bool,
+    /// Flight speed, where 1 is normal.
+    speed: f32,
     /// Repeat the idle gesture every few seconds. Off when each frame is drawn on the CPU.
     pub fidgets: bool,
     pub stop_hover: bool,
@@ -266,6 +275,8 @@ impl HudState {
             listening: false,
             gnome: env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.contains("GNOME")),
             reduced_motion: env::var("WISP_REDUCED_MOTION").as_deref() == Ok("1"),
+            animate: true,
+            speed: 1.,
             fidgets: true,
             stop_hover: false,
             show_heard: false,
@@ -314,6 +325,18 @@ impl HudState {
         let changed = self.avatar.color != [r, g, b];
         self.avatar.color = [r, g, b];
         Ok(changed)
+    }
+    /// Applies from the next flight. Invalid settings fall back to the defaults.
+    pub fn reload_motion(&mut self, config_dir: &Path) -> anyhow::Result<()> {
+        use crate::app_backend::{Toggle, read_mascot_speed, read_toggle};
+        let animate = read_toggle(config_dir, Toggle::AnimateMascot);
+        let speed = read_mascot_speed(config_dir);
+        self.animate = *animate.as_ref().unwrap_or(&true);
+        self.speed = *speed.as_ref().unwrap_or(&100) as f32 / 100.;
+        animate.and(speed).map(|_| ())
+    }
+    fn jumps(&self) -> bool {
+        self.reduced_motion || !self.animate
     }
     /// Invalid settings fail closed, including when replacing a previously valid file.
     pub fn reload_show_heard(&mut self, config_dir: &Path) -> anyhow::Result<()> {
@@ -595,6 +618,7 @@ impl HudState {
         let (t, speed) = f.timing();
         let mut velocity = tangent(f.path, t).map(|v| v * speed);
         if let Some(end) = f.end
+            && !f.instant
             && (0.030..0.130).contains(&(f.elapsed - f.duration))
         {
             for (i, value) in velocity.iter_mut().enumerate() {
@@ -799,19 +823,19 @@ impl HudState {
                     )
                 });
         let distance = self.pixels([target[0] - start[0], target[1] - start[1]]);
-        let duration = if self.reduced_motion
+        let duration = if self.jumps()
             || distance[0].hypot(distance[1]) < 0.5
                 && self.pixels(velocity)[0].hypot(self.pixels(velocity)[1]) < 1.
                 && from_tip == to_tip
         {
             0.
         } else {
-            // 160 ms minimum, saturating at 700 ms by 80% of the screen diagonal.
-            0.160
-                + 0.540
-                    * (distance[0].hypot(distance[1]) / (0.8 * self.width.hypot(self.height)))
-                        .min(1.)
-                        .sqrt()
+            // At normal speed, 160 ms minimum, saturating by 80% of the screen diagonal.
+            let longest = wisp_protocol::MASCOT_FLIGHT_MS as f32 / 1000.;
+            let share = (distance[0].hypot(distance[1]) / (0.8 * self.width.hypot(self.height)))
+                .min(1.)
+                .sqrt();
+            (0.160 + (longest - 0.160) * share) / self.speed
         };
         let to_bounds = to_side.bounds();
         let top_allow = if target == self.rest { 0. } else { 6.5 };
@@ -867,6 +891,7 @@ impl HudState {
             target,
             end,
             duration,
+            instant: self.jumps(),
             rate,
             press,
             twice: self.action() == "Double-click",
@@ -879,7 +904,7 @@ impl HudState {
         }
         self.position = end.unwrap_or(target);
         self.trail.clear();
-        if !self.reduced_motion && duration > 0. {
+        if !self.jumps() && duration > 0. {
             self.trail.push(self.tip())
         }
     }
@@ -1038,7 +1063,7 @@ impl HudState {
         if let Some(mut f) = self.flight {
             let previous = f.elapsed;
             f.elapsed += dt;
-            if f.gliding() && !self.reduced_motion {
+            if f.gliding() && !f.instant {
                 let last = (f.elapsed / 0.016) as usize;
                 for i in ((previous / 0.016) as usize + 1)..=last {
                     self.trail.push(self.location(Flight {
@@ -1603,6 +1628,71 @@ mod tests {
             assert!((sprite.x + SIZE * tip[0] - x).hypot(sprite.y + SIZE * tip[1] - y) < 1.);
             h.tick(0.401);
         }
+    }
+
+    #[test]
+    fn speed_scales_flights_and_animation_off_jumps_straight_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = |name: &str, value: &str| std::fs::write(dir.path().join(name), value).unwrap();
+        let click = |h: &mut HudState, seq| {
+            h.update(ControlState {
+                points: vec![[200, 300]],
+                ..event(seq, "acting", "Click")
+            });
+        };
+        let mut h = hud();
+        h.reduced_motion = false;
+        let home = h.tip();
+        h.reload_motion(dir.path()).unwrap();
+        click(&mut h, 1);
+        let normal = h.flight.unwrap().duration;
+        for (seq, percent) in [(2, 50), (3, 200)] {
+            h.settle(h.rest);
+            set("mascot-speed", &percent.to_string());
+            h.reload_motion(dir.path()).unwrap();
+            click(&mut h, seq);
+            let duration = h.flight.unwrap().duration;
+            assert!((duration - normal * 100. / percent as f32).abs() < 0.001);
+            assert_eq!(h.tip(), home);
+            h.tick(duration * 0.99);
+            assert!(h.frame_requested().is_none());
+            h.tick(duration * 0.02);
+            assert_eq!(h.frame_requested(), Some((seq, seq)));
+        }
+        // Off: at the target, and ready to act, in the very first frame.
+        h.settle(h.rest);
+        set("animate-mascot", "off");
+        h.reload_motion(dir.path()).unwrap();
+        click(&mut h, 4);
+        assert_eq!(h.tip(), h.pixels([200., 300.]));
+        assert_eq!(h.frame_requested(), Some((4, 4)));
+        assert!(h.trail.is_empty());
+        // A drag goes from one end to the other without passing between.
+        let (from, to) = ([200., 300.], [700., 600.]);
+        h.update(ControlState {
+            points: vec![[200, 300], [700, 600]],
+            ..event(5, "acting", "Drag")
+        });
+        for _ in 0..20 {
+            assert!([h.pixels(from), h.pixels(to)].contains(&h.tip()));
+            assert!(h.trail.is_empty());
+            h.tick(0.010);
+        }
+        assert_eq!(h.tip(), h.pixels(to));
+        h.update(ControlState::idle(6));
+        assert_eq!(h.tip(), home);
+        // Back on: the chosen speed is still there.
+        set("animate-mascot", "on");
+        h.reload_motion(dir.path()).unwrap();
+        click(&mut h, 7);
+        assert!((h.flight.unwrap().duration - normal / 2.).abs() < 0.001);
+        // Damaged files mean the defaults, not a frozen or runaway mascot.
+        set("mascot-speed", "0");
+        set("animate-mascot", "maybe");
+        assert!(h.reload_motion(dir.path()).is_err());
+        h.settle(h.rest);
+        click(&mut h, 8);
+        assert_eq!(h.flight.unwrap().duration, normal);
     }
 
     #[test]
