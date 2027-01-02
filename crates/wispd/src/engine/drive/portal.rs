@@ -814,7 +814,7 @@ sys.stdin.read(); print("done", file=log)
                 let failed = phase.wait_for(|p| matches!(p, Phase::Failed(_)));
                 drop(timeout(Duration::from_secs(5), failed).await.unwrap());
             }
-            let lease = Some(lease).filter(|_| !late);
+            let lease = (!late).then_some(lease);
             let loss = timeout(Duration::from_secs(5), waiting).await.unwrap();
             assert!(loss.reason.borrow().is_none());
             // The task is over, but the helper may still explain itself.
