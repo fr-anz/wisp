@@ -3,7 +3,7 @@ use crate::{
     eis_input::EisClient,
     frame_slot::{FrameSlot, QUIET_NS, monotonic_now_ns},
     pipewire_video::PipeWireVideoStream,
-    portal_dbus::{PortalError, PortalGrant, PortalSession, session_end},
+    portal_dbus::{PortalError, PortalGrant, PortalSession, session_end, until_closed},
 };
 use anyhow::Result;
 use serde::Deserialize;
@@ -101,8 +101,12 @@ const GRACE: Duration = Duration::from_millis(500);
 /// The desktop ends the session and removes its video and input at nearly the same time.
 /// When one of those fails first, give the session's own signal a moment to arrive,
 /// so a stop by the user is never reported as a broken stream.
-async fn closed_soon(mut closed: watch::Receiver<bool>) -> bool {
-    matches!(timeout(GRACE, closed.wait_for(|v| *v)).await, Ok(Ok(_)))
+async fn closed_soon(closed: watch::Receiver<bool>) -> Result<bool, PortalError> {
+    match timeout(GRACE, session_end(closed)).await {
+        Ok(PortalError::Closed) => Ok(true),
+        Ok(error) => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Let go of held input while finding out whether the session itself was closed.
@@ -114,7 +118,7 @@ async fn explain<R>(
 ) -> Option<bool> {
     tokio::select! {
         biased;
-        (_, closed) = async { tokio::join!(timeout(GRACE, release), closed_soon(closed)) } => Some(closed),
+        (_, closed) = async { tokio::join!(timeout(GRACE, release), closed_soon(closed)) } => Some(closed == Ok(true)),
         _ = eof => None,
     }
 }
@@ -142,36 +146,38 @@ async fn frames(slot: &FrameSlot) -> Result<()> {
     }
 }
 
-// Only the final grant can reach the frame pump or publish a Closed signal.
 async fn select_transport<S, E>(
     token: &str,
     limit: Duration,
     mut start: impl AsyncFnMut(&str) -> Result<(S, PortalGrant), PortalError>,
+    monitor: impl FnOnce(&S) -> watch::Receiver<bool>,
     connect: impl AsyncFnOnce(&S, &PortalGrant) -> Result<E, PortalError>,
-    revoked: impl AsyncFnOnce(&S) -> bool,
-    close: impl AsyncFnOnce(S),
+    close: impl AsyncFnOnce(&mut S) -> Result<(), PortalError>,
 ) -> Result<(S, PortalGrant, Option<E>), PortalError> {
-    let (session, grant) = start(token).await?;
-    match tokio::time::timeout(limit, connect(&session, &grant)).await {
-        Ok(Ok(client)) => Ok((session, grant, Some(client))),
-        Ok(Err(e @ (PortalError::Denied | PortalError::Closed))) => {
-            close(session).await;
-            Err(e)
-        }
-        _ => {
-            // Revoking the session also breaks its input. A replacement would
-            // silently bring back the sharing the user just stopped.
-            let revoked = revoked(&session).await;
-            close(session).await;
-            if revoked {
-                return Err(PortalError::Closed);
-            }
-            let token = grant.restore_token;
-            drop(grant.fd);
-            let (session, grant) = start(&token).await?;
-            Ok((session, grant, None))
-        }
+    let (mut session, grant) = start(token).await?;
+    let closed = monitor(&session);
+    match timeout(
+        limit,
+        until_closed(closed.clone(), connect(&session, &grant)),
+    )
+    .await
+    {
+        Ok(Ok(client)) => return Ok((session, grant, Some(client))),
+        Ok(Err(error @ (PortalError::Denied | PortalError::Closed))) => return Err(error),
+        _ => {}
     }
+
+    // A broken input connection can be recovered only if the original grant
+    // was neither revoked nor lost and the portal acknowledges closing it.
+    if closed_soon(closed.clone()).await? {
+        return Err(PortalError::Closed);
+    }
+    until_closed(closed, close(&mut session)).await?;
+    drop(session);
+    let token = grant.restore_token;
+    drop(grant.fd);
+    let (session, grant) = start(&token).await?;
+    Ok((session, grant, None))
 }
 
 async fn start(
@@ -186,21 +192,14 @@ async fn start(
             })
             .await
         },
+        PortalSession::closed,
         async |session, grant| {
-            tokio::select! {
-                biased;
-                end=session_end(session.closed())=>Err(end),
-                result=async {
-                    let fd=session.connect_to_eis().await?;
-                    // A disconnected EIS socket can be replaced. Revocation
-                    // of the portal session itself must end the worker.
-                    EisClient::connect(fd,grant.stream.width,grant.stream.height).await
-                        .map_err(|_|PortalError::DevicesMissing)
-                }=>result,
-            }
+            let fd = session.connect_to_eis().await?;
+            EisClient::connect(fd, grant.stream.width, grant.stream.height)
+                .await
+                .map_err(|_| PortalError::DevicesMissing)
         },
-        async |session| closed_soon(session.closed()).await,
-        PortalSession::close,
+        PortalSession::request_close,
     )
     .await
 }
@@ -410,13 +409,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             tx.send_replace(true);
         });
-        assert!(noticed);
+        assert_eq!(noticed, Ok(true));
 
         let (_open, closed) = watch::channel(false);
-        assert!(!closed_soon(closed).await);
+        assert_eq!(closed_soon(closed).await, Ok(false));
         let (tx, closed) = watch::channel(false);
         drop(tx);
-        assert!(!closed_soon(closed).await);
+        assert!(matches!(
+            closed_soon(closed).await,
+            Err(PortalError::Unavailable(_))
+        ));
     }
 
     #[tokio::test]
@@ -471,42 +473,38 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn only_eis_failure_replaces_the_grant() {
-        use crate::portal_dbus::PortalStreamInfo;
-        use std::cell::RefCell;
-        for (attempt, revoked) in [
-            (Ok(()), false),
-            (Err(PortalError::Unavailable("unsupported".into())), false),
-            (Err(PortalError::DevicesMissing), false),
-            (Err(PortalError::Timeout), false),
-            (Err(PortalError::Closed), false),
-            (Err(PortalError::Denied), false),
-            // The session's own signal arrives after its input already broke.
-            (Err(PortalError::Unavailable("unsupported".into())), true),
-            (Err(PortalError::DevicesMissing), true),
-            (Err(PortalError::Timeout), true),
-        ] {
-            let (tx, closed) = watch::channel(false);
-            let expected = match attempt {
-                _ if revoked => Err(PortalError::Closed),
-                Ok(()) => Ok((1, true)),
-                Err(PortalError::Closed) => Err(PortalError::Closed),
-                Err(PortalError::Denied) => Err(PortalError::Denied),
-                _ => Ok((2, false)),
-            };
-            let log = RefCell::new(Vec::new());
-            let result = select_transport(
+    struct TransportCase {
+        calls: std::cell::RefCell<Vec<String>>,
+        sender: std::cell::RefCell<Option<watch::Sender<bool>>>,
+        closed: watch::Receiver<bool>,
+    }
+
+    impl TransportCase {
+        fn new() -> Self {
+            let (sender, closed) = watch::channel(false);
+            Self {
+                calls: Default::default(),
+                sender: Some(sender).into(),
+                closed,
+            }
+        }
+
+        async fn run(
+            &self,
+            connect: impl Future<Output = Result<(), PortalError>>,
+            close: impl Future<Output = Result<(), PortalError>>,
+        ) -> Result<(u32, String, bool), PortalError> {
+            select_transport(
                 "original",
-                Duration::ZERO,
+                Duration::from_millis(25),
                 async |token| {
-                    log.borrow_mut().push(format!("start {token}"));
+                    self.calls.borrow_mut().push(token.to_owned());
                     let id = if token == "original" { 1 } else { 2 };
                     Ok((
                         id,
                         PortalGrant {
                             devices: 3,
-                            stream: PortalStreamInfo {
+                            stream: crate::portal_dbus::PortalStreamInfo {
                                 node_id: id,
                                 pipewire_serial: None,
                                 width: 100,
@@ -518,48 +516,152 @@ mod tests {
                         },
                     ))
                 },
-                async |session, _| {
-                    log.borrow_mut().push(format!("connect {session}"));
-                    if attempt == Err(PortalError::Timeout) {
-                        std::future::pending().await
-                    } else {
-                        attempt
-                    }
-                },
+                |_| self.closed.clone(),
+                async |_, _| connect.await,
                 async |_| {
-                    let (late, ()) = tokio::join!(closed_soon(closed), async {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        tx.send_replace(revoked);
-                    });
-                    late
+                    self.calls.borrow_mut().push("close".into());
+                    close.await
                 },
-                async |session| log.borrow_mut().push(format!("close {session}")),
             )
-            .await;
+            .await
+            .map(|(id, grant, eis)| (id, grant.restore_token, eis.is_some()))
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_requires_a_successful_close_and_uses_the_rotated_token() {
+        let eis = TransportCase::new();
+        assert_eq!(
+            eis.run(std::future::ready(Ok(())), std::future::pending())
+                .await,
+            Ok((1, "rotated1".into(), true))
+        );
+        assert_eq!(*eis.calls.borrow(), ["original"]);
+
+        let fallback = TransportCase::new();
+        assert_eq!(
+            fallback
+                .run(std::future::pending(), std::future::ready(Ok(())))
+                .await,
+            Ok((2, "rotated2".into(), false))
+        );
+        assert_eq!(*fallback.calls.borrow(), ["original", "close", "rotated1"]);
+
+        for error in [
+            PortalError::Timeout,
+            PortalError::Unavailable("session removed".into()),
+        ] {
+            let failed = TransportCase::new();
+            let expected = error.to_string();
             assert_eq!(
-                result
-                    .as_ref()
-                    .map(|(id, _, client)| (*id, client.is_some())),
-                expected.as_ref().copied()
+                failed
+                    .run(
+                        std::future::ready(Err(PortalError::DevicesMissing)),
+                        std::future::ready(Err(error))
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
             );
-            match result {
-                Ok((1, grant, Some(()))) => {
-                    assert_eq!(grant.restore_token, "rotated1");
-                    assert_eq!(*log.borrow(), ["start original", "connect 1"]);
+            assert_eq!(*failed.calls.borrow(), ["original", "close"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_the_monitor_during_handshake_or_grace_never_reopens_sharing() {
+        for handshake in [true, false] {
+            let case = TransportCase::new();
+            let (entered, failing) = oneshot::channel();
+            let (result, ()) = tokio::join!(
+                timeout(
+                    Duration::from_secs(2),
+                    case.run(
+                        async {
+                            entered.send(()).unwrap();
+                            if handshake {
+                                std::future::pending().await
+                            } else {
+                                Err(PortalError::DevicesMissing)
+                            }
+                        },
+                        std::future::pending()
+                    )
+                ),
+                async {
+                    failing.await.unwrap();
+                    case.sender.borrow_mut().take();
                 }
-                Ok((2, grant, None)) => {
-                    assert_eq!(grant.stream.node_id, 2);
-                    assert_eq!(grant.restore_token, "rotated2");
-                    assert_eq!(
-                        *log.borrow(),
-                        ["start original", "connect 1", "close 1", "start rotated1"]
-                    );
+            );
+            assert!(matches!(result.unwrap(), Err(PortalError::Unavailable(_))));
+            assert_eq!(*case.calls.borrow(), ["original"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_revocation_is_reported_without_waiting_for_close() {
+        for handshake in [true, false] {
+            let case = TransportCase::new();
+            let (entered, failing) = oneshot::channel();
+            let (result, ()) = tokio::join!(
+                timeout(
+                    GRACE,
+                    case.run(
+                        async {
+                            entered.send(()).unwrap();
+                            if handshake {
+                                std::future::pending().await
+                            } else {
+                                Err(PortalError::DevicesMissing)
+                            }
+                        },
+                        std::future::pending()
+                    )
+                ),
+                async {
+                    failing.await.unwrap();
+                    case.sender.borrow().as_ref().unwrap().send_replace(true);
                 }
-                Err(PortalError::Closed | PortalError::Denied) => {
-                    assert_eq!(*log.borrow(), ["start original", "connect 1", "close 1"])
+            );
+            assert_eq!(result.unwrap(), Err(PortalError::Closed));
+            assert_eq!(*case.calls.borrow(), ["original"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_or_monitor_loss_during_close_prevents_replacement() {
+        for revoked in [true, false] {
+            let case = TransportCase::new();
+            let (started, closing) = oneshot::channel();
+            let (result, ()) = tokio::join!(
+                timeout(
+                    Duration::from_secs(2),
+                    case.run(
+                        std::future::ready(Err(PortalError::DevicesMissing)),
+                        async {
+                            started.send(()).unwrap();
+                            std::future::pending().await
+                        }
+                    )
+                ),
+                async {
+                    timeout(Duration::from_secs(2), closing)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let sender = case.sender.borrow_mut().take().unwrap();
+                    if revoked {
+                        sender.send_replace(true);
+                    }
                 }
-                _ => panic!("unexpected transport selection"),
+            );
+            let result = result.unwrap();
+            if revoked {
+                assert_eq!(result, Err(PortalError::Closed));
+            } else {
+                assert!(matches!(result, Err(PortalError::Unavailable(_))));
             }
+            assert_eq!(*case.calls.borrow(), ["original", "close"]);
         }
     }
     #[test]

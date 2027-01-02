@@ -421,28 +421,40 @@ struct SessionHandle {
     monitor: tokio::task::JoinHandle<()>,
     closed: watch::Receiver<bool>,
 }
-async fn close_proxy(proxy: Proxy<'static>) {
-    let _ = timeout(Duration::from_secs(1), proxy.call::<_, _, ()>("Close", &())).await;
+async fn close_proxy(proxy: Proxy<'static>) -> Result<()> {
+    bounded(Duration::from_secs(1), async {
+        Ok(proxy.call("Close", &()).await?)
+    })
+    .await
 }
 impl SessionHandle {
+    async fn request_close(&mut self) -> Result<()> {
+        let proxy = self.proxy.take().expect("session close already requested");
+        close_proxy(proxy).await.map_err(|error| match error {
+            PortalError::Timeout => PortalError::Unavailable(
+                "desktop portal did not acknowledge closing the session".into(),
+            ),
+            error => error,
+        })
+    }
+
     async fn close(mut self) {
         self.monitor.abort();
-        if let Some(proxy) = self.proxy.take() {
-            close_proxy(proxy).await;
-        }
+        let _ = self.request_close().await;
     }
 }
 impl Drop for SessionHandle {
     fn drop(&mut self) {
         self.monitor.abort();
-        if let Some(proxy) = self.proxy.take()
+        if !*self.closed.borrow()
+            && let Some(proxy) = self.proxy.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(close_proxy(proxy));
         }
     }
 }
-async fn until_closed<T>(
+pub(super) async fn until_closed<T>(
     closed: watch::Receiver<bool>,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
@@ -527,12 +539,15 @@ impl PortalSession {
                         grant,
                     ));
                 }
+                Err(PortalError::Closed) => return Err(PortalError::Closed),
+                Err(PortalError::DevicesMissing) => {
+                    let mut handle = handle;
+                    until_closed(handle.closed.clone(), handle.request_close()).await?;
+                    restore = "";
+                }
                 Err(e) => {
                     handle.close().await;
-                    if e != PortalError::DevicesMissing {
-                        return Err(e);
-                    }
-                    restore = "";
+                    return Err(e);
                 }
             }
         }
@@ -670,6 +685,11 @@ impl PortalSession {
         }
         Ok(())
     }
+    /// For replacement only: the caller must keep monitoring until this succeeds.
+    pub(super) async fn request_close(&mut self) -> Result<()> {
+        self.handle.request_close().await
+    }
+
     /// The desktop lets go of any input still held.
     pub async fn close(self) {
         self.handle.close().await;
