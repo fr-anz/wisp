@@ -15,7 +15,6 @@ use tokio::{
 use zbus::{
     Connection, Proxy,
     export::futures_core::Stream,
-    proxy::SignalStream,
     zvariant::{self, OwnedObjectPath, OwnedValue, Value},
 };
 
@@ -206,10 +205,33 @@ fn options(handle: &str) -> Options<'_> {
     HashMap::from([("handle_token", Value::from(handle))])
 }
 
-async fn next_signal(stream: &mut SignalStream<'_>) -> Result<zbus::Message> {
+fn disconnected() -> PortalError {
+    PortalError::Unavailable("desktop portal connection lost".into())
+}
+/// Fails when the D-Bus connection ends, which says nothing about the session.
+async fn next_signal(
+    stream: &mut (impl Stream<Item = zbus::Message> + Unpin),
+) -> Result<zbus::Message> {
     poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx))
         .await
-        .ok_or(PortalError::Closed)
+        .ok_or_else(disconnected)
+}
+/// Only a real signal counts. Dropping `tx` tells readers that monitoring ended.
+async fn watch_closed(
+    mut signals: impl Stream<Item = zbus::Message> + Unpin,
+    tx: watch::Sender<bool>,
+) {
+    if next_signal(&mut signals).await.is_ok() {
+        tx.send_replace(true);
+    }
+}
+/// Resolves to `Closed` when the portal closes the session, or to another error
+/// when Wisp can no longer tell.
+pub async fn session_end(mut closed: watch::Receiver<bool>) -> PortalError {
+    match closed.wait_for(|v| *v).await {
+        Ok(_) => PortalError::Closed,
+        Err(_) => disconnected(),
+    }
 }
 async fn bounded<T>(duration: Duration, work: impl Future<Output = Result<T>>) -> Result<T> {
     timeout(duration, work)
@@ -277,7 +299,7 @@ struct Client {
 impl Client {
     async fn connect() -> Result<Self> {
         let bus = Connection::session().await?;
-        let sender = bus.unique_name().ok_or(PortalError::Closed)?.to_string();
+        let sender = bus.unique_name().ok_or_else(disconnected)?.to_string();
         let rd = RemoteDesktopProxy::new(&bus).await?;
         let sc = ScreenCastProxy::new(&bus).await?;
         Ok(Self {
@@ -332,12 +354,9 @@ impl Client {
             "org.freedesktop.portal.Session",
         )
         .await?;
-        let mut closed = proxy.receive_signal("Closed").await?;
+        let closed = proxy.receive_signal("Closed").await?;
         let (tx, rx) = watch::channel(false);
-        let monitor = tokio::spawn(async move {
-            let _ = next_signal(&mut closed).await;
-            tx.send_replace(true);
-        });
+        let monitor = tokio::spawn(watch_closed(closed, tx));
         let session = SessionHandle {
             proxy: Some(proxy),
             path: OwnedObjectPath::try_from(path.clone())?,
@@ -352,7 +371,7 @@ impl Client {
             .await?;
         let returned = response
             .remove("session_handle")
-            .ok_or(PortalError::Closed)?;
+            .ok_or_else(|| PortalError::Other("missing session handle".into()))?;
         // Portal implementations historically returned a string instead of an object path.
         if !matches!(&*returned, Value::Str(s) if s.as_str() == path)
             && !matches!(&*returned, Value::ObjectPath(p) if p.as_str() == path)
@@ -402,34 +421,46 @@ struct SessionHandle {
     monitor: tokio::task::JoinHandle<()>,
     closed: watch::Receiver<bool>,
 }
-async fn close_proxy(proxy: Proxy<'static>) {
-    let _ = timeout(Duration::from_secs(1), proxy.call::<_, _, ()>("Close", &())).await;
+async fn close_proxy(proxy: Proxy<'static>) -> Result<()> {
+    bounded(Duration::from_secs(1), async {
+        Ok(proxy.call("Close", &()).await?)
+    })
+    .await
 }
 impl SessionHandle {
+    async fn request_close(&mut self) -> Result<()> {
+        let proxy = self.proxy.take().expect("session close already requested");
+        close_proxy(proxy).await.map_err(|error| match error {
+            PortalError::Timeout => PortalError::Unavailable(
+                "desktop portal did not acknowledge closing the session".into(),
+            ),
+            error => error,
+        })
+    }
+
     async fn close(mut self) {
         self.monitor.abort();
-        if let Some(proxy) = self.proxy.take() {
-            close_proxy(proxy).await;
-        }
+        let _ = self.request_close().await;
     }
 }
 impl Drop for SessionHandle {
     fn drop(&mut self) {
         self.monitor.abort();
-        if let Some(proxy) = self.proxy.take()
+        if !*self.closed.borrow()
+            && let Some(proxy) = self.proxy.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(close_proxy(proxy));
         }
     }
 }
-async fn until_closed<T>(
-    mut closed: watch::Receiver<bool>,
+pub(super) async fn until_closed<T>(
+    closed: watch::Receiver<bool>,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     tokio::select! {
         biased;
-        _=closed.wait_for(|v|*v)=>Err(PortalError::Closed),
+        end=session_end(closed)=>Err(end),
         result=work=>result,
     }
 }
@@ -508,18 +539,22 @@ impl PortalSession {
                         grant,
                     ));
                 }
+                Err(PortalError::Closed) => return Err(PortalError::Closed),
+                Err(PortalError::DevicesMissing) => {
+                    let mut handle = handle;
+                    until_closed(handle.closed.clone(), handle.request_close()).await?;
+                    restore = "";
+                }
                 Err(e) => {
                     handle.close().await;
-                    if e != PortalError::DevicesMissing {
-                        return Err(e);
-                    }
-                    restore = "";
+                    return Err(e);
                 }
             }
         }
         Err(PortalError::DevicesMissing)
     }
-    /// Becomes true on revocation or loss of the signal stream.
+    /// Becomes true when the portal closes the session. The sender is dropped
+    /// without that when the signal stream ends.
     pub fn closed(&self) -> watch::Receiver<bool> {
         self.handle.closed.clone()
     }
@@ -650,8 +685,13 @@ impl PortalSession {
         }
         Ok(())
     }
-    pub async fn close(mut self) {
-        let _ = self.release_all_buttons().await;
+    /// For replacement only: the caller must keep monitoring until this succeeds.
+    pub(super) async fn request_close(&mut self) -> Result<()> {
+        self.handle.request_close().await
+    }
+
+    /// The desktop lets go of any input still held.
+    pub async fn close(self) {
         self.handle.close().await;
     }
 }
@@ -779,6 +819,32 @@ mod tests {
             bounded(Duration::ZERO, std::future::pending::<Result<()>>()).await,
             Err(PortalError::Timeout)
         );
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_not_a_closed_session() {
+        struct Signals(Option<zbus::Message>);
+        impl Stream for Signals {
+            type Item = zbus::Message;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<zbus::Message>> {
+                std::task::Poll::Ready(self.0.take())
+            }
+        }
+        let signal = zbus::Message::signal(PATH, "org.freedesktop.portal.Session", "Closed")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        for (signals, end) in [
+            (Signals(Some(signal)), PortalError::Closed),
+            (Signals(None), disconnected()),
+        ] {
+            let (tx, rx) = watch::channel(false);
+            watch_closed(signals, tx).await;
+            assert_eq!(session_end(rx).await, end);
+        }
     }
 
     #[test]

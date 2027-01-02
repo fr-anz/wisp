@@ -6,6 +6,7 @@ use crate::skills::SkillCache;
 use crate::speech::plain;
 use crate::voice::{self, Recording};
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -324,6 +325,43 @@ impl Engine {
             .send_modify(|s| *s = ControlState::idle(s.seq + 1));
         state.epoch += 1;
         self.cancel.send_replace(state.epoch);
+    }
+
+    /// End the task at once, then find out why sharing ended. A stop by the user ends it
+    /// quietly, the same way `wisp stop` does. A fault returns the error to show, with the
+    /// new epoch that owns the reply.
+    async fn sharing_lost(
+        &self,
+        epoch: u64,
+        why: impl Future<Output = (bool, anyhow::Error)>,
+        rx: &mut watch::Receiver<u64>,
+    ) -> Result<(u64, anyhow::Error)> {
+        let (turn, heard, epoch) = {
+            let mut state = self.state.lock().unwrap();
+            // Stop or a new request got here first, and owns the state now.
+            ensure!(state.epoch == epoch, "Cancelled");
+            let turn = state.current.take();
+            let heard = self.control.borrow().heard.clone();
+            self.invalidate(&mut state);
+            (turn, heard, *rx.borrow_and_update())
+        };
+        let (stopped, error) = tokio::select! {
+            biased;
+            _ = rx.changed() => bail!("Cancelled"),
+            why = why => why,
+        };
+        if stopped {
+            return Err(error);
+        }
+        let mut state = self.state.lock().unwrap();
+        ensure!(state.epoch == epoch, "Cancelled");
+        state.current = turn;
+        // The error reply shows what was heard. Nothing changes on screen until then.
+        self.control.send_if_modified(|s| {
+            s.heard = heard;
+            false
+        });
+        Ok((epoch, error))
     }
 
     fn hud_connected(&self) -> bool {
@@ -667,7 +705,7 @@ impl Engine {
             command
         };
         let mut rx = self.cancel.subscribe();
-        let epoch;
+        let mut epoch;
         {
             let mut state = self.state.lock().unwrap();
             if let Some(token) = live {
@@ -726,18 +764,28 @@ impl Engine {
             epoch,
             armed: hud,
         };
-        let mut sharing = drive::sharing_stopped();
+        let sharing = drive::sharing_ended();
+        tokio::pin!(sharing);
         let asking = drive::asking();
         let result = tokio::select! {
             biased;
             _=rx.changed()=>bail!("Cancelled"),
-            _=sharing.changed()=>{
-                // GNOME's stop button ends the task the same way `wisp stop` does.
-                self.invalidate(&mut self.state.lock().unwrap());
-                bail!("Stopped from GNOME's screen sharing indicator")
-            }
+            loss=&mut sharing=>Err(loss),
             _=self.show_permission_dialog(asking)=>unreachable!(),
-            result=self.run(command,epoch,delay_secs)=>result,
+            result=self.run(command,epoch,delay_secs)=>Ok(result),
+        };
+        let result = match result {
+            // The task can trip over the lost session just before we hear of it.
+            Ok(Err(error)) => sharing.now_or_never().map_or(Ok(Err(error)), Err),
+            result => result,
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(loss) => {
+                let error;
+                (epoch, error) = self.sharing_lost(epoch, loss.reason(), &mut rx).await?;
+                Err(error)
+            }
         };
         cleanup.armed = false;
         if hud {
@@ -1016,7 +1064,6 @@ mod tests;
 #[cfg(test)]
 mod hud_tests {
     use super::*;
-    use futures_util::FutureExt;
 
     fn setup() -> Result<(tempfile::TempDir, Engine)> {
         let dir = tempfile::tempdir()?;
