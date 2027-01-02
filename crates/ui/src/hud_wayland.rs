@@ -186,7 +186,15 @@ fn gnome_session(desktop: &str, niri: Option<&std::ffi::OsStr>) -> bool {
     desktop.contains("GNOME") && niri.is_none_or(|s| s.is_empty())
 }
 
-pub async fn run_hud(opts: HudOptions) -> Result<()> {
+/// Runs its own runtime, so this crate compiles the HUD once instead of each caller.
+pub fn run_hud(opts: HudOptions) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(hud(opts))
+}
+
+async fn hud(opts: HudOptions) -> Result<()> {
     if opts.smoke_test {
         return smoke(compositor(opts.software).await);
     }

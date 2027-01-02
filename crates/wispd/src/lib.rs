@@ -158,7 +158,17 @@ fn command_reply(id: Uuid, session: Uuid, result: Result<String>) -> Reply {
     }
 }
 
-pub async fn run_daemon() -> Result<()> {
+/// Async code is compiled where it is polled. Starting the runtime here compiles
+/// the daemon once, in this crate, instead of again in every program that runs it.
+pub fn run_daemon() -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(daemon())
+}
+
+async fn daemon() -> Result<()> {
     let path = socket_path()?;
     let lock = fs::File::create(path.with_extension("lock"))?;
     lock.try_lock()
