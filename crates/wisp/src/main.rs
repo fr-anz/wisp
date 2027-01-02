@@ -213,13 +213,7 @@ fn main() -> Result<()> {
         Entry::Install => return install::install(),
         Entry::Uninstall => return install::uninstall(),
         Entry::Cli => {}
-        Entry::Daemon => {
-            return tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?
-                .block_on(wispd::run_daemon());
-        }
+        Entry::Daemon => return wispd::run_daemon(),
     }
     match words.as_slice() {
         ["stop"] => {
@@ -230,11 +224,7 @@ fn main() -> Result<()> {
             )?);
         }
         ["hud", flags @ ..] => {
-            let options = hud_options(flags)?;
-            return tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(wisp_ui::run_hud(options));
+            return wisp_ui::run_hud(hud_options(flags)?);
         }
         ["daemon", ..] => bail!("{HELP}"),
         ["models", "verify"] => return print_line(&models::run(false, None)?),

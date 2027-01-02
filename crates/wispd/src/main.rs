@@ -10,9 +10,5 @@ fn main() -> anyhow::Result<()> {
     if let Some(doctor) = wispd::atspi_worker_args(&words)? {
         return wispd::start_atspi_worker(doctor);
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?
-        .block_on(wispd::run_daemon())
+    wispd::run_daemon()
 }
