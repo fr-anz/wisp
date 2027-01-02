@@ -118,8 +118,10 @@ pub struct Engine {
 }
 
 const HUD_FREEZE_TIMEOUT: Duration = Duration::from_millis(80);
-/// Allow 500 ms after a 700 ms flight for IPC, rendering, Wayland sync and acknowledgement.
-const HUD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Allow 500 ms after the slowest flight for IPC, rendering, Wayland sync and acknowledgement.
+const HUD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(
+    500 + (wisp_protocol::MASCOT_FLIGHT_MS * 100 / *wisp_protocol::MASCOT_SPEEDS.start()) as u64,
+);
 const HUD_RECONNECT_GRACE: Duration = Duration::from_secs(2);
 
 struct HudWatcher<'a> {

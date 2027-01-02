@@ -256,6 +256,7 @@ pub fn mascot_color(value: Option<&str>) -> Result<String> {
 pub enum Toggle {
     KeepMascot,
     ShowHeard,
+    AnimateMascot,
 }
 
 impl Toggle {
@@ -263,6 +264,7 @@ impl Toggle {
         match self {
             Self::KeepMascot => "keep-mascot",
             Self::ShowHeard => "show-heard",
+            Self::AnimateMascot => "animate-mascot",
         }
     }
 }
@@ -276,21 +278,43 @@ pub fn read_toggle(dir: &Path, setting: Toggle) -> Result<bool> {
             _ => anyhow::bail!("Invalid {} setting. Use on or off.", setting.filename()),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(matches!(setting, Toggle::KeepMascot))
+            Ok(!matches!(setting, Toggle::ShowHeard))
         }
         Err(e) => Err(e).with_context(|| format!("Reading the {} setting", setting.filename())),
     }
 }
 
 pub fn write_toggle(dir: &Path, setting: Toggle, enabled: bool) -> Result<()> {
+    write_setting(dir, setting.filename(), if enabled { "on" } else { "off" })
+}
+
+/// Mascot movement speed in percent.
+pub fn read_mascot_speed(dir: &Path) -> Result<u32> {
+    match wisp_protocol::read_settings(&dir.join("mascot-speed")) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .ok()
+            .filter(|speed| wisp_protocol::MASCOT_SPEEDS.contains(speed))
+            .context("Invalid mascot-speed setting. Use a number from 50 to 200."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(100),
+        Err(e) => Err(e).context("Reading the mascot-speed setting"),
+    }
+}
+
+pub fn write_mascot_speed(dir: &Path, speed: u32) -> Result<()> {
+    write_setting(dir, "mascot-speed", &speed.to_string())
+}
+
+fn write_setting(dir: &Path, name: &str, value: &str) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    writeln!(file, "{}", if enabled { "on" } else { "off" })?;
+    writeln!(file, "{value}")?;
     file.as_file().sync_all()?;
-    file.persist(dir.join(setting.filename()))?;
+    file.persist(dir.join(name))?;
     Ok(())
 }
 
@@ -596,6 +620,25 @@ mod tests {
         fs::remove_file(&path)?;
         std::os::unix::fs::symlink("missing", &path)?;
         assert!(read_toggle(&dir, Toggle::KeepMascot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn motion_settings_default_to_today_and_are_kept_separately() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("wisp");
+        assert!(read_toggle(&dir, Toggle::AnimateMascot)?);
+        assert_eq!(read_mascot_speed(&dir)?, 100);
+        for speed in [50, 200] {
+            write_mascot_speed(&dir, speed)?;
+            write_toggle(&dir, Toggle::AnimateMascot, false)?;
+            write_toggle(&dir, Toggle::AnimateMascot, true)?;
+            assert_eq!(read_mascot_speed(&dir)?, speed);
+        }
+        for invalid in ["", "49", "201", "-100", "1.5", "fast"] {
+            fs::write(dir.join("mascot-speed"), invalid)?;
+            assert!(read_mascot_speed(&dir).is_err(), "{invalid}");
+        }
         Ok(())
     }
 
