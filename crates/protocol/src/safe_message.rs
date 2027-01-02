@@ -43,6 +43,7 @@ messages! {
     CHATGPT_TOKEN_RESPONSE => "ChatGPT returned an unusable session token. Run wisp login again.",
     CHATGPT_MISSING_TOKEN => "ChatGPT sign-in did not return an identity token. Run wisp login again.",
     GEMINI_MISSING_KEY => "Wisp could not read GEMINI_API_KEY. Set it in wispd's environment, then restart wispd.",
+    SHARING_LOST => "Screen sharing stopped working, so Wisp ended the task. Try again.",
     SAVE_SHARING_PERMISSION => "Wisp could not save GNOME's screen-sharing permission. Check that Wisp's state directory is writable, then try again.",
 }
 

@@ -84,14 +84,41 @@ fn portal_failure(error: PortalError) -> Result<()> {
     failed(code, error)
 }
 
-/// GNOME ends the session and removes its video and input at nearly the same time.
+/// Why a running session ended.
+enum End {
+    /// Wisp is done with it, or the reason was already sent.
+    Done,
+    /// The portal said the session was closed.
+    Closed,
+    /// Video or input failed first, with a code and detail.
+    Lost(&'static str, String),
+}
+
+/// The desktop ends the session and removes its video and input at nearly the same time.
 /// When one of those fails first, give the session's own signal a moment to arrive,
-/// so a stop from the top bar is never reported as a broken stream.
+/// so a stop by the user is never reported as a broken stream.
 async fn closed_soon(mut closed: watch::Receiver<bool>) -> bool {
     matches!(
         timeout(Duration::from_millis(500), closed.wait_for(|v| *v)).await,
         Ok(Ok(_))
     )
+}
+
+/// Let go of held input, then find out whether the session itself was closed.
+/// `None` when Wisp stopped listening first.
+async fn explain(
+    release: impl Future<Output = ()>,
+    closed: watch::Receiver<bool>,
+    eof: &mut oneshot::Receiver<()>,
+) -> Option<bool> {
+    tokio::select! {
+        biased;
+        _ = eof => None,
+        closed = async {
+            release.await;
+            closed_soon(closed).await
+        } => Some(closed),
+    }
 }
 
 fn forward(slot: &FrameSlot, now: u64, out: impl Write) -> Result<()> {
@@ -196,7 +223,7 @@ async fn input(
     session: &mut PortalSession,
     eis: &mut Option<EisClient>,
     rx: &mut mpsc::Receiver<Command>,
-) -> Result<()> {
+) -> Result<End> {
     let mut error = None;
     loop {
         let command = tokio::select! {
@@ -206,15 +233,17 @@ async fn input(
                 None=>std::future::pending().await,
             }}=>{
                 if let Err(e)=result{
-                    let e=if closed_soon(session.closed()).await {PortalError::Closed} else {e};
-                    return portal_failure(e)
+                    return Ok(End::Lost("input", e.to_string()))
                 }
                 continue
             }
             cmd=rx.recv()=>match cmd { Some(cmd) if !rx.is_closed()=>cmd,_=>break }
         };
         let result = match command {
-            Command::Start { .. } => return failed("protocol", "duplicate start"),
+            Command::Start { .. } => {
+                failed("protocol", "duplicate start")?;
+                return Ok(End::Done);
+            }
             Command::Motion { x, y } => match eis {
                 Some(c) => c.motion(x, y),
                 None => session.motion(x, y).await,
@@ -256,12 +285,12 @@ async fn input(
         };
         if let Err(e) = result {
             if e == PortalError::Closed {
-                return portal_failure(e);
+                return Ok(End::Lost("input", e.to_string()));
             }
             error.get_or_insert_with(|| e.to_string());
         }
     }
-    Ok(())
+    Ok(End::Done)
 }
 
 pub async fn run_capture_worker() -> Result<()> {
@@ -312,23 +341,37 @@ pub async fn run_capture_worker() -> Result<()> {
             return failed("capture", e);
         }
     };
-    let result = async {
+    let end = async {
         send(json!({"started":{"devices":grant.devices,"token":grant.restore_token,
             "width":grant.stream.width,"height":grant.stream.height,
             "input":if eis.is_some(){"eis"}else{"notify"},"unicode_text":eis.as_ref().is_some_and(EisClient::supports_unicode_text)}}))?;
         tokio::select! {
             biased;
-            _ = &mut eof => Ok(()),
-            _ = closed.wait_for(|v| *v) => send(json!({"closed":null})),
-            reason = failed_stream => if closed_soon(late).await {
-                portal_failure(PortalError::Closed)
-            } else {
-                failed("capture",reason.unwrap_or_else(|_|"video loop ended".into()))
-            },
-            result = frames(&slot) => result,
+            _ = &mut eof => Ok(End::Done),
+            _ = closed.wait_for(|v| *v) => Ok(End::Closed),
+            reason = failed_stream => Ok(End::Lost(
+                "capture", reason.unwrap_or_else(|_|"video loop ended".into()))),
+            result = frames(&slot) => result.map(|()| End::Done),
             result = input(&mut session,&mut eis,&mut rx) => result,
         }
     }.await;
+    let result = match end {
+        Ok(End::Done) => Ok(()),
+        Ok(End::Closed) => portal_failure(PortalError::Closed),
+        Ok(End::Lost(code, detail)) => {
+            // End the task first. Finding out why may take a moment.
+            let told = send(json!({"lost":null}));
+            let letting_go = async {
+                let _ = release(&mut session, &mut eis).await;
+            };
+            match explain(letting_go, late, &mut eof).await {
+                Some(true) => portal_failure(PortalError::Closed),
+                Some(false) => failed(code, detail),
+                None => told,
+            }
+        }
+        Err(e) => Err(e),
+    };
     let _ = release(&mut session, &mut eis).await;
     drop(eis);
     drop(stream);
@@ -354,6 +397,43 @@ mod tests {
         let (tx, closed) = watch::channel(false);
         drop(tx);
         assert!(!closed_soon(closed).await);
+    }
+
+    #[tokio::test]
+    async fn a_lost_session_releases_input_first_and_wisp_can_stop_the_wait() {
+        let released = std::cell::Cell::new(false);
+        let (_open, closed) = watch::channel(false);
+        let (stop, mut eof) = oneshot::channel();
+        let explaining = explain(async { released.set(true) }, closed, &mut eof);
+        let (why, ()) = tokio::join!(
+            async {
+                timeout(Duration::from_millis(300), explaining)
+                    .await
+                    .unwrap()
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(released.get());
+                stop.send(()).unwrap();
+            }
+        );
+        assert_eq!(why, None);
+
+        // A portal that never answers the release must not hold up Stop either.
+        let (_open, closed) = watch::channel(false);
+        let (stop, mut eof) = oneshot::channel();
+        stop.send(()).unwrap();
+        let why = explain(std::future::pending(), closed, &mut eof);
+        assert_eq!(
+            timeout(Duration::from_millis(300), why).await.unwrap(),
+            None
+        );
+
+        for user in [true, false] {
+            let (_tx, closed) = watch::channel(user);
+            let (_stop, mut eof) = oneshot::channel();
+            assert_eq!(explain(async {}, closed, &mut eof).await, Some(user));
+        }
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ const CONSENT: &str = "GNOME's dialog got no answer. It may be behind other wind
 Turn on Allow Remote Interaction, then Share.";
 const DEVICES: &str = "Turn on Allow Remote Interaction in GNOME's dialog, then Share.";
 const DENIED: &str = "Screen sharing was declined in GNOME's \"Remote Desktop\" dialog.";
-const CLOSED: &str = "Screen sharing was stopped from GNOME's top bar.";
+const CLOSED: &str = "Screen sharing was stopped.";
 const EXITED: &str = "GNOME remote desktop helper exited";
 const MAX_JSON: usize = 65_536;
 const MAX_PAYLOAD: usize = 8192 * 8192 * 4;
@@ -52,6 +52,11 @@ impl Failure {
     fn with_message(mut self, message: SafeMessage) -> Self {
         self.message = Some(message);
         self
+    }
+
+    /// A session that was working broke.
+    fn lost(cause: anyhow::Error) -> Self {
+        Self::new(cause).with_message(SafeMessage::SHARING_LOST)
     }
 
     pub(super) fn error(&self) -> anyhow::Error {
@@ -105,6 +110,8 @@ enum Message {
         id: u64,
         error: Option<String>,
     },
+    /// Video or input just failed. `Closed` or `Failed` follows with the reason.
+    Lost,
     Closed,
     /// The permission dialog is open. True when an earlier answer left input off.
     Asking(bool),
@@ -146,23 +153,62 @@ fn instant(ns: u64) -> Instant {
 }
 
 static CURRENT: Mutex<Weak<Session>> = Mutex::new(Weak::new());
-type Ended = watch::Sender<Option<Failure>>;
+type Ended = watch::Sender<Option<Notice>>;
 static ENDED: LazyLock<Ended> = LazyLock::new(|| watch::channel(None).0);
 
-/// Resolves when a session still in use ends after this call, whether the user
-/// pressed GNOME's stop button or the session broke. A later lease would silently
-/// open a new session with the saved permission, so the task must end here.
-pub fn ended() -> impl Future<Output = anyhow::Error> {
-    next_end(ENDED.subscribe())
+#[derive(Clone)]
+struct Reason {
+    stopped: bool,
+    failure: Failure,
 }
 
-async fn next_end(mut ended: watch::Receiver<Option<Failure>>) -> anyhow::Error {
+/// Says which session ended. Its reason may arrive a moment later.
+#[derive(Clone)]
+struct Notice {
+    session: Weak<Session>,
+    reason: watch::Receiver<Option<Reason>>,
+}
+
+/// A session that ended while a task used it.
+pub struct Loss {
+    /// Keeps the helper running until it has said why. Dropping this stops it.
+    _session: Option<Arc<Session>>,
+    reason: watch::Receiver<Option<Reason>>,
+}
+
+impl Loss {
+    /// Whether the user or the desktop closed the session, and the error to report.
+    pub async fn reason(mut self) -> (bool, anyhow::Error) {
+        let known = timeout(
+            Duration::from_secs(1),
+            self.reason.wait_for(Option::is_some),
+        )
+        .await;
+        match known.ok().and_then(Result::ok).as_deref() {
+            Some(Some(reason)) => (reason.stopped, reason.failure.error()),
+            _ => (false, Failure::lost(anyhow::anyhow!(EXITED)).error()),
+        }
+    }
+}
+
+/// Resolves as soon as a session still in use ends after this call, whether the user
+/// stopped sharing or the session broke. A later lease would silently open a new
+/// session with the saved permission, so the task must end here.
+pub fn ended() -> impl Future<Output = Loss> {
+    next_loss(ENDED.subscribe())
+}
+
+async fn next_loss(mut ended: watch::Receiver<Option<Notice>>) -> Loss {
     loop {
         if ended.changed().await.is_err() {
-            return anyhow::anyhow!(EXITED);
+            // Nothing is left that could report a loss.
+            return std::future::pending().await;
         }
-        if let Some(reason) = &*ended.borrow_and_update() {
-            return reason.error();
+        if let Some(notice) = &*ended.borrow_and_update() {
+            return Loss {
+                _session: notice.session.upgrade(),
+                reason: notice.reason.clone(),
+            };
         }
     }
 }
@@ -205,21 +251,52 @@ struct Shared {
     waiters: Mutex<HashMap<u64, oneshot::Sender<Result<()>>>>,
     child: Mutex<Child>,
     unicode_text: AtomicBool,
-    released: AtomicBool,
+    /// Held while announcing, so nothing is announced after Wisp let go.
+    released: Mutex<bool>,
     ended: Ended,
+    reason: watch::Sender<Option<Reason>>,
+    session: Weak<Session>,
     token: Option<PathBuf>,
 }
 
 impl Shared {
-    fn fail(&self, reason: Failure) {
+    /// The session broke or could not be set up.
+    fn fail(&self, mut failure: Failure) {
+        if !matches!(*self.phase.borrow(), Phase::Starting) {
+            failure.message = Some(SafeMessage::SHARING_LOST);
+        }
+        self.explain(Reason {
+            stopped: false,
+            failure: failure.clone(),
+        });
+        self.end(failure, false);
+    }
+
+    /// Keeps the first reason. The helper exits after it, which is not news.
+    fn explain(&self, reason: Reason) {
+        self.reason.send_if_modified(|known| {
+            let first = known.is_none();
+            if first {
+                *known = Some(reason);
+            }
+            first
+        });
+    }
+
+    fn end(&self, reason: Failure, closed: bool) {
         ASKING.send_replace(None);
         self.phase.send_if_modified(|phase| {
             let first = !matches!(phase, Phase::Failed(_));
             if first {
-                // Setup failures already reach whoever waits for the session.
-                // Announce a lost session before any reader can see the failure.
-                if matches!(phase, Phase::Ready) && !self.released.load(Ordering::SeqCst) {
-                    self.ended.send_replace(Some(reason.clone()));
+                // Setup failures already reach whoever waits for the session, but
+                // closing it must end the task even before it is ready.
+                // Announce a loss before any reader can see the failure.
+                let released = self.released.lock().unwrap();
+                if !*released && (closed || matches!(phase, Phase::Ready)) {
+                    self.ended.send_replace(Some(Notice {
+                        session: self.session.clone(),
+                        reason: self.reason.subscribe(),
+                    }));
                 }
                 *phase = Phase::Failed(reason.clone());
             }
@@ -330,7 +407,15 @@ impl Shared {
                     let _ = waiter.send(result);
                 }
             }
-            Message::Closed => self.fail(Failure::new(anyhow::anyhow!(CLOSED))),
+            Message::Lost => self.end(Failure::lost(anyhow::anyhow!("session lost")), false),
+            Message::Closed => {
+                let failure = Failure::new(anyhow::anyhow!(CLOSED));
+                self.explain(Reason {
+                    stopped: true,
+                    failure: failure.clone(),
+                });
+                self.end(failure, true);
+            }
         }
         Ok(())
     }
@@ -383,22 +468,24 @@ impl Session {
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
-        let shared = Arc::new(Shared {
-            phase: watch::channel(Phase::Starting).0,
-            frames: watch::channel(None).0,
-            waiters: Mutex::default(),
-            child: Mutex::new(child),
-            unicode_text: AtomicBool::new(false),
-            released: AtomicBool::new(false),
-            ended,
-            token,
-        });
         let (commands, queue) = mpsc::unbounded_channel();
-        let session = Arc::new(Self {
-            shared: shared.clone(),
+        let session = Arc::new_cyclic(|session| Self {
+            shared: Arc::new(Shared {
+                phase: watch::channel(Phase::Starting).0,
+                frames: watch::channel(None).0,
+                waiters: Mutex::default(),
+                child: Mutex::new(child),
+                unicode_text: AtomicBool::new(false),
+                released: Mutex::new(false),
+                ended,
+                reason: watch::channel(None).0,
+                session: session.clone(),
+                token,
+            }),
             commands,
             ids: AtomicU64::new(0),
         });
+        let shared = session.shared.clone();
         session.send(json!({"op": "start", "token": saved.trim()}));
         std::thread::spawn(move || write_commands(stdin, queue));
         std::thread::spawn(move || read_replies(stdout, &shared));
@@ -419,7 +506,7 @@ impl Drop for Session {
         // queued, such as a button release. It then closes the portal session.
         // A helper that does not exit promptly is killed, which also ends the
         // session and makes GNOME release any input it still holds.
-        self.shared.released.store(true, Ordering::SeqCst);
+        *self.shared.released.lock().unwrap() = true;
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -649,55 +736,119 @@ log = open({log:?}, "a", buffering=1)
     async fn losing_a_session_in_use_ends_the_task_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
-        let started =
-            r#"send({"started":{"token":""}}); sys.stdin.readline(); sys.stdin.readline()"#;
-        for (end, message) in [
-            (r#"send({"closed":None})"#, CLOSED),
+        let ready = r#"send({"started":{"token":""}}); "#;
+        let broken = SafeMessage::SHARING_LOST.to_string();
+        for (setup, end, stopped, message, detail) in [
+            (ready, r#"send({"closed":None})"#, true, CLOSED, CLOSED),
+            // Revoked while input was still being set up.
+            ("", r#"send({"closed":None})"#, true, CLOSED, CLOSED),
             (
+                ready,
                 r#"send({"failed":{"code":"capture","detail":"portal video node removed"}})"#,
-                "GNOME remote desktop failed (capture portal video node removed)",
+                false,
+                &broken,
+                "portal video node removed",
             ),
-            ("sys.exit(0)", EXITED),
+            (ready, "sys.exit(0)", false, &broken, EXITED),
         ] {
             let (tx, rx) = watch::channel(None);
             let lease = fake_with(
-                &format!("{started}\n{end}\nsys.stdin.read()"),
+                &format!(
+                    "sys.stdin.readline()\n{setup}sys.stdin.readline()\n{end}\nsys.stdin.read()"
+                ),
+                &log,
+                None,
+                tx,
+            );
+            if !setup.is_empty() {
+                lease.ready().await.unwrap();
+            }
+            let waiting = next_loss(rx);
+            lease.send(json!({"op": "end"}));
+            let loss = timeout(Duration::from_secs(5), waiting).await.unwrap();
+            let (was_stopped, error) = loss.reason().await;
+            assert_eq!((was_stopped, error.to_string()), (stopped, message.into()));
+            assert!(format!("{error:#}").contains(detail), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loss_is_announced_before_its_reason_and_outlives_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        for (reason, stopped) in [
+            (r#"send({"closed":None})"#, true),
+            (
+                r#"send({"failed":{"code":"input","detail":"gone"}})"#,
+                false,
+            ),
+        ] {
+            let log = dir.path().join(format!("log{stopped}"));
+            let (tx, rx) = watch::channel(None);
+            let lease = fake_with(
+                &format!(
+                    r#"
+sys.stdin.readline(); send({{"started":{{"token":""}}}}); sys.stdin.readline()
+send({{"lost":None}}); time.sleep(0.3)
+import select
+if select.select([sys.stdin], [], [], 0)[0]: print("input ended", file=log)
+{reason}
+sys.stdin.read(); print("done", file=log)
+"#
+                ),
                 &log,
                 None,
                 tx,
             );
             lease.ready().await.unwrap();
-            let waiting = next_end(rx);
+            let waiting = next_loss(rx);
             lease.send(json!({"op": "end"}));
-            let error = timeout(Duration::from_secs(5), waiting).await.unwrap();
-            assert_eq!(error.to_string(), message);
+            let loss = timeout(Duration::from_secs(5), waiting).await.unwrap();
+            assert!(loss.reason.borrow().is_none());
+            assert!(lease.ready().await.is_err());
+            // The task is over, but the helper may still explain itself.
+            drop(lease);
+            assert_eq!(loss.reason().await.0, stopped);
+            let start = Instant::now();
+            while !std::fs::read_to_string(&log).unwrap().contains("done") {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "done\n");
         }
+    }
 
-        // A setup failure and a session Wisp let go of must not end anything.
+    #[tokio::test]
+    async fn setup_failures_and_released_sessions_end_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
         let (tx, rx) = watch::channel(None);
-        let denied = fake_with(
-            r#"send({"failed":{"code":"denied"}})"#,
-            &log,
-            None,
-            tx.clone(),
-        );
-        assert_eq!(denied.ready().await.unwrap_err().to_string(), DENIED);
-        let released = fake_with(
-            r#"send({"started":{"token":""}}); sys.stdin.read(); send({"closed":None})"#,
-            &log,
-            None,
-            tx,
-        );
-        released.ready().await.unwrap();
-        let mut phase = released.0.shared.phase.subscribe();
-        drop(released);
-        timeout(
-            Duration::from_secs(5),
-            phase.wait_for(|p| matches!(p, Phase::Failed(_))),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        for (body, message) in [
+            (r#"send({"failed":{"code":"denied"}})"#, DENIED),
+            (r#"send({"failed":{"code":"timeout"}})"#, CONSENT),
+            (r#"send({"failed":{"code":"devices"}})"#, DEVICES),
+            ("", EXITED),
+        ] {
+            let lease = fake_with(body, &log, None, tx.clone());
+            assert_eq!(lease.ready().await.unwrap_err().to_string(), message);
+        }
+        for end in [r#"send({"closed":None})"#, r#"send({"lost":None})"#] {
+            let released = fake_with(
+                &format!(r#"send({{"started":{{"token":""}}}}); sys.stdin.read(); {end}"#),
+                &log,
+                None,
+                tx.clone(),
+            );
+            released.ready().await.unwrap();
+            let mut phase = released.0.shared.phase.subscribe();
+            drop(released);
+            timeout(
+                Duration::from_secs(5),
+                phase.wait_for(|p| matches!(p, Phase::Failed(_))),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
         assert!(rx.borrow().is_none());
     }
 
@@ -751,8 +902,13 @@ for line in sys.stdin:
         );
         lease.sync().await.unwrap();
         assert!(lease.sync().await.unwrap_err().to_string().contains("bad"));
-        assert_eq!(lease.sync().await.unwrap_err().to_string(), DENIED);
-        assert_eq!(lease.ready().await.unwrap_err().to_string(), DENIED);
+        for error in [
+            lease.sync().await.unwrap_err(),
+            lease.ready().await.unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), SafeMessage::SHARING_LOST.to_string());
+            assert!(format!("{error:#}").contains(DENIED));
+        }
 
         let retried = fake(
             r#"

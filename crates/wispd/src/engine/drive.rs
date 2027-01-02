@@ -651,7 +651,7 @@ pub(super) fn output_flipped(scene: &Scene) -> bool {
 }
 
 /// Resolves when GNOME's screen sharing ends while Wisp still uses it.
-pub(super) fn sharing_ended() -> impl Future<Output = anyhow::Error> {
+pub(super) fn sharing_ended() -> impl Future<Output = portal::Loss> {
     portal::ended()
 }
 
