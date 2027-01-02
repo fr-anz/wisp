@@ -385,6 +385,8 @@ struct WispApp {
     mic: usize,
     login: Option<bool>,
     keep_mascot: bool,
+    animate_mascot: bool,
+    mascot_speed: u32,
     show_heard: bool,
     copied: Option<Instant>,
     opening: Option<thread::JoinHandle<()>>,
@@ -409,6 +411,8 @@ impl WispApp {
         let mut notice = None;
         let mut login = None;
         let mut keep_mascot = true;
+        let mut animate_mascot = true;
+        let mut mascot_speed = 100;
         let mut preset = 0;
         if !smoke {
             match backend::read::<Provider>(&root.join("provider.toml")) {
@@ -438,6 +442,14 @@ impl WispApp {
                 Ok(keep) => keep_mascot = keep,
                 Err(e) => notice = Some((backend::error_notice(&e), true)),
             }
+            match backend::read_toggle(&root, Toggle::AnimateMascot) {
+                Ok(animate) => animate_mascot = animate,
+                Err(e) => notice = Some((backend::error_notice(&e), true)),
+            }
+            match backend::read_mascot_speed(&root) {
+                Ok(speed) => mascot_speed = speed,
+                Err(e) => notice = Some((backend::error_notice(&e), true)),
+            }
         }
         draft.chat_effort = settings.reasoning_effort;
         draft.switch(preset);
@@ -452,6 +464,8 @@ impl WispApp {
             notice,
             login,
             keep_mascot,
+            animate_mascot,
+            mascot_speed,
             show_heard: false,
             tab: 0,
             snapshot: None,
@@ -541,6 +555,18 @@ impl WispApp {
     fn set_keep_mascot(&mut self, keep: bool) {
         match backend::write_toggle(&self.root, Toggle::KeepMascot, keep) {
             Ok(()) => self.keep_mascot = keep,
+            Err(e) => self.error(e),
+        }
+    }
+    fn set_animate_mascot(&mut self, animate: bool) {
+        match backend::write_toggle(&self.root, Toggle::AnimateMascot, animate) {
+            Ok(()) => self.animate_mascot = animate,
+            Err(e) => self.error(e),
+        }
+    }
+    fn set_mascot_speed(&mut self, speed: u32) {
+        match backend::write_mascot_speed(&self.root, speed) {
+            Ok(()) => self.mascot_speed = speed,
             Err(e) => self.error(e),
         }
     }
@@ -1079,6 +1105,31 @@ impl WispApp {
             {
                 self.set_keep_mascot(keep);
             }
+            let mut animate = self.animate_mascot;
+            if ui
+                .checkbox(&mut animate, "Animate mascot movement")
+                .changed()
+            {
+                self.set_animate_mascot(animate);
+            }
+            ui.add_enabled_ui(self.animate_mascot, |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.label("Movement speed");
+                    let mut speed = self.mascot_speed;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut speed, wisp_protocol::MASCOT_SPEEDS)
+                                .step_by(25.)
+                                .suffix("%"),
+                        )
+                        .labelled_by(label.id)
+                        .changed()
+                        && speed != self.mascot_speed
+                    {
+                        self.set_mascot_speed(speed);
+                    }
+                });
+            });
         });
     }
     fn provider(&mut self, ui: &mut Ui) {
@@ -2058,6 +2109,28 @@ mod tests {
         app.set_keep_mascot(true);
         assert!(!app.keep_mascot);
         assert!(app.notice.as_ref().is_some_and(|(_, error)| *error));
+        Ok(())
+    }
+
+    #[test]
+    fn motion_settings_only_change_after_successful_saves() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = WispApp::new(AvatarRenderer::software(), None)?;
+        app.root = tmp.path().join("wisp");
+        app.set_mascot_speed(50);
+        app.set_animate_mascot(false);
+        assert!(!app.animate_mascot && app.mascot_speed == 50);
+        assert!(!backend::read_toggle(&app.root, Toggle::AnimateMascot)?);
+        assert_eq!(backend::read_mascot_speed(&app.root)?, 50);
+        for name in ["animate-mascot", "mascot-speed"] {
+            std::fs::remove_file(app.root.join(name))?;
+            std::fs::create_dir(app.root.join(name))?;
+        }
+        app.set_animate_mascot(true);
+        assert!(app.notice.take().is_some_and(|(_, error)| error));
+        app.set_mascot_speed(200);
+        assert!(app.notice.is_some_and(|(_, error)| error));
+        assert!(!app.animate_mascot && app.mascot_speed == 50);
         Ok(())
     }
 

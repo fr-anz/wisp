@@ -555,6 +555,11 @@ pub fn read_settings(path: &std::path::Path) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// The mascot's longest flight at 100% speed, in milliseconds.
+pub const MASCOT_FLIGHT_MS: u32 = 700;
+/// Mascot movement speeds, in percent. Pointer actions wait for the slowest one to land.
+pub const MASCOT_SPEEDS: std::ops::RangeInclusive<u32> = 50..=200;
+
 pub const DEFAULT_MASCOT_COLOR: &str = "#6ce5b5";
 
 /// Read or atomically replace the HUD color, returning normalized #rrggbb.
