@@ -29,7 +29,7 @@ Turn on Allow Remote Interaction, then Share.";
 const DEVICES: &str = "Turn on Allow Remote Interaction in GNOME's dialog, then Share.";
 const DENIED: &str = "Screen sharing was declined in GNOME's \"Remote Desktop\" dialog.";
 const CLOSED: &str = "Screen sharing was stopped.";
-const EXITED: &str = "GNOME remote desktop helper exited";
+const EXITED: &str = "Screen sharing helper exited";
 const MAX_JSON: usize = 65_536;
 const MAX_PAYLOAD: usize = 8192 * 8192 * 4;
 
@@ -124,22 +124,23 @@ fn read_message(reader: &mut impl Read) -> Result<Option<(Message, Vec<u8>)>> {
     while filled < header.len() {
         match reader.read(&mut header[filled..])? {
             0 if filled == 0 => return Ok(None),
-            0 => bail!("Truncated message from the GNOME helper"),
+            0 => bail!("Truncated message from the screen sharing helper"),
             n => filled += n,
         }
     }
     let json_len = u32::from_le_bytes(header[..4].try_into()?) as usize;
     let payload_len = u32::from_le_bytes(header[4..].try_into()?) as usize;
     if json_len > MAX_JSON || payload_len > MAX_PAYLOAD {
-        bail!("Oversized message from the GNOME helper");
+        bail!("Oversized message from the screen sharing helper");
     }
     let mut json = vec![0; json_len];
     let mut payload = vec![0; payload_len];
     reader
         .read_exact(&mut json)
         .and_then(|()| reader.read_exact(&mut payload))
-        .context("Truncated message from the GNOME helper")?;
-    let message = serde_json::from_slice(&json).context("Invalid message from the GNOME helper")?;
+        .context("Truncated message from the screen sharing helper")?;
+    let message =
+        serde_json::from_slice(&json).context("Invalid message from the screen sharing helper")?;
     Ok(Some((message, payload)))
 }
 
@@ -162,17 +163,21 @@ struct Reason {
     failure: Failure,
 }
 
-/// Says which session ended. Its reason may arrive a moment later.
+type Input = mpsc::UnboundedSender<Vec<u8>>;
+
+/// A session ended. Its reason may arrive a moment later.
 #[derive(Clone)]
 struct Notice {
-    session: Weak<Session>,
+    /// Keeps the helper's input open until someone asks for the reason, even if
+    /// the last lease goes first.
+    input: Arc<Mutex<Option<Input>>>,
     reason: watch::Receiver<Option<Reason>>,
 }
 
 /// A session that ended while a task used it.
 pub struct Loss {
     /// Keeps the helper running until it has said why. Dropping this stops it.
-    _session: Option<Arc<Session>>,
+    _input: Option<Input>,
     reason: watch::Receiver<Option<Reason>>,
 }
 
@@ -206,7 +211,7 @@ async fn next_loss(mut ended: watch::Receiver<Option<Notice>>) -> Loss {
         }
         if let Some(notice) = &*ended.borrow_and_update() {
             return Loss {
-                _session: notice.session.upgrade(),
+                _input: notice.input.lock().unwrap().take(),
                 reason: notice.reason.clone(),
             };
         }
@@ -255,7 +260,9 @@ struct Shared {
     released: Mutex<bool>,
     ended: Ended,
     reason: watch::Sender<Option<Reason>>,
-    session: Weak<Session>,
+    commands: mpsc::WeakUnboundedSender<Vec<u8>>,
+    /// Held for `Notice`. Cleared with the helper if nobody takes it.
+    input: Arc<Mutex<Option<Input>>>,
     token: Option<PathBuf>,
 }
 
@@ -293,8 +300,9 @@ impl Shared {
                 // Announce a loss before any reader can see the failure.
                 let released = self.released.lock().unwrap();
                 if !*released && (closed || matches!(phase, Phase::Ready)) {
+                    *self.input.lock().unwrap() = self.commands.upgrade();
                     self.ended.send_replace(Some(Notice {
-                        session: self.session.clone(),
+                        input: self.input.clone(),
                         reason: self.reason.subscribe(),
                     }));
                 }
@@ -356,9 +364,7 @@ impl Shared {
                     }
                     "missing" => Failure::new(anyhow::anyhow!("{detail}"))
                         .with_message(SafeMessage::PIPEWIRE),
-                    _ => Failure::new(anyhow::anyhow!(
-                        "GNOME remote desktop failed ({code} {detail})"
-                    )),
+                    _ => Failure::new(anyhow::anyhow!("Screen sharing failed ({code}: {detail})")),
                 };
                 self.fail(reason);
             }
@@ -372,7 +378,7 @@ impl Shared {
                     || payload.len() != (width * height * 4) as usize
                 {
                     return Err(Failure::new(anyhow::anyhow!(
-                        "Invalid frame from the GNOME helper"
+                        "Invalid frame from the screen sharing helper"
                     )));
                 }
                 let (w, h) = scaled_size(width, height);
@@ -399,9 +405,7 @@ impl Shared {
             Message::Done { id, error } => {
                 if let Some(waiter) = self.waiters.lock().unwrap().remove(&id) {
                     let result = match error {
-                        Some(error) => {
-                            Err(anyhow::anyhow!("GNOME rejected desktop input ({error})"))
-                        }
+                        Some(error) => Err(anyhow::anyhow!("The desktop rejected input ({error})")),
                         None => Ok(()),
                     };
                     let _ = waiter.send(result);
@@ -451,7 +455,7 @@ fn read_replies(stdout: ChildStdout, shared: &Shared) {
 
 struct Session {
     shared: Arc<Shared>,
-    commands: mpsc::UnboundedSender<Vec<u8>>,
+    commands: Input,
     ids: AtomicU64,
 }
 
@@ -462,14 +466,14 @@ impl Session {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("Cannot start the GNOME remote desktop helper")?;
+            .context("Cannot start the screen sharing helper")?;
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let saved = token
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
         let (commands, queue) = mpsc::unbounded_channel();
-        let session = Arc::new_cyclic(|session| Self {
+        let session = Arc::new(Self {
             shared: Arc::new(Shared {
                 phase: watch::channel(Phase::Starting).0,
                 frames: watch::channel(None).0,
@@ -479,7 +483,8 @@ impl Session {
                 released: Mutex::new(false),
                 ended,
                 reason: watch::channel(None).0,
-                session: session.clone(),
+                commands: commands.downgrade(),
+                input: Arc::default(),
                 token,
             }),
             commands,
@@ -510,15 +515,16 @@ impl Drop for Session {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < deadline {
-                if !matches!(shared.child.lock().unwrap().try_wait(), Ok(None)) {
-                    return;
+            while matches!(shared.child.lock().unwrap().try_wait(), Ok(None)) {
+                if Instant::now() >= deadline {
+                    let mut child = shared.child.lock().unwrap();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let mut child = shared.child.lock().unwrap();
-            let _ = child.kill();
-            let _ = child.wait();
+            shared.input.lock().unwrap().take();
         });
     }
 }
@@ -588,7 +594,7 @@ impl Lease {
         }
         self.0.send(json!({"op": "sync", "id": id}));
         match timeout(Duration::from_secs(10), rx).await {
-            Err(_) => bail!("GNOME remote desktop helper stopped responding"),
+            Err(_) => bail!("Screen sharing helper stopped responding"),
             Ok(Err(_)) => bail!(EXITED),
             Ok(Ok(result)) => result,
         }
@@ -775,14 +781,15 @@ log = open({log:?}, "a", buffering=1)
     #[tokio::test]
     async fn a_loss_is_announced_before_its_reason_and_outlives_the_lease() {
         let dir = tempfile::tempdir().unwrap();
-        for (reason, stopped) in [
-            (r#"send({"closed":None})"#, true),
-            (
-                r#"send({"failed":{"code":"input","detail":"gone"}})"#,
-                false,
-            ),
+        let closed = r#"send({"closed":None})"#;
+        let failed = r#"send({"failed":{"code":"input","detail":"gone"}})"#;
+        // `late` lets go of the last lease before anyone hears of the loss.
+        for (reason, stopped, late) in [
+            (closed, true, false),
+            (failed, false, false),
+            (closed, true, true),
         ] {
-            let log = dir.path().join(format!("log{stopped}"));
+            let log = dir.path().join(format!("log{stopped}{late}"));
             let (tx, rx) = watch::channel(None);
             let lease = fake_with(
                 &format!(
@@ -802,11 +809,18 @@ sys.stdin.read(); print("done", file=log)
             lease.ready().await.unwrap();
             let waiting = next_loss(rx);
             lease.send(json!({"op": "end"}));
+            if late {
+                let mut phase = lease.0.shared.phase.subscribe();
+                let failed = phase.wait_for(|p| matches!(p, Phase::Failed(_)));
+                drop(timeout(Duration::from_secs(5), failed).await.unwrap());
+            }
+            let lease = Some(lease).filter(|_| !late);
             let loss = timeout(Duration::from_secs(5), waiting).await.unwrap();
             assert!(loss.reason.borrow().is_none());
-            assert!(lease.ready().await.is_err());
             // The task is over, but the helper may still explain itself.
-            drop(lease);
+            if let Some(lease) = lease {
+                assert!(lease.ready().await.is_err());
+            }
             assert_eq!(loss.reason().await.0, stopped);
             let start = Instant::now();
             while !std::fs::read_to_string(&log).unwrap().contains("done") {

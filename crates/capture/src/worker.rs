@@ -3,7 +3,7 @@ use crate::{
     eis_input::EisClient,
     frame_slot::{FrameSlot, QUIET_NS, monotonic_now_ns},
     pipewire_video::PipeWireVideoStream,
-    portal_dbus::{PortalError, PortalGrant, PortalSession},
+    portal_dbus::{PortalError, PortalGrant, PortalSession, session_end},
 };
 use anyhow::Result;
 use serde::Deserialize;
@@ -94,30 +94,28 @@ enum End {
     Lost(&'static str, String),
 }
 
+/// How long to let go of input and wait for the session's own signal after a failure.
+/// The daemon waits 1 s for the reason.
+const GRACE: Duration = Duration::from_millis(500);
+
 /// The desktop ends the session and removes its video and input at nearly the same time.
 /// When one of those fails first, give the session's own signal a moment to arrive,
 /// so a stop by the user is never reported as a broken stream.
 async fn closed_soon(mut closed: watch::Receiver<bool>) -> bool {
-    matches!(
-        timeout(Duration::from_millis(500), closed.wait_for(|v| *v)).await,
-        Ok(Ok(_))
-    )
+    matches!(timeout(GRACE, closed.wait_for(|v| *v)).await, Ok(Ok(_)))
 }
 
-/// Let go of held input, then find out whether the session itself was closed.
+/// Let go of held input while finding out whether the session itself was closed.
 /// `None` when Wisp stopped listening first.
-async fn explain(
-    release: impl Future<Output = ()>,
+async fn explain<R>(
+    release: impl Future<Output = R>,
     closed: watch::Receiver<bool>,
     eof: &mut oneshot::Receiver<()>,
 ) -> Option<bool> {
     tokio::select! {
         biased;
+        (_, closed) = async { tokio::join!(timeout(GRACE, release), closed_soon(closed)) } => Some(closed),
         _ = eof => None,
-        closed = async {
-            release.await;
-            closed_soon(closed).await
-        } => Some(closed),
     }
 }
 
@@ -150,6 +148,7 @@ async fn select_transport<S, E>(
     limit: Duration,
     mut start: impl AsyncFnMut(&str) -> Result<(S, PortalGrant), PortalError>,
     connect: impl AsyncFnOnce(&S, &PortalGrant) -> Result<E, PortalError>,
+    revoked: impl AsyncFnOnce(&S) -> bool,
     close: impl AsyncFnOnce(S),
 ) -> Result<(S, PortalGrant, Option<E>), PortalError> {
     let (session, grant) = start(token).await?;
@@ -160,7 +159,13 @@ async fn select_transport<S, E>(
             Err(e)
         }
         _ => {
+            // Revoking the session also breaks its input. A replacement would
+            // silently bring back the sharing the user just stopped.
+            let revoked = revoked(&session).await;
             close(session).await;
+            if revoked {
+                return Err(PortalError::Closed);
+            }
             let token = grant.restore_token;
             drop(grant.fd);
             let (session, grant) = start(&token).await?;
@@ -182,10 +187,9 @@ async fn start(
             .await
         },
         async |session, grant| {
-            let mut closed = session.closed();
             tokio::select! {
                 biased;
-                _=closed.wait_for(|v|*v)=>Err(PortalError::Closed),
+                end=session_end(session.closed())=>Err(end),
                 result=async {
                     let fd=session.connect_to_eis().await?;
                     // A disconnected EIS socket can be replaced. Revocation
@@ -195,6 +199,7 @@ async fn start(
                 }=>result,
             }
         },
+        async |session| closed_soon(session.closed()).await,
         PortalSession::close,
     )
     .await
@@ -219,6 +224,17 @@ async fn release(
     }
 }
 
+/// The input connection also reports `Closed` when only it broke.
+fn input_lost(error: PortalError) -> End {
+    End::Lost(
+        "input",
+        match error {
+            PortalError::Closed => "input connection lost".into(),
+            error => error.to_string(),
+        },
+    )
+}
+
 async fn input(
     session: &mut PortalSession,
     eis: &mut Option<EisClient>,
@@ -233,7 +249,7 @@ async fn input(
                 None=>std::future::pending().await,
             }}=>{
                 if let Err(e)=result{
-                    return Ok(End::Lost("input", e.to_string()))
+                    return Ok(input_lost(e))
                 }
                 continue
             }
@@ -285,7 +301,7 @@ async fn input(
         };
         if let Err(e) = result {
             if e == PortalError::Closed {
-                return Ok(End::Lost("input", e.to_string()));
+                return Ok(input_lost(e));
             }
             error.get_or_insert_with(|| e.to_string());
         }
@@ -331,8 +347,7 @@ pub async fn run_capture_worker() -> Result<()> {
     };
     let slot = Arc::new(FrameSlot::new());
     let (failure, failed_stream) = oneshot::channel();
-    let mut closed = session.closed();
-    let late = closed.clone();
+    let closed = session.closed();
     let stream = match PipeWireVideoStream::start(grant.fd, grant.stream, slot.clone(), failure) {
         Ok(stream) => stream,
         Err(e) => {
@@ -348,31 +363,36 @@ pub async fn run_capture_worker() -> Result<()> {
         tokio::select! {
             biased;
             _ = &mut eof => Ok(End::Done),
-            _ = closed.wait_for(|v| *v) => Ok(End::Closed),
+            end = session_end(closed.clone()) => Ok(match end {
+                PortalError::Closed => End::Closed,
+                error => End::Lost("portal", error.to_string()),
+            }),
             reason = failed_stream => Ok(End::Lost(
                 "capture", reason.unwrap_or_else(|_|"video loop ended".into()))),
             result = frames(&slot) => result.map(|()| End::Done),
             result = input(&mut session,&mut eis,&mut rx) => result,
         }
     }.await;
+    // Let go of input once, with a limit. Closing the session ends anything still held.
     let result = match end {
-        Ok(End::Done) => Ok(()),
-        Ok(End::Closed) => portal_failure(PortalError::Closed),
         Ok(End::Lost(code, detail)) => {
             // End the task first. Finding out why may take a moment.
             let told = send(json!({"lost":null}));
-            let letting_go = async {
-                let _ = release(&mut session, &mut eis).await;
-            };
-            match explain(letting_go, late, &mut eof).await {
+            match explain(release(&mut session, &mut eis), closed, &mut eof).await {
                 Some(true) => portal_failure(PortalError::Closed),
                 Some(false) => failed(code, detail),
                 None => told,
             }
         }
-        Err(e) => Err(e),
+        end => {
+            let result = match end {
+                Ok(End::Closed) => portal_failure(PortalError::Closed),
+                end => end.map(|_| ()),
+            };
+            let _ = timeout(GRACE, release(&mut session, &mut eis)).await;
+            result
+        }
     };
-    let _ = release(&mut session, &mut eis).await;
     drop(eis);
     drop(stream);
     session.close().await;
@@ -423,11 +443,26 @@ mod tests {
         let (_open, closed) = watch::channel(false);
         let (stop, mut eof) = oneshot::channel();
         stop.send(()).unwrap();
-        let why = explain(std::future::pending(), closed, &mut eof);
+        let why = explain(std::future::pending::<()>(), closed, &mut eof);
         assert_eq!(
             timeout(Duration::from_millis(300), why).await.unwrap(),
             None
         );
+
+        // Nor may it use up the time the daemon waits for the reason.
+        let (tx, closed) = watch::channel(false);
+        let (_stop, mut eof) = oneshot::channel();
+        let (why, ()) = tokio::join!(
+            timeout(
+                Duration::from_millis(800),
+                explain(std::future::pending::<()>(), closed, &mut eof)
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tx.send_replace(true);
+            }
+        );
+        assert_eq!(why.unwrap(), Some(true));
 
         for user in [true, false] {
             let (_tx, closed) = watch::channel(user);
@@ -440,15 +475,21 @@ mod tests {
     async fn only_eis_failure_replaces_the_grant() {
         use crate::portal_dbus::PortalStreamInfo;
         use std::cell::RefCell;
-        for attempt in [
-            Ok(()),
-            Err(PortalError::Unavailable("unsupported".into())),
-            Err(PortalError::DevicesMissing),
-            Err(PortalError::Timeout),
-            Err(PortalError::Closed),
-            Err(PortalError::Denied),
+        for (attempt, revoked) in [
+            (Ok(()), false),
+            (Err(PortalError::Unavailable("unsupported".into())), false),
+            (Err(PortalError::DevicesMissing), false),
+            (Err(PortalError::Timeout), false),
+            (Err(PortalError::Closed), false),
+            (Err(PortalError::Denied), false),
+            // The session's own signal arrives after its input already broke.
+            (Err(PortalError::Unavailable("unsupported".into())), true),
+            (Err(PortalError::DevicesMissing), true),
+            (Err(PortalError::Timeout), true),
         ] {
+            let (tx, closed) = watch::channel(false);
             let expected = match attempt {
+                _ if revoked => Err(PortalError::Closed),
                 Ok(()) => Ok((1, true)),
                 Err(PortalError::Closed) => Err(PortalError::Closed),
                 Err(PortalError::Denied) => Err(PortalError::Denied),
@@ -484,6 +525,13 @@ mod tests {
                     } else {
                         attempt
                     }
+                },
+                async |_| {
+                    let (late, ()) = tokio::join!(closed_soon(closed), async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        tx.send_replace(revoked);
+                    });
+                    late
                 },
                 async |session| log.borrow_mut().push(format!("close {session}")),
             )

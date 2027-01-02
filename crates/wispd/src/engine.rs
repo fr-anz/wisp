@@ -332,14 +332,18 @@ impl Engine {
     /// new epoch that owns the reply.
     async fn sharing_lost(
         &self,
+        epoch: u64,
         why: impl Future<Output = (bool, anyhow::Error)>,
         rx: &mut watch::Receiver<u64>,
     ) -> Result<(u64, anyhow::Error)> {
-        let (turn, epoch) = {
+        let (turn, heard, epoch) = {
             let mut state = self.state.lock().unwrap();
+            // Stop or a new request got here first, and owns the state now.
+            ensure!(state.epoch == epoch, "Cancelled");
             let turn = state.current.take();
+            let heard = self.control.borrow().heard.clone();
             self.invalidate(&mut state);
-            (turn, *rx.borrow_and_update())
+            (turn, heard, *rx.borrow_and_update())
         };
         let (stopped, error) = tokio::select! {
             biased;
@@ -352,6 +356,11 @@ impl Engine {
         let mut state = self.state.lock().unwrap();
         ensure!(state.epoch == epoch, "Cancelled");
         state.current = turn;
+        // The error reply shows what was heard. Nothing changes on screen until then.
+        self.control.send_if_modified(|s| {
+            s.heard = heard;
+            false
+        });
         Ok((epoch, error))
     }
 
@@ -774,7 +783,7 @@ impl Engine {
             Ok(result) => result,
             Err(loss) => {
                 let error;
-                (epoch, error) = self.sharing_lost(loss.reason(), &mut rx).await?;
+                (epoch, error) = self.sharing_lost(epoch, loss.reason(), &mut rx).await?;
                 Err(error)
             }
         };

@@ -919,14 +919,18 @@ async fn lost_sharing_ends_the_task_before_its_reason_is_known() {
         let (_dir, engine) = setup();
         let mut rx = engine.cancel.subscribe();
         let other = engine.cancel.subscribe();
-        let token = engine.state.lock().unwrap().live_token;
+        let (token, epoch) = {
+            let state = engine.state.lock().unwrap();
+            (state.live_token, state.epoch)
+        };
         engine.control.send_modify(|s| {
             s.active = true;
             s.phase = "acting".into();
+            s.heard = "open files".into();
         });
         let (tell, why) = oneshot::channel();
         let why = async { (why.await.unwrap(), anyhow::anyhow!("ended")) };
-        let mut ending = Box::pin(engine.sharing_lost(why, &mut rx));
+        let mut ending = Box::pin(engine.sharing_lost(epoch, why, &mut rx));
         assert!(ending.as_mut().now_or_never().is_none());
         // Nothing may act, and a live voice session may not go on.
         assert!(other.has_changed().unwrap());
@@ -937,6 +941,7 @@ async fn lost_sharing_ends_the_task_before_its_reason_is_known() {
             Ok((epoch, _)) => {
                 assert!(!stopped);
                 assert_eq!(epoch, engine.state.lock().unwrap().epoch);
+                assert_eq!(engine.control.borrow().heard, "open files");
             }
             Err(error) => assert!(stopped && error.to_string() == "ended"),
         }
@@ -947,9 +952,33 @@ async fn lost_sharing_ends_the_task_before_its_reason_is_known() {
 async fn stop_interrupts_the_wait_for_why_sharing_ended() {
     let (_dir, engine) = setup();
     let mut rx = engine.cancel.subscribe();
-    let mut ending = Box::pin(engine.sharing_lost(std::future::pending(), &mut rx));
+    let epoch = engine.state.lock().unwrap().epoch;
+    let mut ending = Box::pin(engine.sharing_lost(epoch, std::future::pending(), &mut rx));
     assert!(ending.as_mut().now_or_never().is_none());
     engine.handle(Command::Stop).await.unwrap();
     let error = ending.now_or_never().unwrap().unwrap_err();
     assert_eq!(error.to_string(), "Cancelled");
+}
+
+#[tokio::test]
+async fn a_stop_before_lost_sharing_is_handled_wins() {
+    let (_dir, engine) = setup();
+    let mut rx = engine.cancel.subscribe();
+    let epoch = engine.state.lock().unwrap().epoch;
+    engine.handle(Command::Stop).await.unwrap();
+    // The next request already owns the state.
+    let next = {
+        let mut state = engine.state.lock().unwrap();
+        state.current = Some(turn("open files"));
+        (state.epoch, state.live_token)
+    };
+    let fault = async { (false, anyhow::anyhow!("ended")) };
+    let error = engine
+        .sharing_lost(epoch, fault, &mut rx)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Cancelled");
+    let state = engine.state.lock().unwrap();
+    assert_eq!((state.epoch, state.live_token), next);
+    assert!(state.current.is_some());
 }
